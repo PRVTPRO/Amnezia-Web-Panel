@@ -3851,6 +3851,7 @@
                 <input type="checkbox" id="exitDnsViaExit" onchange="saveExitDns(this.checked)"> {{ _('exit_dns_via_exit') }}
             </label>
             <div class="form-hint">{{ _('exit_dns_via_exit_hint') }}</div>
+            <div class="form-hint hidden" id="exitDnsSmartRouteHint" style="color:var(--warning, #fbbf24);">{{ _('exit_dns_smartroute_hint') }}</div>
         </div>
         <div class="form-group hidden" id="smartRouteGroup">
             <label class="form-label" style="display:flex; align-items:center; gap:var(--space-sm);">
@@ -8243,6 +8244,9 @@
     }
 
     function exitLinkErrorText(err) {
+        if (err.message === 'dns_via_exit_conflicts_split') {
+            return _('exit_dns_smartroute_hint');
+        }
         return EXIT_LINK_ERROR_KEYS.includes(err.message) ? _(err.message) : err.message;
     }
 
@@ -8340,6 +8344,8 @@
         document.getElementById('exitDnsGroup').classList.toggle('hidden', !link);
         document.getElementById('exitFailoverGroup').classList.toggle('hidden', !link);
         document.getElementById('exitDnsViaExit').checked = !!(link && link.dns_via_exit);
+        const exitDnsSrHint = document.getElementById('exitDnsSmartRouteHint');
+        if (exitDnsSrHint) exitDnsSrHint.classList.toggle('hidden', !(link && link.smart_route));
         // Smart Route split toggle: only meaningful for a linked instance.
         const srGroup = document.getElementById('smartRouteGroup');
         const srToggle = document.getElementById('smartRouteToggle');
@@ -8486,6 +8492,33 @@
 
     async function saveExitDns(enabled) {
         const box = document.getElementById('exitDnsViaExit');
+        let link = currentExitLinkState && currentExitLinkState.exit_link;
+        if (enabled && link && link.smart_route) {
+            if (!confirm(_('exit_dns_smartroute_confirm'))) {
+                box.checked = false;
+                return;
+            }
+            // Split routing owns the client DNS. Pointing DNS at the exit while
+            // the instance is split would send RU queries out of the exit, so
+            // the two modes are exclusive: turn the split off for this instance
+            // first, explicitly, then apply the exit DNS below.
+            box.disabled = true;
+            try {
+                await apiCall(`/api/servers/${SERVER_ID}/smartroute/split`, 'POST',
+                              { protocol: currentExitLinkProto, enabled: false });
+                link.smart_route = false;
+                link.smart_route_lost = false;
+                const protoInfo = lastProtocolsInfo[currentExitLinkProto];
+                if (protoInfo && protoInfo.exit_link) protoInfo.exit_link.smart_route = false;
+                refreshExitMark(currentExitLinkProto, currentExitLinkState);
+                showToast(_('smartroute_split_off'), 'success');
+            } catch (err) {
+                box.checked = false;
+                box.disabled = false;
+                showToast(_('error') + ': ' + smartrouteErrorText(err), 'error');
+                return;
+            }
+        }
         box.disabled = true;
         try {
             await apiCall(`/api/servers/${SERVER_ID}/exit-link/dns`, 'POST',

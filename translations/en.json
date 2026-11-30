@@ -635,6 +635,8 @@
   "exit_dns_via_exit_hint": "Off by default: DNS queries stay on this server. On, they follow the link and are answered by the AmneziaDNS of the exit node, so a resolver never sees this server's country. Requires AmneziaDNS on the exit node.",
   "exit_dns_via_exit_on": "Client DNS now resolves at the exit node",
   "exit_dns_via_exit_off": "Client DNS resolves on this server again",
+  "exit_dns_smartroute_hint": "Smart Route (for Russia) is active on this instance: its client DNS is resolved directly. Enabling exit DNS will switch Smart Route off for this instance.",
+  "exit_dns_smartroute_confirm": "Smart Route (for Russia) is active on this instance and manages its client DNS. To resolve DNS at the exit node, Smart Route will be disabled for this instance and all its traffic will go through the exit. Continue?",
   "exit_dns_needs_dns": "Install AmneziaDNS on the exit node before routing client DNS through it.",
   "awg_mtu_exit_hint": "This instance is linked to an exit node: the link carries at most {exit_mtu}, so keep the client MTU at or below it.",
   "exit_dns_disabled_no_dns": "The exit node has no AmneziaDNS any more — client DNS was brought back to this server.",

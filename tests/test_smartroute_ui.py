@@ -96,6 +96,20 @@ class SmartRouteTemplateTests(unittest.TestCase):
         self.assertEqual(missing, [], f'missing Smart Route elements: {missing}')
 
 
+    def test_exit_dns_conflict_is_explained_and_confirmed(self):
+        self.assertIn('id="exitDnsSmartRouteHint"', SOURCE)
+        self.assertIn("_('exit_dns_smartroute_hint')", SOURCE)
+        body = js_function('saveExitDns')
+        self.assertIn("confirm(_('exit_dns_smartroute_confirm'))", body)
+        self.assertIn('link.smart_route', body)
+        self.assertIn('smartroute/split', body)
+        self.assertIn('exit-link/dns', body)
+        self.assertLess(body.index('smartroute/split'), body.index('exit-link/dns'))
+        mapper = js_function('exitLinkErrorText')
+        self.assertIn("dns_via_exit_conflicts_split", mapper)
+        self.assertIn("_('exit_dns_smartroute_hint')", mapper)
+
+
 class SmartRouteDnsTranslationTests(unittest.TestCase):
     def test_pair_hint_describes_ru_only_split_dns_in_every_locale(self):
         required = {
@@ -157,6 +171,81 @@ console.log(JSON.stringify([
             'translated:app_not_installed',
             'SSH timed out',
         ])
+
+    def test_exit_dns_on_a_split_instance_disables_split_first(self):
+        script = '''
+const calls = [], confirmations = [], toasts = [];
+let currentExitLinkState = {exit_link: {smart_route: true, dns_via_exit: false}};
+const currentExitLinkProto = 'awg2';
+const SERVER_ID = 7;
+const lastProtocolsInfo = {};
+const _ = key => key;
+const confirm = message => { confirmations.push(message); return true; };
+const apiCall = async (url, method, body) => {
+  calls.push({url, method, body});
+  return {status: 'success'};
+};
+const showToast = (message, type) => toasts.push({message, type});
+const refreshExitMark = () => {};
+const smartrouteErrorText = err => err.message;
+const exitLinkErrorText = err => err.message;
+const box = {checked: true, disabled: false};
+const document = {getElementById: () => box};
+''' + js_function('saveExitDns') + '''
+saveExitDns(true).then(() => {
+  console.log(JSON.stringify({calls, confirmations, toasts,
+    boxChecked: box.checked, boxDisabled: box.disabled,
+    smart: currentExitLinkState.exit_link.smart_route,
+    dns: currentExitLinkState.exit_link.dns_via_exit}));
+}).catch(err => { console.error(err); process.exitCode = 1; });
+'''
+        self.assertEqual(run_node(script), {
+            'calls': [
+                {'url': '/api/servers/7/smartroute/split', 'method': 'POST',
+                 'body': {'protocol': 'awg2', 'enabled': False}},
+                {'url': '/api/servers/7/exit-link/dns', 'method': 'POST',
+                 'body': {'protocol': 'awg2', 'enabled': True}},
+            ],
+            'confirmations': ['exit_dns_smartroute_confirm'],
+            'toasts': [
+                {'message': 'smartroute_split_off', 'type': 'success'},
+                {'message': 'exit_dns_via_exit_on', 'type': 'success'},
+            ],
+            'boxChecked': True,
+            'boxDisabled': False,
+            'smart': False,
+            'dns': True,
+        })
+
+    def test_cancelled_exit_dns_on_a_split_instance_changes_nothing(self):
+        script = '''
+const calls = [], confirmations = [];
+let currentExitLinkState = {exit_link: {smart_route: true, dns_via_exit: false}};
+const currentExitLinkProto = 'awg2';
+const SERVER_ID = 7;
+const lastProtocolsInfo = {};
+const _ = key => key;
+const confirm = message => { confirmations.push(message); return false; };
+const apiCall = async (url, method, body) => { calls.push({url, method, body}); return {}; };
+const showToast = () => {};
+const refreshExitMark = () => {};
+const smartrouteErrorText = err => err.message;
+const exitLinkErrorText = err => err.message;
+const box = {checked: true, disabled: false};
+const document = {getElementById: () => box};
+''' + js_function('saveExitDns') + '''
+saveExitDns(true).then(() => {
+  console.log(JSON.stringify({calls, confirmations, boxChecked: box.checked,
+    boxDisabled: box.disabled, smart: currentExitLinkState.exit_link.smart_route}));
+}).catch(err => { console.error(err); process.exitCode = 1; });
+'''
+        self.assertEqual(run_node(script), {
+            'calls': [],
+            'confirmations': ['exit_dns_smartroute_confirm'],
+            'boxChecked': False,
+            'boxDisabled': False,
+            'smart': True,
+        })
 
     def test_cancelled_disables_do_not_call_api_and_restore_controls(self):
         script = '''

@@ -583,6 +583,8 @@
   "exit_dns_via_exit_hint": "Désactivé par défaut : les requêtes DNS restent sur ce serveur. Si cette option est activée, elles suivent la liaison et sont traitées par AmneziaDNS sur le nœud de sortie, afin que le résolveur ne voie jamais le pays de ce serveur. Nécessite AmneziaDNS sur le nœud de sortie.",
   "exit_dns_via_exit_on": "Les requêtes DNS des clients sont désormais résolues sur le nœud de sortie",
   "exit_dns_via_exit_off": "Les requêtes DNS des clients sont de nouveau résolues sur ce serveur",
+  "exit_dns_smartroute_hint": "Smart Route (for Russia) est actif sur cette instance : son DNS client est résolu directement. Activer le DNS via la sortie désactivera Smart Route pour cette instance.",
+  "exit_dns_smartroute_confirm": "Smart Route (for Russia) est actif sur cette instance et gère son DNS client. Pour résoudre le DNS sur le nœud de sortie, Smart Route sera désactivé pour cette instance et tout son trafic passera par la sortie. Continuer ?",
   "exit_dns_needs_dns": "Installez AmneziaDNS sur le nœud de sortie avant d’y acheminer les requêtes DNS des clients.",
   "awg_mtu_exit_hint": "Cette instance est liée à un nœud de sortie : la liaison accepte une MTU maximale de {exit_mtu}, gardez donc la MTU des clients inférieure ou égale à cette valeur.",
   "exit_dns_disabled_no_dns": "Le nœud de sortie ne dispose plus d’AmneziaDNS : la résolution DNS des clients a été rétablie sur ce serveur.",

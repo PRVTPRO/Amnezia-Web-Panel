@@ -503,6 +503,7 @@ SMARTROUTE_V2_KEYS = {
     'smartroute_exit_subnets', 'smartroute_exit_subnets_hint',
     'smartroute_dns_conflict', 'smartroute_list_not_ready',
     'smartroute_disable_ru_exit_warning',
+    'exit_dns_smartroute_hint', 'exit_dns_smartroute_confirm',
 }
 
 # Per-instance WARP exit (cloud button + popup): a later addition, declared

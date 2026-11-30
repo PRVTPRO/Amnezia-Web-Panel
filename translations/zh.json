@@ -583,6 +583,8 @@
   "exit_dns_via_exit_hint": "默认关闭：DNS 查询留在此服务器上。启用后，查询将经由链路交给出口节点上的 AmneziaDNS 处理，使 DNS 解析服务无法得知此服务器所在的国家。出口节点需已安装 AmneziaDNS。",
   "exit_dns_via_exit_on": "客户端 DNS 现由出口节点解析",
   "exit_dns_via_exit_off": "客户端 DNS 已恢复由此服务器解析",
+  "exit_dns_smartroute_hint": "此实例已启用 Smart Route (for Russia)：客户端 DNS 直接解析。启用经出口的 DNS 将为此实例关闭 Smart Route。",
+  "exit_dns_smartroute_confirm": "此实例已启用 Smart Route (for Russia)，并由它管理客户端 DNS。要通过出口节点解析 DNS，将为此实例关闭 Smart Route，其全部流量将经出口节点。是否继续？",
   "exit_dns_needs_dns": "请先在出口节点上安装 AmneziaDNS，再将客户端 DNS 路由至该节点。",
   "awg_mtu_exit_hint": "此实例已关联到出口节点：链路最多承载 {exit_mtu}，请确保客户端 MTU 不超过此值。",
   "exit_dns_disabled_no_dns": "出口节点上已无 AmneziaDNS，客户端 DNS 已恢复由此服务器解析。",
