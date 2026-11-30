@@ -495,6 +495,16 @@ SMARTROUTE_TIMER_KEYS = {
     'smartroute_timer_stale', 'smartroute_timer_armed', 'smartroute_card_warn',
 }
 
+# Smart Route v2 (aggregated RU base + expert direct/exit lists): new keys and
+# the existing keys whose text changed in v2, declared here so the frozen
+# catalogue hash keeps guarding the rest of the original keys.
+SMARTROUTE_V2_KEYS = {
+    'smartroute_expert_title', 'smartroute_expert_hint',
+    'smartroute_exit_subnets', 'smartroute_exit_subnets_hint',
+    'smartroute_dns_conflict', 'smartroute_list_not_ready',
+    'smartroute_disable_ru_exit_warning',
+}
+
 # Per-instance WARP exit (cloud button + popup): a later addition, declared
 # here so the frozen catalogue hash keeps guarding the original keys.
 SRV_WARP_INSTANCE_KEYS = {
@@ -745,6 +755,7 @@ class TestC6Translations(unittest.TestCase):
                                     - LIFECYCLE_FENCE_KEYS - STORAGE_KEYS
                                     - SUBSCRIPTION_KEYS - CLOSE_KEYS
                                     - SSH_HELP_KEYS - SMARTROUTE_TIMER_KEYS
+                                    - SMARTROUTE_V2_KEYS
                                     - IPV4_POLICY_KEYS - SRV_CARD_CONTAINER_KEYS
                                     - SELF_SERVICE_DELETE_KEYS - PROXY_KEYS
                                     - SRV_WARP_INSTANCE_KEYS - LAZY_EDITOR_KEYS))
@@ -758,7 +769,7 @@ class TestC6Translations(unittest.TestCase):
             for key in (NEW_KEYS | PANEL_ACCESS_KEYS | PROTOCOL_UNINSTALL_KEYS
                         | TORRENT_GUARD_KEYS | TORRENT_PLUGIN_KEYS | AWG_I1_KEYS | USER_LIMIT_KEYS | TELEGRAM_ACCOUNT_KEYS
                         | LIFECYCLE_FENCE_KEYS | SUBSCRIPTION_KEYS | CLOSE_KEYS
-                        | SMARTROUTE_TIMER_KEYS | IPV4_POLICY_KEYS
+                        | SMARTROUTE_TIMER_KEYS | SMARTROUTE_V2_KEYS | IPV4_POLICY_KEYS
                         | SRV_WARP_INSTANCE_KEYS | SRV_WARP_IMPORT_KEYS
                         | LAZY_EDITOR_KEYS | SRV_CARD_CONTAINER_KEYS
                         | SRV_WARP_INSTANCE_KEYS | SRV_CARD_CONTAINER_KEYS

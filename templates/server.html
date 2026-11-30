@@ -3978,7 +3978,7 @@
 
 
 <div class="modal-backdrop" id="smartRouteModal">
-    <div class="modal">
+    <div class="modal" style="max-width:560px;">
         <div class="modal-header">
             <h2 class="modal-title">{{ _('smartroute_title') }}</h2>
             <button class="modal-close" onclick="closeModal('smartRouteModal')">×</button>
@@ -3989,16 +3989,27 @@
             <div class="form-hint" id="smartRouteListsInfo"></div>
             <div class="form-hint" id="smartRouteListsError" style="color:var(--danger, #f87171);"></div>
         </div>
+        <div class="form-group hidden" id="smartRouteExpertGroup">
+            <label class="form-label">{{ _('smartroute_expert_title') }}</label>
+            <div class="form-hint">{{ _('smartroute_expert_hint') }}</div>
+        </div>
         <div class="form-group hidden" id="smartRouteOwnGroup">
             <label class="form-label">{{ _('smartroute_own_subnets') }}</label>
             <textarea class="form-input" id="smartRouteOwnSubnets" rows="3"
                       placeholder="192.168.0.0/16"></textarea>
             <div class="form-hint">{{ _('smartroute_own_subnets_hint') }}</div>
         </div>
+        <div class="form-group hidden" id="smartRouteExitGroup">
+            <label class="form-label">{{ _('smartroute_exit_subnets') }}</label>
+            <textarea class="form-input" id="smartRouteExitSubnets" rows="3"
+                      placeholder="1.1.1.1/32"></textarea>
+            <div class="form-hint">{{ _('smartroute_exit_subnets_hint') }}</div>
+        </div>
         <div class="form-group hidden" id="smartRouteDnsGroup">
             <label class="form-label" style="display:flex; align-items:center; gap:var(--space-sm);">
                 <input type="checkbox" id="smartRouteDnsViaExit" onchange="saveSmartRouteDns(this.checked)"> {{ _('smartroute_dns_via_exit') }}
             </label>
+            <div class="form-hint hidden" id="smartRouteDnsConflict" style="color:var(--danger, #f87171);">{{ _('smartroute_dns_conflict') }}</div>
             <div class="form-hint">{{ _('smartroute_dns_hint') }}</div>
         </div>
         <div class="form-group hidden" id="smartRouteDnsServersGroup">
@@ -8648,7 +8659,13 @@
     const SMARTR_ERROR_KEYS = ['app_not_installed', 'not_linked', 'protocol_not_awg', 'invalid_cidr', 'invalid_dns', 'smartroute_paused', 'server_not_found', 'partial_failure', 'rollback_incomplete'];
 
     function smartrouteErrorText(err) {
-        return SMARTR_ERROR_KEYS.includes(err.message) ? _(err.message) : err.message;
+        const code = (err.payload && err.payload.error) || err.message;
+        if (code === 'route_conflict' || code === 'invalid_cidr') {
+            return (err.payload && err.payload.message) || err.message;
+        }
+        if (code === 'list_not_ready') return _('smartroute_list_not_ready');
+        if (code === 'dns_via_exit_conflicts_split') return _('smartroute_dns_conflict');
+        return SMARTR_ERROR_KEYS.includes(code) ? _(code) : err.message;
     }
 
     function formatSmartRouteTime(ts) {
@@ -8710,6 +8727,7 @@
     }
 
     async function toggleSmartRoute(enable) {
+        if (!enable && !confirm(_('smartroute_disable_ru_exit_warning'))) return;
         const btn = document.getElementById('smartroute-toggle-btn');
         btn.disabled = true;
         try {
@@ -8804,24 +8822,35 @@
 
     async function saveSmartRouteSplit(enabled) {
         const box = document.getElementById('smartRouteToggle');
+        if (!enabled && !confirm(_('smartroute_disable_ru_exit_warning'))) {
+            box.checked = true;
+            return;
+        }
         box.disabled = true;
         try {
             await apiCall(`/api/servers/${SERVER_ID}/smartroute/split`, 'POST',
                           { protocol: currentExitLinkProto, enabled: !!enabled });
+            // The mutation already succeeded: reflect it locally before any
+            // status read, so a failed read cannot roll the toggle back.
+            box.checked = enabled;
             showToast(_(enabled ? 'smartroute_split_on' : 'smartroute_split_off'), 'success');
             if (currentExitLinkState && currentExitLinkState.exit_link) {
                 currentExitLinkState.exit_link.smart_route = !!enabled;
                 currentExitLinkState.exit_link.smart_route_lost = false;
             }
-            const state = await apiCall(`/api/servers/${SERVER_ID}/exit-link/status`, 'POST',
-                                        { protocol: currentExitLinkProto });
-            currentExitLinkState = state;
-            renderExitLinkState(state);
-            // Keep the exit-node mark on the card in sync with the toggle.
-            if (lastProtocolsInfo[currentExitLinkProto]) {
-                lastProtocolsInfo[currentExitLinkProto].exit_link = state.exit_link;
+            try {
+                const state = await apiCall(`/api/servers/${SERVER_ID}/exit-link/status`, 'POST',
+                                            { protocol: currentExitLinkProto });
+                currentExitLinkState = state;
+                renderExitLinkState(state);
+                // Keep the exit-node mark on the card in sync with the toggle.
+                if (lastProtocolsInfo[currentExitLinkProto]) {
+                    lastProtocolsInfo[currentExitLinkProto].exit_link = state.exit_link;
+                }
+                refreshExitMark(currentExitLinkProto, state);
+            } catch (err) {
+                showToast(_('server_load_error') + ': ' + smartrouteErrorText(err), 'error');
             }
-            refreshExitMark(currentExitLinkProto, state);
         } catch (err) {
             box.checked = !enabled;
             showToast(_('error') + ': ' + smartrouteErrorText(err), 'error');
@@ -8863,7 +8892,9 @@
         document.getElementById('smartRouteUninstallBtn').classList.toggle('hidden', !installed);
         document.getElementById('smartRouteUpdateBtn').classList.toggle('hidden', !installed);
         document.getElementById('smartRouteOwnSaveBtn').classList.toggle('hidden', !installed);
+        document.getElementById('smartRouteExpertGroup').classList.toggle('hidden', !installed);
         document.getElementById('smartRouteOwnGroup').classList.toggle('hidden', !installed);
+        document.getElementById('smartRouteExitGroup').classList.toggle('hidden', !installed);
         document.getElementById('smartRouteDnsGroup').classList.toggle('hidden', !installed);
         document.getElementById('smartRouteDnsServersGroup').classList.toggle('hidden', !installed);
         document.getElementById('smartRouteSplitsGroup').classList.toggle('hidden', !installed);
@@ -8878,6 +8909,9 @@
             `${_('smartroute_prefixes_v4')}: ${host.prefixes_v4 != null ? host.prefixes_v4 : '—'}`,
             `${_('smartroute_prefixes_v6')}: ${host.prefixes_v6 != null ? host.prefixes_v6 : '—'}`,
         ];
+        if (host.merged_v4 != null) rows.push(`merged_v4: ${host.merged_v4}`);
+        if (host.asn_prefixes_v4 != null) rows.push(`asn_prefixes_v4: ${host.asn_prefixes_v4}`);
+        if (host.forced_exit_v4 != null) rows.push(`forced_exit_v4: ${host.forced_exit_v4}`);
         if (host.source_v4) rows.push(`${_('smartroute_source')}: ${escapeHtml(host.source_v4)}`);
         if (host.updated_at) rows.push(`${_('smartroute_updated')}: ${escapeHtml(formatSmartRouteTime(host.updated_at))}`);
         if (host.next_update) rows.push(`${_('smartroute_next_update')}: ${escapeHtml(formatSmartRouteTime(host.next_update))}`);
@@ -8895,12 +8929,23 @@
             // Keep the badge honest: a stale updater is a warning, not "installed".
             state.innerHTML = `<span class="badge badge-warn"><span class="badge-dot"></span> ${_('installed')} — ${_('smartroute_card_warn')}</span>`;
         }
-        document.getElementById('smartRouteListsError').textContent = host.error || '';
+        const listErrors = [host.error, ...(host.degraded_reasons || [])]
+            .filter(reason => reason != null && String(reason).trim())
+            .filter((reason, index, all) => all.findIndex(item => String(item).trim() === String(reason).trim()) === index);
+        document.getElementById('smartRouteListsError').textContent = listErrors.join('; ');
         document.getElementById('smartRouteOwnSubnets').value = (status.own_subnets || []).join('\n');
-        document.getElementById('smartRouteDnsViaExit').checked = !!status.dns_via_exit;
+        document.getElementById('smartRouteExitSubnets').value = (status.exit_subnets || []).join('\n');
+        const dnsViaExit = document.getElementById('smartRouteDnsViaExit');
+        dnsViaExit.checked = !!status.dns_via_exit;
+        const splits = status.split_instances || [];
+        const dnsConflict = splits.length > 0;
+        dnsViaExit.disabled = dnsConflict;
+        dnsViaExit.title = dnsConflict ? _('smartroute_dns_conflict') : '';
+        const dnsConflictHint = document.getElementById('smartRouteDnsConflict');
+        dnsConflictHint.textContent = dnsConflict ? _('smartroute_dns_conflict') : '';
+        dnsConflictHint.classList.toggle('hidden', !dnsConflict);
         document.getElementById('smartroute-direct-dns').value = status.direct_dns || '77.88.8.8';
         document.getElementById('smartroute-exit-dns').value = status.exit_dns || '1.1.1.1';
-        const splits = status.split_instances || [];
         document.getElementById('smartRouteSplits').textContent = splits.length
             ? splits.map(getProtoTitle).join(', ')
             : _('smartroute_split_none');
@@ -8980,11 +9025,13 @@
 
     async function saveSmartRouteOwnSubnets() {
         const raw = document.getElementById('smartRouteOwnSubnets').value || '';
+        const rawExit = document.getElementById('smartRouteExitSubnets').value || '';
         const cidrs = raw.split('\n').map(s => s.trim()).filter(Boolean);
+        const exit_cidrs = rawExit.split('\n').map(s => s.trim()).filter(Boolean);
         const btn = document.getElementById('smartRouteOwnSaveBtn');
         btn.disabled = true;
         try {
-            await apiCall(`/api/servers/${SERVER_ID}/smartroute/own-subnets`, 'POST', { cidrs });
+            await apiCall(`/api/servers/${SERVER_ID}/smartroute/own-subnets`, 'POST', { cidrs, exit_cidrs });
             showToast(_('smartroute_own_subnets_saved'), 'success');
             renderSmartRouteModal(await loadSmartRouteStatus());
         } catch (err) {
@@ -8998,14 +9045,30 @@
         const box = document.getElementById('smartRouteDnsViaExit');
         box.disabled = true;
         try {
-            await apiCall(`/api/servers/${SERVER_ID}/smartroute/dns`, 'POST', { enabled: !!enabled });
-            showToast(_(enabled ? 'smartroute_dns_on' : 'smartroute_dns_off'), 'success');
-            if (smartRouteStatus) smartRouteStatus.dns_via_exit = !!enabled;
+            const res = await apiCall(`/api/servers/${SERVER_ID}/smartroute/dns`, 'POST', { enabled: !!enabled });
+            const failed = (Array.isArray(res && res.results) ? res.results : [])
+                .filter(result => result && result.status === 'error').length;
+            if ((res && res.status === 'partial_failure') || failed > 0) {
+                // The server flag may be stored while some instances kept the
+                // old DNS: report the truth instead of a green toast.
+                showToast(_('smartroute_partial_failure').replace('{n}', failed), 'error');
+                try {
+                    smartRouteStatus = await loadSmartRouteStatus();
+                    box.checked = !!(smartRouteStatus && smartRouteStatus.dns_via_exit);
+                    renderSmartRouteCard();
+                } catch (err) {
+                    showToast(_('server_load_error') + ': ' + smartrouteErrorText(err), 'error');
+                }
+            } else {
+                showToast(_(enabled ? 'smartroute_dns_on' : 'smartroute_dns_off'), 'success');
+                if (smartRouteStatus) smartRouteStatus.dns_via_exit = !!enabled;
+            }
         } catch (err) {
             box.checked = !enabled;
             showToast(_('error') + ': ' + smartrouteErrorText(err), 'error');
         } finally {
-            box.disabled = false;
+            const splits = smartRouteStatus && smartRouteStatus.split_instances;
+            box.disabled = !!(splits && splits.length);
         }
     }
 
