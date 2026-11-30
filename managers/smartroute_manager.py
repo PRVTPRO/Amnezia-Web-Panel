@@ -3004,7 +3004,10 @@ class SmartRouteManager:
                 # Сам updater берёт этот же lock: освобождаем дескриптор перед
                 # полным запуском, иначе два независимых flock конфликтуют.
                 'flock -u 9; '
-                f'{SMARTR_BIN}')
+                # Upgrading the script must not rebuild the legacy base over
+                # the nightly aggregate: apply the existing pair instead.
+                f'if [ -x {SMARTR_AGG_BIN} ]; then {SMARTR_BIN} --apply-only; '
+                f'else {SMARTR_BIN}; fi')
             out, err, code = self.ssh.run_sudo_command(
                 f'bash -c {shlex.quote(command)}', timeout=1800)
         finally:
@@ -3343,8 +3346,16 @@ class SmartRouteManager:
         forced_target = shlex.quote(f'{container}:/tmp/smartr_exit_v4.cidr')
         command = (
             f'set -eu; {HOST_FLOCK_WAIT_FN}'
+            # v2: the nightly aggregator owns the base. The legacy build merges
+            # only ru_v4+asn and silently drops the aggregate extras (11904 ->
+            # 8873), so it is used only on hosts without the aggregator.
+            f'if [ -x {SMARTR_AGG_BIN} ]; then '
+            f'if ! timeout 150s {SMARTR_AGG_BIN} --build-only; then '
+            'echo "failed to build the aggregate prefix list" >&2; exit 1; fi; '
+            'else '
             f'if ! timeout 150s {SMARTR_BIN} --build-only; then '
             'echo "failed to build the merged prefix list" >&2; exit 1; fi; '
+            'fi; '
             'exec 9>/run/smartroute.lock; '
             '_smartroute_flock_wait || { echo "smartroute: another host operation is running" >&2; exit 1; }; '
             f'if ! timeout 60s docker cp {SMARTR_MERGED} {direct_target}; then '

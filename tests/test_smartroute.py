@@ -1285,7 +1285,9 @@ class UpdaterEnsureTests(unittest.TestCase):
         self.assertIn(f'cp -a {SMARTR_BIN} {SMARTR_BIN}.bak.$TS', script)
         self.assertIn('bash -n "$TMP"', script)
         self.assertIn(f'mv -f "$TMP" {SMARTR_BIN}', script)
-        self.assertTrue(script.rstrip().endswith(SMARTR_BIN))
+        self.assertIn(
+            f'if [ -x {SMARTR_AGG_BIN} ]; then {SMARTR_BIN} --apply-only; '
+            f'else {SMARTR_BIN}; fi', script)
         self.assertLess(script.index('bash -n'), script.index('cp -a'))
         self.assertLess(script.index('cp -a'), script.index('mv -f'))
         self.assertLess(script.index('flock -u 9'), script.rindex(SMARTR_BIN))
@@ -1588,7 +1590,13 @@ class MergedListPushTests(unittest.TestCase):
         self.assertEqual(parts[:2], ['bash', '-c'])
         script = parts[2]
         self.assertIn('exec 9>/run/smartroute.lock', script)
+        self.assertIn(f'[ -x {SMARTR_AGG_BIN} ]', script)
+        self.assertIn(f'timeout 150s {SMARTR_AGG_BIN} --build-only', script)
         self.assertIn(f'timeout 150s {SMARTR_BIN} --build-only', script)
+        # The aggregate build must run first; the legacy one is only the
+        # fallback for hosts without the aggregator.
+        self.assertLess(script.index(f'{SMARTR_AGG_BIN} --build-only'),
+                        script.index(f'{SMARTR_BIN} --build-only'))
         self.assertIn(f'timeout 60s docker cp {SMARTR_MERGED} amnezia-awg2:/tmp/smartr_v4.cidr', script)
         self.assertIn(f'docker cp {SMARTR_FORCED} amnezia-awg2:/tmp/smartr_exit_v4.cidr', script)
         self.assertLess(script.index('--build-only'), script.index('exec 9>/run/smartroute.lock'))
