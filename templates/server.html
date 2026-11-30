@@ -8343,7 +8343,7 @@
         document.getElementById('exitEgressBtn').classList.toggle('hidden', !link);
         document.getElementById('exitDnsGroup').classList.toggle('hidden', !link);
         document.getElementById('exitFailoverGroup').classList.toggle('hidden', !link);
-        document.getElementById('exitDnsViaExit').checked = !!(link && link.dns_via_exit);
+        document.getElementById('exitDnsViaExit').checked = !!(link && link.dns_via_exit && !link.smart_route);
         const exitDnsSrHint = document.getElementById('exitDnsSmartRouteHint');
         if (exitDnsSrHint) exitDnsSrHint.classList.toggle('hidden', !(link && link.smart_route));
         // Smart Route split toggle: only meaningful for a linked instance.
