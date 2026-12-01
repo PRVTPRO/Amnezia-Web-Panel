@@ -12,6 +12,8 @@ from datetime import datetime
 import urllib.parse
 from managers import docker_image_cleanup
 
+import warp_service as ws
+
 from managers.awg_manager import AWGManager
 
 from managers.awg_manager import AWGManager
@@ -1859,3 +1861,193 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         client.setdefault('userData', {})['clientName'] = new_name
         self._save_clients_table(clients_table)
         return {'status': 'success', 'name': new_name}
+
+    # ----- Cloudflare WARP egress (issue #398, v1) ---------------------------
+    #
+    # The identity lives beside server.json, in <config dir>/warp: the same
+    # account.toml and warp0.conf an AmneziaWG instance keeps, so a profile
+    # registered for one can serve the other. The tunnel is the core's own
+    # WireGuard outbound, and warp_service says what "bound" makes of a
+    # configuration. Nothing here puts the private key on a command line.
+
+    # Seconds the one request of the live probe may take: the tunnel answers
+    # or it does not.
+    WARP_PROBE_CURL = 12
+    # The identity proof asks a core that has just started: as many attempts
+    # as a fresh identity reasonably gets to complete its first handshake,
+    # each bounded, so a dead one is refuted in under a minute and a half.
+    WARP_PROBE_TRIES = 8
+    WARP_PROBE_ATTEMPT = 6
+
+    def warp_dir(self):
+        return '%s/warp' % self._config_dir()
+
+    def _in_container(self, script, timeout=60):
+        """Run a shell snippet inside the instance container as root."""
+        command = 'docker exec %s sh -c %s' % (
+            shlex.quote(self.container_name), shlex.quote(str(script)))
+        return self.ssh.run_sudo_command(command, timeout=timeout)
+
+    def warp_identity(self):
+        """(account.toml, warp0.conf) kept for this instance; '' for a file
+        that is not there. Read from the host directory the container mounts,
+        so a stopped container is never mistaken for a missing identity. The
+        content comes back over the SSH channel: only the file names reach
+        the command line."""
+        def read(name):
+            out, _, code = self.ssh.run_sudo_command(
+                'cat %s' % shlex.quote('%s/%s' % (self.warp_dir(), name)))
+            return out.strip() if code == 0 else ''
+        return read('account.toml'), read('warp0.conf')
+
+    def warp_has_identity(self):
+        """True when both credential files are there and not empty."""
+        _, _, code = self.ssh.run_sudo_command(
+            'test -s %s/account.toml && test -s %s/warp0.conf'
+            % (self.warp_dir(), self.warp_dir()))
+        return code == 0
+
+    def warp_forget_identity(self):
+        """Remove the identity of this instance from its config directory."""
+        _, err, code = self.ssh.run_sudo_command(
+            'rm -rf %s' % shlex.quote(self.warp_dir()))
+        if code != 0:
+            raise RuntimeError('Could not remove the WARP identity: '
+                               + (err or '').strip()[:200])
+
+    def warp_outbound(self):
+        """The core's WireGuard outbound for the identity kept here."""
+        account, profile = self.warp_identity()
+        return ws.warp_outbound(profile, account)
+
+    def warp_bound(self):
+        """Whether the live configuration egresses through the tunnel."""
+        return ws.config_warp_bound(self._get_server_json() or {})
+
+    def warp_stale(self):
+        """(bound, stale): whether the live configuration egresses through
+        the tunnel, and whether its outbound no longer is the identity on
+        disk, as after a restore from backup or a new registration."""
+        live = [item for item in (self._get_server_json() or {}).get('outbounds') or []
+                if ws.is_warp_outbound(item)]
+        if not live:
+            return False, False
+        try:
+            return True, live[0] != self.warp_outbound()
+        except ws.SrvWarpError:
+            # No readable identity behind a bound configuration: the tunnel
+            # cannot work until the instance is bound again.
+            return True, True
+
+    def _live_config(self):
+        config = self._get_server_json()
+        if not config:
+            raise RuntimeError('Xray live config is unavailable')
+        return config
+
+    def warp_bind(self):
+        """Egress through the tunnel from now on.
+
+        The configuration is proven with the core, installed and the restart
+        watched before this returns (see _write_server_json); a core that
+        does not come back gets the previous one restored.
+        """
+        config = self._live_config()
+        ws.apply_warp_binding(config, self.warp_outbound())
+        self._write_server_json(config, restart=True)
+
+    def warp_unbind(self):
+        """Egress directly again. False when nothing was bound."""
+        config = self._live_config()
+        if not ws.remove_warp_binding(config):
+            return False
+        self._write_server_json(config, restart=True)
+        return True
+
+    def warp_keep_bound(self, config):
+        """A configuration on its way to the file while the instance is
+        linked: the outbound, probe and rules go back in, whatever an editor
+        did to them. Otherwise a pasted older configuration would drop the
+        tunnel and put client traffic back on the server's own address.
+        """
+        ws.apply_warp_binding(config, self.warp_outbound())
+
+    def warp_probe(self, timeout=None):
+        """Whether the live core's tunnel carries traffic.
+
+        One request through the loopback proxy, answered by Cloudflare's
+        trace: ``warp=on`` only when it arrived through WARP. ``ok`` is False
+        for every other answer, including none at all.
+        """
+        wait = int(timeout or self.WARP_PROBE_CURL)
+        out, err, code = self._in_container(
+            'curl -s -m %d -x http://127.0.0.1:%d %s'
+            % (wait, ws.WARP_PROBE_PORT, ws.WARP_PROBE_URL),
+            timeout=wait + 15)
+        through, ip = ws.warp_probe_verdict(out)
+        return {'ok': through, 'ip': ip, 'detail': self._probe_detail(out, err, code)}
+
+    @staticmethod
+    def _probe_detail(out, err, code):
+        """Why a probe said no, in a form that is safe to log: the end of
+        what came back, without the address the request arrived from."""
+        text = (out or err or '').strip()
+        if not text:
+            return 'no answer (curl exit %s)' % code
+        return '; '.join(line for line in text.splitlines()
+                         if not line.startswith('ip='))[-300:]
+
+    # A throwaway container from the instance's own image runs a core with
+    # that one outbound and nothing else; one request goes through its
+    # tunnel; the container is gone. The configuration arrives on a quoted
+    # heredoc of a script that ``run_sudo_script`` uploads over SFTP.
+    _WARP_IDENTITY_PROBE = """docker run --rm -i --entrypoint="" __IMAGE__ sh -c '
+umask 077
+cat > /tmp/.warp-probe.json
+/usr/bin/xray run -c /tmp/.warp-probe.json -format json >/tmp/.warp-probe.log 2>&1 &
+core=$!
+i=0
+while [ "$i" -lt __TRIES__ ]; do
+  if curl -s -m __CURL__ -x http://127.0.0.1:__PORT__ __URL__ > /tmp/.warp-trace 2>/dev/null; then
+    break
+  fi
+  sleep 1
+  i=$((i+1))
+done
+cat /tmp/.warp-trace 2>/dev/null
+echo
+tail -n 8 /tmp/.warp-probe.log 2>/dev/null || true
+kill "$core" 2>/dev/null
+' <<'__WARP_PROBE_CONFIG__'
+__CONFIG__
+__WARP_PROBE_CONFIG__
+"""
+
+    def warp_prove_identity(self, outbound, timeout=None):
+        """Prove an identity works before the live configuration changes.
+
+        A dead identity fails here and nowhere else: had it gone into the
+        live configuration, the instance would have been cut off until the
+        link was undone. ``warp-out`` from a freshly registered or imported
+        identity is the argument. The live core does its own handshake with
+        the same identity afterwards.
+        """
+        tries = int(timeout or self.WARP_PROBE_TRIES)
+        attempt = self.WARP_PROBE_ATTEMPT
+        probe = {'log': {'loglevel': 'warning'}, 'inbounds': [],
+                 'outbounds': [], 'routing': {'rules': []}}
+        ws.apply_warp_binding(probe, outbound)
+        script = (self._WARP_IDENTITY_PROBE
+                  .replace('__IMAGE__', shlex.quote(self.image_name))
+                  .replace('__TRIES__', str(max(1, tries)))
+                  .replace('__CURL__', str(attempt))
+                  .replace('__PORT__', str(ws.WARP_PROBE_PORT))
+                  .replace('__URL__', shlex.quote(ws.WARP_PROBE_URL))
+                  # the line on its own: the heredoc delimiter must stay
+                  .replace('__CONFIG__\n', json.dumps(probe) + '\n'))
+        out, err, code = self.ssh.run_sudo_script(
+            script, timeout=tries * (attempt + 1) + 30)
+        # The trace ends with an empty line; what follows is the core's log.
+        through, ip = ws.warp_probe_verdict((out or '').split('\n\n', 1)[0])
+        return {'ok': through, 'ip': ip,
+                'detail': self._probe_detail(out, err, code)}
