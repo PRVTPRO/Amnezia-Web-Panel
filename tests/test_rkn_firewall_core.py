@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -715,8 +716,31 @@ esac
         run_env = dict(self.env)
         if env:
             run_env.update(env)
-        return subprocess.run([BASH, str(path), *[str(a) for a in argv]],
-                              capture_output=True, text=True, timeout=120, env=run_env)
+        # timeout у subprocess.run убивает только bash: внук (tar/systemctl)
+        # остаётся жив, держит пайп, и communicate висит бесконечно. Поэтому
+        # запускаем в отдельной сессии и убиваем всё дерево процессов.
+        proc = subprocess.Popen([BASH, str(path), *[str(a) for a in argv]],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, env=run_env,
+                                start_new_session=(os.name == 'posix'))
+        try:
+            out, err = proc.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            if os.name == 'posix':
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+            else:
+                subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                               capture_output=True)
+            try:
+                out, err = proc.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                out, err = '', 'driver hung and could not be killed'
+            raise AssertionError('driver timed out (killed process tree): %s'
+                                 % (err or '')[-400:])
+        return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
     def driver(self, func, *args, env=None):
         return self.run_code('%s "$@"' % func, [str(a) for a in args], env=env)
@@ -1377,6 +1401,9 @@ class UninstallArchiveTests(SandboxCase):
         self.assertTrue(found, 'uninstall archive not created')
         return found[-1]
 
+    @unittest.skipUnless(os.name == 'posix',
+                         'архив uninstall проверяется tar/systemctl: на Windows '
+                         'bsdtar трактует пути с диском как удалённый хост')
     def test_archive_contains_logs_units_and_live_diagnostics(self):
         self._seed_units()
         (self.sb.conf / 'keep.me').write_text('x', encoding='utf-8')
