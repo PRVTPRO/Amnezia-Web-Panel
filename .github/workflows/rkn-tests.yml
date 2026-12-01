@@ -53,6 +53,11 @@ jobs:
             container: debian:12
             slug: debian-12
             suite: scripts
+          - label: debian:13 (container, py3.13)
+            os: ubuntu-latest
+            container: debian:13
+            slug: debian-13
+            suite: scripts
     steps:
       # apt идёт раньше checkout: в debian:11/12 нет git, а actions/checkout
       # берёт его из PATH контейнера (node раннер подкладывает сам).
@@ -129,10 +134,12 @@ jobs:
       - name: Run RKN tests (script suite in container)
         if: matrix.suite == 'scripts'
         run: |
+          # test_rknblock_verification импортирует app.py и требует fastapi,
+          # которого нет в контейнере без зависимостей панели. Этот файл
+          # проверяется на ubuntu-раннерах, здесь — только скриптовая логика.
           .venv/bin/python -m pytest \
             tests/test_rkn_firewall_core.py \
             tests/test_rkn_installer_matrix.py \
-            tests/test_rknblock_verification.py \
             -q -rs
 
   netns:

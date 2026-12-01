@@ -611,6 +611,20 @@ class Sandbox:
         self._write_iptables('ip6tables', 'ipt6.json')
         self._write_ipset()
         self._write_restore(RESTORE_NAMES)
+        # На Linux-раннере в PATH есть настоящий iptables-legacy/ip6tables-legacy.
+        # Тогда detect_backend видит второй реальный бинарь и честно возвращает
+        # mismatch — но это тот же xtables, просто с другим именем. Алиас на
+        # заглушку моделирует прод, где оба имени ведут на один файл. На Windows
+        # симлинк недоступен, но там и настоящего legacy-бинаря нет.
+        for alias, target in (('iptables-legacy', 'iptables'),
+                              ('ip6tables-legacy', 'ip6tables')):
+            link = self.bin / alias
+            if link.exists():
+                continue
+            try:
+                link.symlink_to(self.bin / target)
+            except OSError:
+                pass
 
     def _write_bytes(self, path, text):
         path.write_bytes(text.replace('\r\n', '\n').encode('utf-8'))
