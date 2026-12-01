@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
@@ -368,7 +369,21 @@ exit 0
 
 SYSTEMCTL_STUB = '''#!/usr/bin/env bash
 echo "$*" >> "$SANDBOX/systemctl.log"
-if [ "$1" = "is-enabled" ]; then echo enabled; fi
+case "$1" in
+    list-unit-files)
+        # Реальные юниты песочницы: так uninstall-архив и проверка остатков
+        # видят то же, что systemd на хосте.
+        for f in "$SANDBOX/units"/*.service "$SANDBOX/units"/*.timer; do
+            [ -e "$f" ] && basename "$f"
+        done
+        exit 0
+        ;;
+    is-enabled) echo "${SYSTEMCTL_ENABLED:-enabled}"; exit 0 ;;
+    is-active)
+        [ -e "$SANDBOX/units/${2:-none}" ] && exit 0
+        exit 3
+        ;;
+esac
 exit 0
 '''
 
@@ -1321,6 +1336,206 @@ fi
 exit 0
 '''
 
+# sha256sum, который валит только проверку `-c`: имитация повреждённого архива
+# (сам архив при этом пишется настоящей утилитой).
+def sha_check_fail_stub():
+    real = (shutil.which('sha256sum') or '/usr/bin/sha256sum').replace('\\', '/')
+    return ('#!/usr/bin/env bash\n'
+            'if [ "$1" = "-c" ] || [ "$1" = "--check" ]; then\n'
+            '    echo "sha256sum: WARNING: computed checksum did NOT match" >&2\n'
+            '    exit 1\n'
+            'fi\n'
+            'exec "%s" "$@"\n' % real)
+
+
+def archive_member(path):
+    """То же отображение, что _abs_member в скрипте (member в tar uninstall)."""
+    p = str(path).replace('\\', '/')
+    m = re.match(r'^([A-Za-z]):/(.*)$', p)
+    if m:
+        return 'drive-%s/%s' % (m.group(1), m.group(2))
+    return p[1:] if p.startswith('/') else p
+
+
+def tar_members(path):
+    with tarfile.open(str(path), 'r:gz') as tf:
+        names = tf.getnames()
+    return {n[2:] if n.startswith('./') else n for n in names}
+
+
+class UninstallArchiveTests(SandboxCase):
+    """B1: архив uninstall полный; B2: teardown только после sha256sum -c."""
+
+    def _seed_units(self):
+        for name in ('rkn-extra-block.service', 'rkn-extra-block.timer',
+                     'rkn-extra-block-ensure.service', 'rkn-extra-block-ensure.timer',
+                     'rkn-agent.service', 'rkn-agent.timer'):
+            (self.sb.units / name).write_text('[Unit]\n', encoding='utf-8')
+
+    def _archive(self):
+        found = sorted(self.sb.backups.glob('rkn-uninstall-*/source.tgz'))
+        self.assertTrue(found, 'uninstall archive not created')
+        return found[-1]
+
+    def test_archive_contains_logs_units_and_live_diagnostics(self):
+        self._seed_units()
+        (self.sb.conf / 'keep.me').write_text('x', encoding='utf-8')
+        (self.sb.data / 'marker').write_text('x', encoding='utf-8')
+        (self.sb.sbin / 'rkn-extra-block').write_text('x', encoding='utf-8')
+        (self.sb.sbin / 'rkn-agent-collect').write_text('x', encoding='utf-8')
+        (self.sb.tmp / 'rkn-scans.json').write_text('[]', encoding='utf-8')
+        self.sb.log.write_text('log line\n', encoding='utf-8')
+
+        proc = self.sb.driver('cmd_uninstall', env={'FAKE_DOCKER_DRIVER': 'iptables'})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        archive = self._archive()
+        self.assertTrue((archive.parent / 'source.tgz.sha256').exists())
+        self.assertTrue((archive.parent / 'diagnostic.txt').exists())
+        names = tar_members(archive)
+        for expected in (archive_member(self.sb.conf),
+                         archive_member(self.sb.data),
+                         archive_member(self.sb.log),
+                         archive_member(self.sb.tmp / 'rkn-scans.json'),
+                         archive_member(self.sb.sbin / 'rkn-extra-block'),
+                         archive_member(self.sb.sbin / 'rkn-agent-collect'),
+                         archive_member(self.sb.units / 'rkn-extra-block.service'),
+                         archive_member(self.sb.units / 'rkn-extra-block.timer'),
+                         archive_member(self.sb.units / 'rkn-agent.service'),
+                         archive_member(self.sb.units / 'rkn-agent.timer'),
+                         'diagnostics/nft.ruleset',
+                         'diagnostics/units.txt',
+                         'MANIFEST.tsv'):
+            self.assertIn(expected, names, sorted(names))
+        # .sha256 ссылается на файл относительно своего каталога, а не абсолютным путём
+        sidecar = (archive.parent / 'source.tgz.sha256').read_text(encoding='utf-8')
+        self.assertIn('source.tgz', sidecar)
+        self.assertNotIn(str(archive.parent), sidecar)
+
+    def test_uninstall_removes_agent_units_and_repeats_cleanly(self):
+        self._seed_units()
+        (self.sb.conf / 'state').write_text('off', encoding='utf-8')
+        env = {'FAKE_DOCKER_DRIVER': 'iptables'}
+        first = self.sb.driver('cmd_uninstall', env=env)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        for name in ('rkn-agent.service', 'rkn-agent.timer'):
+            self.assertFalse((self.sb.units / name).exists(), name)
+        units = self.sb.driver('cmd_uninstall', env=env)  # повторный запуск
+        self.assertEqual(units.returncode, 0, units.stdout + units.stderr)
+        listed = self.sb.run_code('systemctl list-unit-files "rkn*"')
+        self.assertNotIn('rkn-agent', listed.stdout, listed.stderr)
+
+    def test_checksum_mismatch_aborts_before_teardown(self):
+        (self.sb.conf / 'keep.me').write_text('x', encoding='utf-8')
+        failbin = self.sb.tmp / 'shabin'
+        failbin.mkdir()
+        self.sb._write_bytes(failbin / 'sha256sum', sha_check_fail_stub())
+        env = {'PATH': str(failbin) + os.pathsep + self.sb.env['PATH'],
+               'FAKE_DOCKER_DRIVER': 'iptables'}
+        proc = self.sb.driver('cmd_uninstall', env=env)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue((self.sb.conf / 'keep.me').exists())
+        self.assertIn('verification failed', (proc.stdout + proc.stderr).lower())
+        # архив собран, но teardown не начался: никаких .old-* каталогов
+        self.assertFalse(list(self.sb.tmp.glob('conf.old-*')))
+
+
+class RestoreTests(SandboxCase):
+    def _seed(self):
+        (self.sb.conf / 'config').write_text('RKN_DOCKER_ENFORCEMENT=auto\n', encoding='utf-8')
+        (self.sb.conf / 'state').write_text('off', encoding='utf-8')
+        (self.sb.conf / 'keep.me').write_text('payload', encoding='utf-8')
+        (self.sb.cache / 'nets.map').write_text('001.002.003.000\t001.002.003.255\tTEST\n',
+                                                encoding='utf-8')
+        (self.sb.data / 'marker').write_text('x', encoding='utf-8')
+        (self.sb.sbin / 'rkn-extra-block').write_text('#!/usr/bin/env bash\nexit 0\n',
+                                                      encoding='utf-8')
+        (self.sb.sbin / 'rkn-agent-collect').write_text('x', encoding='utf-8')
+        (self.sb.tmp / 'rkn-scans.json').write_text('[]', encoding='utf-8')
+        for name in ('rkn-extra-block.service', 'rkn-extra-block.timer',
+                     'rkn-extra-block-ensure.service', 'rkn-extra-block-ensure.timer',
+                     'rkn-agent.service', 'rkn-agent.timer'):
+            (self.sb.units / name).write_text('[Unit]\n', encoding='utf-8')
+
+    def _uninstall(self):
+        proc = self.sb.driver('cmd_uninstall', env={'FAKE_DOCKER_DRIVER': 'iptables'})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        found = sorted(self.sb.backups.glob('rkn-uninstall-*/source.tgz'))
+        self.assertTrue(found)
+        return str(found[-1]).replace('\\', '/')
+
+    def _restore(self, archive):
+        return self.sb.driver('cmd_restore', '--archive', archive,
+                              env={'FAKE_DOCKER_DRIVER': 'iptables'})
+
+    def test_restore_returns_working_state_and_verify_zero(self):
+        self._seed()
+        archive = self._uninstall()
+        self.assertFalse(self.sb.conf.exists())
+        self.assertFalse((self.sb.units / 'rkn-agent.service').exists())
+
+        proc = self._restore(archive)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue((self.sb.conf / 'state').exists())
+        self.assertEqual((self.sb.conf / 'keep.me').read_text(encoding='utf-8'), 'payload')
+        self.assertTrue((self.sb.cache / 'nets.map').exists())
+        self.assertTrue((self.sb.data / 'marker').exists())
+        self.assertTrue((self.sb.tmp / 'rkn-scans.json').exists())
+        self.assertTrue((self.sb.units / 'rkn-extra-block.service').exists())
+        self.assertTrue((self.sb.units / 'rkn-agent.service').exists())
+
+        verify = self.sb.driver('cmd_verify', env={'FAKE_DOCKER_DRIVER': 'iptables'})
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        self.assertIn('OK:', verify.stdout)
+
+    def test_restore_is_idempotent(self):
+        self._seed()
+        archive = self._uninstall()
+        self.assertEqual(self._restore(archive).returncode, 0)
+        second = self._restore(archive)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        verify = self.sb.driver('cmd_verify', env={'FAKE_DOCKER_DRIVER': 'iptables'})
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+
+    def test_restore_rejects_missing_archive(self):
+        proc = self.sb.driver('cmd_restore', '--archive', '/nonexistent/source.tgz',
+                              env={'FAKE_DOCKER_DRIVER': 'iptables'})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('restore:', proc.stderr)
+        self.assertIn('/nonexistent/source.tgz', proc.stderr)
+
+
+class ModeReasonTests(SandboxCase):
+    def test_mixed_v6_without_docker_user_is_explained(self):
+        self.sb.set_ipt({'INPUT': [], 'OUTPUT': [],
+                         'FORWARD': [['-j', 'DOCKER-USER']], 'DOCKER-USER': []})
+        self.sb.set_ipt({'INPUT': [], 'OUTPUT': [], 'FORWARD': []}, 'ipt6.json')
+        (self.sb.conf / 'state').write_text('on', encoding='utf-8')
+        self.sb.set_sets(sets_payload(in6=('2001:db8::/32',),
+                                      out6=('2001:db8:1::/48',)))
+        proc = self.sb.driver('cmd_status', env={'FAKE_DOCKER_DRIVER': 'iptables',
+                                                'RKN_HAVE6': '1',
+                                                'RKN_VERIFY_DELAY': '0'})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn('mode: mixed', proc.stdout)
+        # `mode:` остаётся прежним машинным полем для панели
+        self.assertRegex(proc.stdout, r'(?m)^  mode: (docker|mixed|forward)$')
+        reason = re.search(r'(?m)^  mode_reason: (.+)$', proc.stdout)
+        self.assertIsNotNone(reason, proc.stdout)
+        self.assertTrue(reason.group(1).startswith('v6: '), reason.group(1))
+        self.assertIn('DOCKER-USER', reason.group(1))
+
+    def test_docker_both_families_reason_names_docker(self):
+        chains = {'INPUT': [], 'OUTPUT': [],
+                  'FORWARD': [['-j', 'DOCKER-USER']], 'DOCKER-USER': []}
+        self.sb.set_ipt(chains)
+        self.sb.set_ipt(chains, 'ipt6.json')
+        (self.sb.conf / 'state').write_text('off', encoding='utf-8')
+        proc = self.sb.driver('cmd_status', env={'FAKE_DOCKER_DRIVER': 'iptables',
+                                                'RKN_HAVE6': '1'})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn('mode: docker', proc.stdout)
+        self.assertIn('mode_reason: v4: docker, v6: docker', proc.stdout)
+
 
 class FrontendSweepTests(SandboxCase):
     def _mixed_states(self):
@@ -1832,7 +2047,7 @@ class V6BackendConsistencyTests(SandboxCase):
 class JumpIdempotencyTests(SandboxCase):
     """Топология не должна дублировать jump: Docker и ensure работают вместе.
 
-    Основание: хост с legacy-iptables, 2026-12-01 17:22 (14:22 UTC), 17 из 120 проверок с
+    Основание: контрольный хост, 2026-12-01 17:22 (14:22 UTC), 17 из 120 проверок с
     `ip6tables FORWARD -> DOCKER-USER jump positions: 2`.
     """
 
@@ -1926,7 +2141,7 @@ class JumpIdempotencyTests(SandboxCase):
         self.assertEqual(forward[0], ['-j', 'FOREIGN_CHAIN'])
 
     def test_read_failure_does_not_create_duplicate_jump(self):
-        # Причина (хост с legacy-iptables): отказ `-S FORWARD` считался «правил нет» -> второй jump
+        # Причина (контрольный хост): отказ `-S FORWARD` считался «правил нет» -> второй jump
         self._docker_host()
         env = self._env()
         self.assert_rc(self.sb.driver('cmd_on', env=env))
@@ -1991,7 +2206,7 @@ class ChainReadStateTests(SandboxCase):
 
     def test_incompatible_without_owner_means_absent(self):
         # xtables-nft 1.8.9 отвечает «is incompatible, use 'nft' tool» и на
-        # ОТСУТСТВУЮЩУЮ цепочку (регрессия 2026-12-01, хосты с legacy-таблицами). Владелец
+        # ОТСУТСТВУЮЩУЮ цепочку (регрессия 2026-12-01, хост с xtables-nft). Владелец
         # цепочку не видит (legacy — No chain, nft list chain пусто) => её нет.
         env = {'FAKE_DOCKER_DRIVER': 'iptables', 'RKN_HAVE6': '1',
                'IPT_INCOMPAT_S': 'DOCKER-USER'}
@@ -2069,7 +2284,7 @@ class ChainReadStateTests(SandboxCase):
 class NftIncompatOwnerTests(SandboxCase):
     """«is incompatible» от xtables-nft — не доказательство существования цепочки.
 
-    Регрессия 2026-12-01 (хосты с legacy-таблицами): xtables-nft 1.8.9 отвечает так и на
+    Регрессия 2026-12-01 (хост с xtables-nft): xtables-nft 1.8.9 отвечает так и на
     ОТСУТСТВУЮЩУЮ цепочку, если таблица filter в nft помечена как чужая. Скрипт
     считал это существованием DOCKER-USER, включал docker-режим для v6 и падал:
     `Chain 'DOCKER-USER' does not exist` -> topology_failed каждую минуту, а
@@ -2260,6 +2475,108 @@ class V6RequirementTests(SandboxCase):
         self.assertNotIn('v6 sets are empty', verify.stderr)
         status = self.sb.driver('cmd_status', env=env)
         self.assertIn('health: ok', status.stdout)
+
+
+class LastErrorRefreshTests(SandboxCase):
+    """last_error — текущая причина: ложное «v6 empty» не должно залипать."""
+
+    STALE = ('v6 sets empty, lists update required '
+             '(IPv6 present, v6 traffic is not filtered)')
+
+    def _host(self, in6=(), out6=()):
+        self.sb.set_ipt({'INPUT': [], 'OUTPUT': [],
+                         'FORWARD': [['-j', 'DOCKER-USER']], 'DOCKER-USER': []})
+        self.sb.set_sets(sets_payload(in6=in6, out6=out6))
+        return {'FAKE_DOCKER_DRIVER': 'iptables', 'RKN_HAVE6': '1',
+                'RKN_VERIFY_DELAY': '0'}
+
+    def _last_error(self):
+        return (self.sb.conf / 'last_error').read_text(encoding='utf-8').strip()
+
+    def _ipset_v6_unreadable(self):
+        # Подменяем сам бинарь в sandbox/bin: preamble ставит его первым в PATH,
+        # поэтому отдельный каталог в PATH был бы перекрыт.
+        real = self.sb.bin / 'ipset'
+        backup = self.sb.tmp / 'ipset.real'
+        shutil.copy2(real, backup)
+        self.addCleanup(shutil.copy2, backup, real)
+        self.sb._write_bytes(real, (
+            '#!/usr/bin/env bash\n'
+            'case "$*" in\n'
+            '  *list*rkn_extra_in6*|*list*rkn_extra_out6*)\n'
+            '    echo "ipset: cannot read set" >&2; exit 1 ;;\n'
+            'esac\n'
+            'exec "%s" "$@"\n' % str(backup).replace('\\', '/')))
+
+    def test_stale_v6_error_is_cleared_when_sets_are_not_empty(self):
+        env = self._host(in6=('2001:db8::/32',), out6=('2001:db8:1::/48',))
+        self.assert_rc(self.sb.driver('cmd_on', env=env))
+        # Текст пишем внутри того же shell, что и verify: preamble каждого
+        # вызова сам выполняет status (и мог бы очистить файл до проверки).
+        proc = self.sb.run_code(
+            'printf "%s\\n" "$STALE_TEXT" > "$LAST_ERROR_FILE"\n'
+            'cmd_verify; echo "rc=$?"\n'
+            'echo "last_error=[$(cat "$LAST_ERROR_FILE")]"\n',
+            env=dict(env, STALE_TEXT=self.STALE))
+        self.assertIn('rc=0', proc.stdout, proc.stdout + proc.stderr)
+        self.assertNotIn('v6 sets are empty', proc.stderr)
+        self.assertIn('last_error=[]', proc.stdout)
+
+        status = self.sb.driver('cmd_status', env=env)
+        self.assertIn('health: ok', status.stdout)
+        self.assertIn('lists_health: ok', status.stdout)
+        self.assertNotIn('last_error:', status.stdout)
+        self.assertNotIn('lists_reason:', status.stdout)
+
+    def test_restored_v6_sets_clear_sticky_error(self):
+        env = self._host()                      # v6-наборы пусты
+        self.assert_rc(self.sb.driver('cmd_on', env=env))
+        self.assertIn('v6 sets empty', self._last_error())
+        status = self.sb.driver('cmd_status', env=env)
+        self.assertIn('lists_health: degraded', status.stdout)
+        self.assertIn('health: failed', status.stdout)
+
+        # наборы восстановлены (как после update): verify снимает залипший текст
+        self.sb.set_sets(sets_payload(in6=('2001:db8::/32',),
+                                      out6=('2001:db8:1::/48',)))
+        verify = self.sb.driver('cmd_verify', env=env)
+        self.assert_rc(verify, 0)
+        self.assertEqual(self._last_error(), '')
+        status = self.sb.driver('cmd_status', env=env)
+        self.assertIn('health: ok', status.stdout)
+        self.assertNotIn('lists_health: degraded', status.stdout)
+
+    def test_unreadable_v6_sets_are_unknown_not_empty(self):
+        env = self._host(in6=('2001:db8::/32',), out6=('2001:db8:1::/48',))
+        self.assert_rc(self.sb.driver('cmd_on', env=env))
+        self._ipset_v6_unreadable()
+
+        proc = self.sb.run_code(
+            'printf "%s\\n" "$STALE_TEXT" > "$LAST_ERROR_FILE"\n'
+            'cmd_verify; echo "rc=$?"\n'
+            'echo "last_error=[$(cat "$LAST_ERROR_FILE")]"\n',
+            env=dict(env, STALE_TEXT=self.STALE))
+        self.assertIn('rc=0', proc.stdout, proc.stdout + proc.stderr)
+        self.assertNotIn('v6 sets are empty', proc.stderr)
+        self.assertIn('cannot be read', proc.stderr)
+        self.assertIn('last_error=[]', proc.stdout)
+
+        status = self.sb.driver('cmd_status', env=env)
+        self.assertIn('lists_health: ok', status.stdout)
+        self.assertIn('lists_reason: v6 sets cannot be read', status.stdout)
+        self.assertNotIn('lists_health: degraded', status.stdout)
+
+    def test_failed_verify_does_not_clear_last_error(self):
+        env = self._host(in6=('2001:db8::/32',), out6=('2001:db8:1::/48',))
+        self.assert_rc(self.sb.driver('cmd_on', env=env))
+        self.sb.run_code('iptables -D INPUT 1', env=env)
+        # текст пишем после поломки: preamble каждого вызова выполняет status,
+        # который на здоровой топологии законно чистит last_error
+        (self.sb.conf / 'last_error').write_text('manual: still broken\n', encoding='utf-8')
+
+        verify = self.sb.driver('cmd_verify', env=env)
+        self.assert_rc(verify, 1)
+        self.assertIn('manual: still broken', self._last_error())
 
 
 class ColdStartTransactionTests(SandboxCase):

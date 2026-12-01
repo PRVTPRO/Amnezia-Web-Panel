@@ -15,7 +15,7 @@
 #
 # Команды: on | off | status | verify | update | boot | ensure-jumps | repair |
 #           set флаг=on|off... | log on|off|status | scan [файлы...] |
-#           clearscans | uninstall
+#           clearscans | uninstall | restore --archive <файл>
 #
 # Кэш/состояние:
 #   /etc/rkn-extra-block/{state,config,block_*,log_*,last_update,last_error,baseline}
@@ -44,6 +44,12 @@ CACHE_MAX_AGE_DAYS=30
 
 UNIT_SERVICE="${UNIT_SERVICE:-/etc/systemd/system/rkn-extra-block.service}"
 UNIT_TIMER="${UNIT_TIMER:-/etc/systemd/system/rkn-extra-block.timer}"
+UNIT_DIR="${UNIT_DIR:-$(dirname "$UNIT_SERVICE")}"
+# Юниты сборщика логов RKN: uninstall обязан снимать их файлы, иначе панельный
+# RKN_UNINSTALL_PROBE видит остаток (LEFTOVER_PATH) и возвращает
+# `uninstall residue`. По умолчанию лежат рядом с юнитами контура.
+UNIT_AGENT_SERVICE="${UNIT_AGENT_SERVICE:-$UNIT_DIR/rkn-agent.service}"
+UNIT_AGENT_TIMER="${UNIT_AGENT_TIMER:-$UNIT_DIR/rkn-agent.timer}"
 SBIN_DIR="${SBIN_DIR:-/usr/local/sbin}"
 BACKUP_ROOT="${BACKUP_ROOT:-/root/backups}"
 SCAN_LOG="${SCAN_LOG:-/var/log/rkn-scans.json}"
@@ -70,7 +76,16 @@ lock() {
 
 get_state() { [ -f "$STATE_FILE" ] && cat "$STATE_FILE" 2>/dev/null || echo "off"; }
 set_state() { mkdir -p "$(dirname "$STATE_FILE")"; echo "$1" > "$STATE_FILE"; }
-set_last_error() { mkdir -p "$(dirname "$LAST_ERROR_FILE")"; echo "$1" > "$LAST_ERROR_FILE" 2>/dev/null; }
+set_last_error() {
+    mkdir -p "$(dirname "$LAST_ERROR_FILE")" 2>/dev/null || true
+    if [ -n "${1:-}" ]; then
+        echo "$1" > "$LAST_ERROR_FILE" 2>/dev/null
+    else
+        # Нет текущей причины — файл именно пуст (а не один перевод строки),
+        # иначе status печатает `last_error: ` с пустым значением.
+        : > "$LAST_ERROR_FILE" 2>/dev/null
+    fi
+}
 
 # --- флаги направлений (block_in/block_out/log_in/log_out) -------------------
 # Файл-флаг: $CONF_DIR/<flag>, содержимое on|off. Отсутствие файла = on.
@@ -243,7 +258,7 @@ _xt_chain_probe() { # $1=bin $2=chain
 }
 
 # Проверка владельца цепочки: legacy-бинарь и/или nft.
-# ВАЖНО (регрессия 2026-12-01, хосты с legacy-таблицами): xtables-nft 1.8.9 отвечает
+# ВАЖНО (регрессия 2026-12-01, хост с xtables-nft): xtables-nft 1.8.9 отвечает
 # "chain 'X' in table 'filter' is incompatible, use 'nft' tool" и на НЕ
 # существующую цепочку, если таблица filter помечена как созданная не им.
 # Поэтому такой ответ сам по себе НЕ доказывает существование цепочки —
@@ -372,6 +387,9 @@ _bin_owns_score() { # $1=bin
 _select_family() { # 4|6
     local fam="$1" bins b real i seen vis_idx=-1 own_idx=-1 best_score=0 score
     local -a rep_bins=() rep_reals=()
+    # Причина выбранного режима для status (S4): docker | no DOCKER-USER |
+    # select_failed. Сбрасываем на каждом входе, чтобы не тащить чужое значение.
+    SEL_CAUSE="select_failed"
     bins=$(_family_bins "$fam")
     for b in $bins; do
         command -v "$b" >/dev/null 2>&1 || continue
@@ -413,17 +431,20 @@ _select_family() { # 4|6
     if [ "$vis_idx" -ge 0 ]; then
         _set_family_bin "$fam" "${rep_bins[$vis_idx]}"
         if [ "$fam" = "6" ]; then DOCKER_USER6=1; else DOCKER_USER4=1; fi
+        SEL_CAUSE="docker"
         return 0
     fi
     if [ "$owners" -eq 1 ] && [ "$chains_seen" -ge 1 ]; then
         _set_family_bin "$fam" "${rep_bins[$owner_idx]}"
         if [ "$fam" = "6" ]; then DOCKER_USER6=1; else DOCKER_USER4=1; fi
+        SEL_CAUSE="docker"
         return 0
     fi
 
     if [ "${#rep_bins[@]}" -eq 1 ]; then
         _set_family_bin "$fam" "${rep_bins[0]}"
         if [ "$fam" = "6" ]; then DOCKER_USER6=0; else DOCKER_USER4=0; fi
+        SEL_CAUSE="no DOCKER-USER"
         return 0
     fi
 
@@ -437,6 +458,7 @@ _select_family() { # 4|6
     if [ "$own_idx" -ge 0 ]; then
         _set_family_bin "$fam" "${rep_bins[$own_idx]}"
         if [ "$fam" = "6" ]; then DOCKER_USER6=0; else DOCKER_USER4=0; fi
+        SEL_CAUSE="no DOCKER-USER"
         return 0
     fi
 
@@ -445,6 +467,7 @@ _select_family() { # 4|6
         # предпочтительный backend и дальше работаем только им (запись+чтение).
         _set_family_bin 6 "${rep_bins[0]}"
         DOCKER_USER6=0
+        SEL_CAUSE="no DOCKER-USER"
         return 0
     fi
     BACKEND_ERROR="mismatch"; return 1
@@ -458,6 +481,10 @@ detect_backend() {
     MODE4="forward"; MODE6="forward"
     DOCKER_USER4=0; DOCKER_USER6=0
     IPT4="iptables"; IPT6="ip6tables"
+    # Причина режима по семействам (status: mode_reason). По умолчанию v6 не
+    # участвует — тогда его «forward» не должен выглядеть необъяснимым mixed.
+    MODE_CAUSE4="forward"; MODE_CAUSE6="no IPv6"
+    SEL_CAUSE="select_failed"
     case "$BACKEND_LAYER" in
         absent|unsupported|unknown)
             if ! command -v iptables >/dev/null 2>&1; then
@@ -466,9 +493,11 @@ detect_backend() {
             if [ "$BACKEND_LAYER" = "unsupported" ]; then
                 # host-only: режим не используется, но читать/писать надо тем же
                 # бинарём, что и rest; иначе verify смотрит в чужой backend.
-                _select_family 4 || { IPT4="iptables"; BACKEND_ERROR=""; }
+                if _select_family 4; then MODE_CAUSE4="$SEL_CAUSE"
+                else IPT4="iptables"; BACKEND_ERROR=""; MODE_CAUSE4="select_failed"; fi
                 if have6 && command -v ip6tables >/dev/null 2>&1; then
-                    _select_family 6 || { IPT6="ip6tables"; BACKEND_ERROR=""; }
+                    if _select_family 6; then MODE_CAUSE6="$SEL_CAUSE"
+                    else IPT6="ip6tables"; BACKEND_ERROR=""; MODE_CAUSE6="select_failed"; fi
                 fi
                 return 0
             fi
@@ -477,18 +506,23 @@ detect_backend() {
             # разные backend'ы, и verify ловит ложное расхождение.
             if _select_family 4; then
                 MODE4=$([ "$DOCKER_USER4" = "1" ] && echo docker || echo forward)
+                MODE_CAUSE4="$SEL_CAUSE"
             else
                 IPT4="iptables"; MODE4="forward"; BACKEND_ERROR=""
+                MODE_CAUSE4="select_failed"
             fi
             if [ "$BACKEND_LAYER" = "unknown" ] && [ "$MODE4" != "docker" ] \
                     && xt "$IPT4" -S DOCKER-USER >/dev/null 2>&1; then
                 MODE4="docker"
+                MODE_CAUSE4="docker"
             fi
             if have6 && command -v ip6tables >/dev/null 2>&1; then
                 if _select_family 6; then
                     MODE6=$([ "$DOCKER_USER6" = "1" ] && echo docker || echo forward)
+                    MODE_CAUSE6="$SEL_CAUSE"
                 else
                     IPT6="ip6tables"; MODE6="forward"; BACKEND_ERROR=""
+                    MODE_CAUSE6="select_failed"
                 fi
             fi
             return 0
@@ -497,25 +531,53 @@ detect_backend() {
             DOCKER_DRIVER="$DOCKER_DRIVER_RAW"
             _select_family 4 || return 1
             MODE4=$([ "$DOCKER_USER4" = "1" ] && echo docker || echo forward)
+            MODE_CAUSE4="$SEL_CAUSE"
             if have6 && command -v ip6tables >/dev/null 2>&1; then
                 if ! _select_family 6; then
                     log "BACKEND-WARN v6: $BACKEND_ERROR (продолжаю на v4)"
                     BACKEND_ERROR=""
                     MODE6="forward"
+                    MODE_CAUSE6="select_failed"
                     IPT6="ip6tables"
                 else
                     MODE6=$([ "$DOCKER_USER6" = "1" ] && echo docker || echo forward)
+                    MODE_CAUSE6="$SEL_CAUSE"
                 fi
             fi
             return 0
             ;;
     esac
     BACKEND_ERROR="unknown"
+    MODE_CAUSE4="select_failed"; MODE_CAUSE6="select_failed"
     return 1
 }
 
 mode_combined() {
     if [ "$MODE4" = "$MODE6" ]; then echo "$MODE4"; else echo mixed; fi
+}
+
+# Короткая причина режима (S4). Панель парсит `^mode:` как раньше, поэтому
+# строка добавляется отдельно и не меняет формат `mode:`.
+mode_reason() {
+    local m six=0 r4="${MODE_CAUSE4:-unknown}" r6="${MODE_CAUSE6:-unknown}"
+    m=$(mode_combined)
+    have6 && command -v "${IPT6:-ip6tables}" >/dev/null 2>&1 && six=1
+    case "$m" in
+        mixed)
+            # Объясняем семейство, из-за которого режимы разошлись (forward).
+            if [ "${MODE4:-forward}" = "forward" ]; then
+                printf 'v4: %s' "$r4"
+            else
+                printf 'v6: %s' "$r6"
+            fi
+            ;;
+        docker)
+            if [ "$six" -eq 1 ]; then printf 'v4: docker, v6: docker'; else printf 'v4: docker'; fi
+            ;;
+        *)
+            if [ "$six" -eq 1 ]; then printf 'v4: %s, v6: %s' "$r4" "$r6"; else printf 'v4: %s' "$r4"; fi
+            ;;
+    esac
 }
 # --- ipset helpers -----------------------------------------------------------
 
@@ -528,6 +590,63 @@ create_set() { # $1=name $2=family(inet|inet6) [$3=hashsize]
 
 set_exists() { ipset list -n 2>/dev/null | grep -qx "$1"; }
 set_count() { ipset list "$1" 2>/dev/null | awk '/^Number of entries:/ {print $4; f=1} END {if (!f) print 0}' | head -n1; }
+
+# Число элементов по фактическому `ipset list`. Пусто — набор не читается или
+# ipset недоступен: это НЕ ноль. Отказ утилиты, приравненный к нулю, давал
+# ложное «v6 sets empty» при непустых наборах и залипал в last_error.
+set_members() { # $1=set -> число | пусто
+    local out n
+    command -v ipset >/dev/null 2>&1 || return 0
+    out=$(ipset list "$1" 2>/dev/null) || return 0
+    n=$(printf '%s\n' "$out" | sed -n 's/^Number of entries:[[:space:]]*//p' | head -n1)
+    case "$n" in ''|*[!0-9]*) return 0 ;; esac
+    printf '%s' "$n"
+}
+
+# Состояние набора по фактическому содержимому:
+# 0 — подтверждённо пуст, 1 — есть элементы, 2 — прочитать нельзя.
+set_emptiness() { # $1=set
+    local n
+    n=$(set_members "$1")
+    case "$n" in
+        '') return 2 ;;
+        0)  return 0 ;;
+        *)  return 1 ;;
+    esac
+}
+
+# last_error обязан отражать ТЕКУЩУЮ причину, а не историю: при успешной
+# проверке текст, который больше не подтверждается, сбрасывается.
+# $1 = состояние v6: 0 — наборы непусты, 1 — пусты, 2 — не читаются.
+refresh_last_error() { # $1=v6state
+    local v6="${1:-0}" cur
+    [ -f "$LAST_ERROR_FILE" ] || return 0
+    cur=$(head -n1 "$LAST_ERROR_FILE" 2>/dev/null || true)
+    [ -n "$cur" ] || return 0
+    case "$v6" in
+        1) return 0 ;;  # причина подтверждена — текст оставляем
+        0) set_last_error "" ;;
+        2)
+            # Пустоту подтвердить нельзя: снимаем только ложное «v6 empty»,
+            # остальные причины не трогаем.
+            case "$cur" in
+                v6\ sets\ empty*) set_last_error "" ;;
+            esac
+            ;;
+    esac
+}
+
+# Свежее состояние v6 по фактическим наборам: 0 — непусты/нет IPv6,
+# 1 — подтверждённо пусты, 2 — прочитать нельзя.
+v6_state() {
+    local a b
+    have6 || { printf '0'; return 0; }
+    set_emptiness "$IN_SET6"; a=$?
+    set_emptiness "$OUT_SET6"; b=$?
+    if [ "$a" -eq 0 ] || [ "$b" -eq 0 ]; then printf '1'
+    elif [ "$a" -eq 2 ] || [ "$b" -eq 2 ]; then printf '2'
+    else printf '0'; fi
+}
 set_header_field() { # set field(family|hashsize|maxelem)
     ipset list -t "$1" 2>/dev/null | awk -v want="$2" '
         /^Header:/ { for (i = 1; i <= NF; i++) if ($i == want) { print $(i + 1); exit } }'
@@ -1730,7 +1849,7 @@ _verify_live_rules() { # $1=in6 $2=out6
 }
 
 cmd_verify() {
-    local fail=0 st bi bo idle in4 in6 out4 out6 vout attempt delay
+    local fail=0 st bi bo idle in4 in6 out4 out6 vout attempt delay v6state=0 v6in v6out
     st=$(get_state)
     bi=$(flag_val block_in); bo=$(flag_val block_out)
     idle=0
@@ -1747,6 +1866,8 @@ cmd_verify() {
             return 1
         fi
         verify_clean || return 1
+        # Контур выключен и jump'ы чисты: текущей причины для last_error нет.
+        refresh_last_error 0
         echo "OK: state=off, RKN jumps are clean"
         return 0
     fi
@@ -1755,16 +1876,28 @@ cmd_verify() {
         fail=1
     fi
 
-    in4=$(set_count "$IN_SET4"); in6=$(set_count "$IN_SET6")
-    out4=$(set_count "$OUT_SET4"); out6=$(set_count "$OUT_SET6")
+    in4=$(set_count "$IN_SET4"); in6=$(set_members "$IN_SET6")
+    out4=$(set_count "$OUT_SET4"); out6=$(set_members "$OUT_SET6")
+    # Числа для проверки топологии: нечитаемый набор не должен ломать арифметику.
+    [ -n "$in6" ] || in6=0
+    [ -n "$out6" ] || out6=0
     if [ "$in4" -le 0 ]; then echo "FAIL: $IN_SET4 is empty" >&2; fail=1; fi
     if [ "$out4" -le 0 ]; then echo "FAIL: $OUT_SET4 is empty" >&2; fail=1; fi
-    # IPv6 на хосте есть, а v6-наборы пусты: НЕ блокируем v4 и не валим on —
-    # v4-контур применяется и работает. Но и «здоровым» это не считается:
-    # явный WARN, last_error с причиной и health: failed в status.
-    if have6 && { [ "$in6" -le 0 ] || [ "$out6" -le 0 ]; }; then
-        echo "WARN: v6 sets are empty while IPv6 is present (have6): v6 traffic is not filtered" >&2
-        set_last_error "v6 sets empty, lists update required (IPv6 present, v6 traffic is not filtered)"
+    # IPv6: пустота решается ТОЛЬКО по фактическому содержимому наборов
+    # (ipset list). Нечитаемый набор — это «неизвестно», а не «пусто»: иначе
+    # отказ ipset даёт ложный WARN и залипающий last_error при v6=5/13.
+    # Пустые наборы не блокируют v4 и не валят on, но health при этом failed.
+    if have6; then
+        set_emptiness "$IN_SET6"; v6in=$?
+        set_emptiness "$OUT_SET6"; v6out=$?
+        if [ "$v6in" -eq 0 ] || [ "$v6out" -eq 0 ]; then
+            v6state=1
+            echo "WARN: v6 sets are empty while IPv6 is present (have6): v6 traffic is not filtered" >&2
+            set_last_error "v6 sets empty, lists update required (IPv6 present, v6 traffic is not filtered)"
+        elif [ "$v6in" -eq 2 ] || [ "$v6out" -eq 2 ]; then
+            v6state=2
+            echo "WARN: v6 sets cannot be read (ipset list failed): v6 filtering state is unknown" >&2
+        fi
     fi
 
     # Допуск на пересборку: контур применяет цепочки атомарно, но чужой reconcile
@@ -1818,6 +1951,9 @@ cmd_verify() {
     fi
 
     if [ "$fail" -eq 0 ]; then
+        # Проверка прошла: снимаем last_error, если текущей причины больше нет
+        # (при пустых v6-наборах причина остаётся и текст сохраняется).
+        refresh_last_error "$v6state"
         if [ "$idle" -eq 1 ]; then
             echo "OK: RKN block idle (block_in/block_out off, topology intact)"
         else
@@ -1829,12 +1965,14 @@ cmd_verify() {
 }
 # --- status ------------------------------------------------------------------
 cmd_status() {
-    local st bi bo in4 in6 out4 out6 fw lists tele denf mode ustatus health
+    local st bi bo in4 in6 out4 out6 fw lists tele denf mode ustatus health v6unknown=0 s6i s6o
     load_config 2>/dev/null || true
     st=$(get_state)
     bi=$(flag_val block_in); bo=$(flag_val block_out)
-    in4=$(set_count "$IN_SET4"); in6=$(set_count "$IN_SET6")
-    out4=$(set_count "$OUT_SET4"); out6=$(set_count "$OUT_SET6")
+    in4=$(set_count "$IN_SET4"); in6=$(set_members "$IN_SET6")
+    out4=$(set_count "$OUT_SET4"); out6=$(set_members "$OUT_SET6")
+    [ -n "$in6" ] || in6=0
+    [ -n "$out6" ] || out6=0
 
     detect_backend >/dev/null 2>&1 || true
 
@@ -1848,9 +1986,19 @@ cmd_status() {
 
     if [ "$in4" -le 0 ] || [ "$out4" -le 0 ]; then
         lists=missing
-    elif have6 && { [ "$in6" -le 0 ] || [ "$out6" -le 0 ]; }; then
-        # IPv6 есть на хосте, а v6-наборы пусты: v4 работает, v6 — нет.
-        lists=degraded
+    elif have6; then
+        # degraded — только если набор ФАКТИЧЕСКИ пуст. Нечитаемый набор
+        # (ipset list failed) — неизвестность, а не «пусто».
+        set_emptiness "$IN_SET6"; s6i=$?
+        set_emptiness "$OUT_SET6"; s6o=$?
+        if [ "$s6i" -eq 0 ] || [ "$s6o" -eq 0 ]; then
+            lists=degraded
+        elif [ "$s6i" -eq 2 ] || [ "$s6o" -eq 2 ]; then
+            lists=ok
+            v6unknown=1
+        else
+            lists=ok
+        fi
     else
         lists=ok
     fi
@@ -1912,6 +2060,8 @@ cmd_status() {
     echo "  lists_health: $lists"
     [ "$lists" = "degraded" ] && \
         echo "  lists_reason: v6 sets empty (IPv6 present, v6 traffic is not filtered)"
+    [ "$v6unknown" = "1" ] && \
+        echo "  lists_reason: v6 sets cannot be read (ipset list failed); state unknown"
     if [ -s "$CONF_DIR/cold_start_partial" ]; then
         echo "  cold_start: partial (families: $(tr '\n' ',' < "$CONF_DIR/cold_start_partial" | sed 's/,$//'))"
     else
@@ -1921,6 +2071,7 @@ cmd_status() {
     echo "  docker_layer: $BACKEND_LAYER"
     echo "  docker_enforcement: $denf"
     echo "  mode: $mode"
+    echo "  mode_reason: $(mode_reason)"
     echo "  update_status: $ustatus"
     echo "  telemetry_epoch: v5"
     echo "  входящие (РКН, DROP NEW):  v4=$in4 сетей  v6=$in6 сетей"
@@ -2235,7 +2386,8 @@ cmd_on() {
         fail_lifecycle "cannot enable: verification failed (lists or firewall rules are not active)"
         return 1
     fi
-    set_last_error ""
+    # verify мог записать текущую причину (v6-наборы пусты) — её не затираем.
+    refresh_last_error "$(v6_state)"
     log "ON"
     echo "rkn-extra-block: ON"
     cmd_status_short
@@ -2300,7 +2452,8 @@ cmd_log() {
                     return 1
                 fi
             fi
-            set_last_error ""
+            # v6-пустота, которую записал verify, — текущая причина: не затираем.
+            refresh_last_error "$(v6_state)"
             if [ "$mode" = "on" ]; then
                 log "LOGGING ON"
                 echo "Журналирование ВКЛ — срабатывания: journalctl -k -g RKN_EXTRA (лимит 10/мин)"
@@ -2349,7 +2502,7 @@ cmd_set() {
             return 1
         fi
     fi
-    set_last_error ""
+    refresh_last_error "$(v6_state)"
     log "SET: $*"
     flags_line
     return 0
@@ -2386,6 +2539,11 @@ cmd_ensure_jumps() {
         fi
     fi
     printf '%s rc=0 %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$msg" > "$ENSURE_STATUS_FILE" 2>/dev/null || true
+    # Для выключенного и чистого контура текущей причины нет: снимаем залипший
+    # last_error (при state=on это уже сделал cmd_verify по фактическим наборам).
+    if [ "$msg" = "ok" ] && [ "$st" != "on" ]; then
+        refresh_last_error 0
+    fi
     [ "$msg" = "ok" ] || log "ENSURE: $msg"
     return 0
 }
@@ -2587,58 +2745,176 @@ cmd_repair() {
         cmd_status
     else
         log "REPAIR: состояние off, только автозапуск и юниты"
+        # Правила выключены: текст про пустые v6-наборы больше не актуален,
+        # но прочие причины (например, off: jumps remain) не трогаем.
+        refresh_last_error 2
         echo "rkn-extra-block: boot restore repaired (state off, rules stay off)"
         cmd_status
     fi
     return 0
 }
 
+# --- backup archive ----------------------------------------------------------
+# Один архив на uninstall: tar с путями относительно корня (etc/..., var/...),
+# диагностикой (nft ruleset, список rkn-юнитов, iptables/ipset save) и
+# MANIFEST.tsv (member -> абсолютный целевой путь). MANIFEST позволяет restore
+# разложить файлы в настроенные пути, а не в чужой корень.
+_abs_member() { # абсолютный путь -> имя в архиве
+    local p="${1//\\//}"
+    case "$p" in
+        /*)          printf '%s' "${p#/}" ;;
+        [A-Za-z]:/*) printf 'drive-%s/%s' "${p%%:*}" "${p#?:/}" ;;
+        *)           printf '%s' "$p" ;;
+    esac
+}
+
+_member_abs() { # имя в архиве -> абсолютный путь (обратное к _abs_member)
+    local m="${1//\\//}" rest
+    case "$m" in
+        drive-*/*)
+            rest="${m#drive-}"
+            printf '%s:/%s' "${rest%%/*}" "${rest#*/}" ;;
+        /*) printf '%s' "$m" ;;
+        *)  printf '/%s' "$m" ;;
+    esac
+}
+
+_archive_stage_path() { # $1=stage $2=абсолютный путь
+    local stage="$1" src="$2" member
+    [ -e "$src" ] || return 0
+    member=$(_abs_member "$src")
+    mkdir -p "$(dirname "$stage/$member")" 2>/dev/null || return 1
+    cp -a "$src" "$stage/$member" 2>/dev/null || return 1
+    printf '%s\t%s\n' "$member" "$src" >> "$stage/MANIFEST.tsv"
+    return 0
+}
+
+# Проверка архива: читаемость tar и, если есть .sha256, сверка контрольной
+# суммы. Нужна и uninstall (B2: teardown только после неё), и restore.
+archive_verify() { # $1=архив
+    local a="$1" base
+    [ -f "$a" ] || return 1
+    base=$(basename "$a")
+    # tar запускаем с basename в каталоге архива: путь с ':' (Windows C:) tar
+    # принимает за удалённый хост. На POSIX это просто безопасный способ.
+    ( cd "$(dirname "$a")" && tar tzf "$base" >/dev/null 2>&1 ) || return 1
+    [ -f "$a.sha256" ] || return 1
+    command -v sha256sum >/dev/null 2>&1 || return 1
+    ( cd "$(dirname "$a")" && sha256sum -c "$base.sha256" >/dev/null 2>&1 )
+}
+
+# Собирает архив живого состояния в $1/source.tgz (+ .sha256). Возвращает 0
+# только если архив записан, читается и sha256 сходится.
+build_backup_archive() { # $1=каталог бэкапа
+    local dir="$1" stage archive ok=0
+    stage="$dir/payload"
+    archive="$dir/source.tgz"
+    [ -e "$stage" ] && return 1
+    mkdir -p "$stage" 2>/dev/null || return 1
+    : > "$stage/MANIFEST.tsv" || return 1
+
+    _archive_stage_path "$stage" "$CONF_DIR" || ok=1
+    _archive_stage_path "$stage" "$DATA_DIR" || ok=1
+    _archive_stage_path "$stage" "$LOG_FILE" || ok=1
+    _archive_stage_path "$stage" "$SCAN_LOG" || ok=1
+    _archive_stage_path "$stage" "$SBIN_DIR/rkn-extra-block" || ok=1
+    _archive_stage_path "$stage" "$SBIN_DIR/rkn-agent-collect" || ok=1
+    _archive_stage_path "$stage" "$UNIT_SERVICE" || ok=1
+    _archive_stage_path "$stage" "$UNIT_TIMER" || ok=1
+    _archive_stage_path "$stage" "$UNIT_AGENT_SERVICE" || ok=1
+    _archive_stage_path "$stage" "$UNIT_AGENT_TIMER" || ok=1
+    _archive_stage_path "$stage" "$UNIT_DIR/rkn-extra-block-ensure.service" || ok=1
+    _archive_stage_path "$stage" "$UNIT_DIR/rkn-extra-block-ensure.timer" || ok=1
+    _archive_stage_path "$stage" "$UNIT_DIR/rkn-extra-block.service.d" || ok=1
+    [ "$ok" -eq 0 ] || return 1
+
+    mkdir -p "$stage/diagnostics" 2>/dev/null || return 1
+    if command -v nft >/dev/null 2>&1; then
+        nft list ruleset > "$stage/diagnostics/nft.ruleset" 2>/dev/null || \
+            echo "# nft list ruleset failed" > "$stage/diagnostics/nft.ruleset"
+    else
+        echo "# nft binary not found" > "$stage/diagnostics/nft.ruleset"
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl list-unit-files 'rkn*' > "$stage/diagnostics/units.txt" 2>/dev/null || \
+            : > "$stage/diagnostics/units.txt"
+    else
+        echo "# systemctl not found" > "$stage/diagnostics/units.txt"
+    fi
+    if command -v iptables-save >/dev/null 2>&1; then
+        iptables-save > "$stage/diagnostics/iptables-save.txt" 2>/dev/null || true
+    fi
+    if command -v ip6tables-save >/dev/null 2>&1; then
+        ip6tables-save > "$stage/diagnostics/ip6tables-save.txt" 2>/dev/null || true
+    fi
+    if command -v ipset >/dev/null 2>&1; then
+        ipset save > "$stage/diagnostics/ipset-save.txt" 2>/dev/null || true
+    fi
+
+    if ! ( cd "$dir" && tar czf "$(basename "$archive")" -C "$stage" . 2>>"$LOG_FILE" ); then
+        return 1
+    fi
+    ( cd "$dir" && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256" ) || return 1
+    archive_verify "$archive" || return 1
+    return 0
+}
+
+# diagnostic.txt рядом с архивом — человеческая сводка; сами данные лежат в
+# архиве (diagnostics/*), поэтому сводка не теряется при переносе архива.
+write_diagnostic_summary() { # $1=каталог $2=архив
+    {
+        echo "RKN uninstall diagnostic ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+        echo "archive: $2"
+        echo "archive_sha256: $(sha256_file "$2")"
+        echo "state: $(get_state) backend: ${DOCKER_LAYER:-unknown}"
+        echo
+        echo "В архиве: diagnostics/nft.ruleset, diagnostics/units.txt,"
+        echo "diagnostics/iptables-save.txt, diagnostics/ip6tables-save.txt,"
+        echo "diagnostics/ipset-save.txt; карта путей — MANIFEST.tsv."
+        echo
+        echo "== iptables-save =="
+        command -v iptables-save >/dev/null 2>&1 && iptables-save
+        echo "== ip6tables-save =="
+        command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save
+        echo "== ipset save =="
+        command -v ipset >/dev/null 2>&1 && ipset save
+    } > "$1/diagnostic.txt" 2>/dev/null || true
+}
+
 # --- uninstall ---------------------------------------------------------------
-# Полное удаление контура. Сначала архив вне удаляемых деревьев + проверка
-# tar tzf/sha256, затем teardown; рабочие каталоги не rm -rf, а .old-*.
+# Полное удаление контура. Сначала архив вне удаляемых деревьев (включая логи,
+# юниты rkn-agent и диагностику) с проверкой tar+sha256, затем teardown;
+# рабочие каталоги не rm -rf, а .old-*.
 cmd_uninstall() {
     [ "$(id -u)" -eq 0 ] || die "uninstall: нужен root (запустите через sudo)"
     load_config
     detect_backend >/dev/null 2>&1 || true
 
-    local stamp dir archive rel=() p ch s
+    local stamp dir archive p ch s
     stamp=$(date +%Y%m%d-%H%M%S)
-    dir="$BACKUP_ROOT/rkn-uninstall-$stamp"
+    dir="$BACKUP_ROOT/rkn-uninstall-$stamp-$$"
     archive="$dir/source.tgz"
     if ! mkdir -p "$dir" 2>/dev/null; then
         echo "ERROR: cannot create backup dir $dir" >&2
         return 1
     fi
 
-    for p in "$CONF_DIR" "$DATA_DIR" "$SCAN_LOG" \
-             "$SBIN_DIR/rkn-extra-block" "$SBIN_DIR/rkn-agent-collect" \
-             "$UNIT_SERVICE" "$UNIT_TIMER" \
-             "$(dirname "$UNIT_SERVICE")/rkn-extra-block-ensure.service" \
-             "$(dirname "$UNIT_SERVICE")/rkn-extra-block-ensure.timer" \
-             "$(dirname "$UNIT_SERVICE")/rkn-extra-block.service.d"; do
-        [ -e "$p" ] && rel+=("${p#/}")
-    done
-    if [ "${#rel[@]}" -gt 0 ]; then
-        if ! tar czf "$archive" -C / "${rel[@]}" 2>>"$LOG_FILE"; then
-            echo "ERROR: backup tar failed; nothing removed" >&2
-            return 1
+    # B1: в архив попадают логи (rkn-extra-block.log, rkn-scans.json), скрипты,
+    # конфиги/кэш, юниты (включая rkn-agent.*) и диагностика.
+    # B2: teardown только после sha256sum -c, а не только tar tzf.
+    if ! build_backup_archive "$dir"; then
+        if [ -f "$archive" ] && ! archive_verify "$archive"; then
+            echo "ERROR: backup archive verification failed (tar/sha256sum); nothing removed (backup: $archive)" >&2
+        else
+            echo "ERROR: cannot create a verified backup archive ($archive); nothing removed" >&2
         fi
-    else
-        tar czf "$archive" --files-from /dev/null 2>>"$LOG_FILE" || return 1
-    fi
-    if ! tar tzf "$archive" >/dev/null 2>&1; then
-        echo "ERROR: backup archive is not readable; nothing removed" >&2
         return 1
     fi
-    sha256sum "$archive" > "$archive.sha256" 2>/dev/null || {
-        echo "ERROR: cannot write archive sha256; nothing removed" >&2; return 1; }
-
-    # Диагностическая копия живого состояния — остаётся при любом исходе.
-    {
-        command -v iptables-save >/dev/null 2>&1 && iptables-save
-        command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save
-        command -v ipset >/dev/null 2>&1 && ipset save
-    } > "$dir/diagnostic.txt" 2>/dev/null || true
+    if ! archive_verify "$archive"; then
+        echo "ERROR: backup archive checksum mismatch; nothing removed (backup: $archive)" >&2
+        return 1
+    fi
+    write_diagnostic_summary "$dir" "$archive"
 
     # jumps -> dispatcher -> IN/OUT
     if ! remove_all_jumps; then
@@ -2653,17 +2929,20 @@ cmd_uninstall() {
         done
     done
 
-    # units
+    # units: сначала disable (снимает wants-ссылки и останавливает), затем файлы.
+    # rkn-agent.* раньше только отключались — их файлы оставались, и панельный
+    # RKN_UNINSTALL_PROBE возвращал `uninstall residue` (LEFTOVER_PATH).
     systemctl disable --now rkn-extra-block.timer rkn-agent.timer \
         rkn-extra-block.service rkn-agent.service \
         rkn-extra-block-ensure.timer rkn-extra-block-ensure.service 2>/dev/null || true
     rm -f "$UNIT_TIMER" "$UNIT_SERVICE" \
-          "$(dirname "$UNIT_SERVICE")/rkn-extra-block-ensure.timer" \
-          "$(dirname "$UNIT_SERVICE")/rkn-extra-block-ensure.service" \
-          "$(dirname "$UNIT_SERVICE")/rkn-extra-block.service.d/10-rkn-after.conf" 2>/dev/null || true
+          "$UNIT_AGENT_TIMER" "$UNIT_AGENT_SERVICE" \
+          "$UNIT_DIR/rkn-extra-block-ensure.timer" \
+          "$UNIT_DIR/rkn-extra-block-ensure.service" \
+          "$UNIT_DIR/rkn-extra-block.service.d/10-rkn-after.conf" 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
     rm -f "$ENSURE_STATUS_FILE" 2>/dev/null || true
-    rmdir "$(dirname "$UNIT_SERVICE")/rkn-extra-block.service.d" 2>/dev/null || true
+    rmdir "$UNIT_DIR/rkn-extra-block.service.d" 2>/dev/null || true
 
     # ipset
     for s in $SET_NAMES; do ipset destroy "$s" 2>/dev/null || true; done
@@ -2685,8 +2964,122 @@ cmd_uninstall() {
     [ -f "$SCAN_LOG" ] && mv "$SCAN_LOG" "$SCAN_LOG.old-$stamp" 2>/dev/null || true
     rm -f "$LOCK_FILE" 2>/dev/null || true
 
-    echo "rkn-extra-block удалён: правила, наборы, юниты, скрипты и конфиги сняты"
-    echo "бэкап: $archive (проверка: tar tzf $archive; sha256sum -c $archive.sha256)"
+    echo "rkn-extra-block удалён: правила, наборы, юниты (включая rkn-agent), скрипты и конфиги сняты"
+    echo "бэкап: $archive"
+    echo "проверка: tar tzf $archive && (cd $(dirname "$archive") && sha256sum -c $(basename "$archive").sha256)"
+    echo "восстановление: rkn-extra-block restore --archive $archive"
+    return 0
+}
+
+# --- restore -----------------------------------------------------------------
+# Восстановление из архива uninstall: проверка tar+sha256 до распаковки,
+# бэкап текущего состояния, раскладка по MANIFEST.tsv, юниты, repair, verify.
+_restore_target() { # $1=источник $2=целевой путь
+    local src="$1" dst="$2"
+    if [ -d "$src" ] && [ -d "$dst" ]; then
+        cp -a "$src/." "$dst/" 2>/dev/null
+    else
+        mkdir -p "$(dirname "$dst")" 2>/dev/null || return 1
+        cp -a "$src" "$dst" 2>/dev/null
+    fi
+}
+
+_cleanup_restore_tmp() { # удаляем только свой mktemp-каталог
+    case "${1:-}" in
+        */rkn-restore.*) rm -rf -- "$1" 2>/dev/null || true ;;
+    esac
+}
+
+cmd_restore() {
+    local archive="" tmp stamp bdir rc=0 member target src rel dst root
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --archive) [ $# -ge 2 ] || die "restore: --archive требует путь к файлу"; archive="$2"; shift 2 ;;
+            --archive=*) archive="${1#--archive=}"; shift ;;
+            *) die "restore: неизвестный аргумент '$1' (использование: restore --archive <файл>)" ;;
+        esac
+    done
+    [ -n "$archive" ] || die "restore: укажите --archive <файл>"
+    [ "$(id -u)" -eq 0 ] || die "restore: нужен root (запустите через sudo)"
+    command -v tar >/dev/null 2>&1 || die "restore: tar не найден"
+    [ -f "$archive" ] || die "restore: архив не найден: $archive"
+    load_config
+
+    echo "restore: проверяю архив $archive"
+    ( cd "$(dirname "$archive")" && tar tzf "$(basename "$archive")" >/dev/null 2>&1 ) || \
+        die "restore: архив повреждён или это не tar (tar tzf failed); ничего не изменено"
+    if [ -f "$archive.sha256" ]; then
+        ( cd "$(dirname "$archive")" && sha256sum -c "$(basename "$archive").sha256" ) >/dev/null 2>&1 || \
+            die "restore: sha256 не совпал ($archive.sha256); распаковка отменена"
+        echo "restore: sha256 ok"
+    else
+        echo "restore: WARN $archive.sha256 не найден — проверен только tar (целостность не гарантирована)"
+    fi
+
+    # Бэкап текущего состояния до распаковки: restore тоже обратим.
+    stamp=$(date +%Y%m%d-%H%M%S)
+    bdir="$BACKUP_ROOT/rkn-restore-$stamp-$$"
+    if ! mkdir -p "$bdir" 2>/dev/null; then
+        die "restore: не удалось создать каталог бэкапа $bdir; распаковка отменена"
+    fi
+    if ! build_backup_archive "$bdir"; then
+        die "restore: не удалось сохранить текущее состояние в $bdir; распаковка отменена"
+    fi
+    echo "restore: текущее состояние сохранено в $bdir/source.tgz"
+
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/rkn-restore.XXXXXX" 2>/dev/null) || \
+        die "restore: mktemp не удался; ничего не изменено"
+    if ! ( cd "$(dirname "$archive")" && tar xzf "$(basename "$archive")" -C "$tmp" 2>/dev/null ); then
+        _cleanup_restore_tmp "$tmp"
+        die "restore: распаковка не удалась; состояние не изменено (бэкап: $bdir/source.tgz)"
+    fi
+
+    if [ -f "$tmp/MANIFEST.tsv" ]; then
+        while IFS="$(printf '\t')" read -r member target; do
+            [ -n "${member:-}" ] || continue
+            case "$member" in \#*) continue ;; esac
+            case "$member" in *..*) echo "restore: WARN пропуск небезопасного пути '$member'" >&2; rc=1; continue ;; esac
+            [ -n "${target:-}" ] || continue
+            src="$tmp/$member"
+            [ -e "$src" ] || continue
+            if ! _restore_target "$src" "$target"; then
+                echo "restore: ERROR не удалось восстановить $target" >&2
+                rc=1
+            fi
+        done < "$tmp/MANIFEST.tsv"
+    else
+        # Архив без карты путей: раскладываем как root-relative (POSIX-корень).
+        root="${RKN_RESTORE_ROOT:-}"
+        for src in "$tmp"/*; do
+            [ -e "$src" ] || continue
+            rel=$(basename "$src")
+            case "$rel" in MANIFEST.tsv|diagnostics) continue ;; esac
+            dst="${root}$(_member_abs "$rel")"
+            if ! _restore_target "$src" "$dst"; then
+                echo "restore: ERROR не удалось восстановить $dst" >&2
+                rc=1
+            fi
+        done
+    fi
+    _cleanup_restore_tmp "$tmp"
+
+    if [ "$rc" -ne 0 ]; then
+        echo "restore: ERROR файлы восстановлены не полностью; юниты не применены (бэкап: $bdir/source.tgz)" >&2
+        return 1
+    fi
+
+    chmod 0755 "$SBIN_DIR/rkn-extra-block" 2>/dev/null || true
+    write_units || { echo "restore: ERROR не удалось записать юниты (бэкап: $bdir/source.tgz)" >&2; return 1; }
+    systemctl daemon-reload 2>/dev/null || true
+    if ! cmd_repair; then
+        echo "restore: ERROR repair после восстановления не удался (бэкап: $bdir/source.tgz)" >&2
+        return 1
+    fi
+    if ! cmd_verify; then
+        echo "restore: ERROR verify после восстановления не прошёл (бэкап: $bdir/source.tgz)" >&2
+        return 1
+    fi
+    echo "restore: OK (архив: $archive; бэкап прежнего состояния: $bdir/source.tgz)"
     return 0
 }
 
@@ -2705,5 +3098,6 @@ case "${1:-}" in
     set)     lock; ensure_deps; shift; cmd_set "$@" ;;
     clearscans) lock; cmd_clearscans ;;
     uninstall) lock; ensure_deps; cmd_uninstall ;;
-    *) echo "Использование: rkn-extra-block {on|off|status|verify|update|boot|ensure-jumps|repair|set флаг=on|off...|log on|off|status|scan [файлы...]|clearscans|uninstall}" >&2; exit 2 ;;
+    restore) lock; shift; cmd_restore "$@" ;;
+    *) echo "Использование: rkn-extra-block {on|off|status|verify|update|boot|ensure-jumps|repair|set флаг=on|off...|log on|off|status|scan [файлы...]|clearscans|uninstall|restore --archive <файл>}" >&2; exit 2 ;;
 esac
