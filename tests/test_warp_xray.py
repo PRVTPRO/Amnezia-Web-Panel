@@ -1,0 +1,1164 @@
+"""Xray egress through Cloudflare WARP (issue #398, v1).
+
+An Xray instance has no warp0: its core egresses through a WireGuard
+outbound built from the instance's own identity. These tests pin the
+configuration work, the commands the panel issues on the server, the job
+transitions of the runtime, what a backup does to the key, and the HTTP
+surface. Everything runs against fake SSH transports; the core itself was
+checked by hand (see the PR), not here.
+"""
+
+import asyncio
+import base64
+import concurrent.futures
+import copy
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import tarfile
+import tempfile
+import unittest
+from unittest import mock
+
+import warp_service as ws
+from warp_runtime import WARP_CONSUMER_BASES, WarpRuntime
+
+PRIVATE_KEY = base64.b64encode(bytes(range(33, 65))).decode()
+PEER_KEY = 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo='
+DEVICE_ID = '1e5d7e68-1234-4abc-9def-0123456789ab'
+EGRESS = '104.28.1.2'
+
+# What wgcf 2.2.22 leaves in the instance's warp directory.
+ACCOUNT = ('access_token = "tok"\n'
+           'device_id = "%s"\n'
+           'private_key = "%s"\n'
+           'license_key = ""\n' % (DEVICE_ID, PRIVATE_KEY))
+RAW_PROFILE = ('[Interface]\n'
+               'PrivateKey = %s\n'
+               'Address = 172.16.0.2/32\n'
+               'Address = 2606:4700:110:8a36:df92:102a:9602:fa18/128\n'
+               'DNS = 1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001\n'
+               'MTU = 1280\n'
+               '\n'
+               '[Peer]\n'
+               'PublicKey = %s\n'
+               'AllowedIPs = 0.0.0.0/0\n'
+               'AllowedIPs = ::/0\n'
+               'Endpoint = engage.cloudflareclient.com:2408\n' % (PRIVATE_KEY, PEER_KEY))
+
+CONFIG_PATH = '/opt/amnezia/xray/server.json'
+WARP_DIR = '/opt/amnezia/xray/warp'
+OUTBOUND = ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT)
+
+
+def plain_config():
+    """The shape the panel writes for an instance: an API rule first, the
+    freedom outbound the core takes by default."""
+    return {
+        'log': {'loglevel': 'warning'},
+        'stats': {},
+        'api': {'services': ['StatsService'], 'tag': 'api'},
+        'inbounds': [
+            {'port': 8443, 'protocol': 'vless', 'tag': 'proxy', 'settings': {}},
+            {'listen': '127.0.0.1', 'port': 10085, 'protocol': 'dokodemo-door',
+             'settings': {'address': '127.0.0.1'}, 'tag': 'api'},
+        ],
+        'outbounds': [{'protocol': 'freedom', 'tag': 'direct'}],
+        'routing': {'rules': [{'type': 'field', 'inboundTag': ['api'],
+                               'outboundTag': 'api'}]},
+    }
+
+
+def bound_config(key=PRIVATE_KEY):
+    config = plain_config()
+    outbound = copy.deepcopy(OUTBOUND)
+    outbound['settings']['secretKey'] = key
+    return ws.apply_warp_binding(config, outbound)
+
+
+def live_secret(config):
+    for outbound in config.get('outbounds') or []:
+        if ws.is_warp_outbound(outbound):
+            return (outbound.get('settings') or {}).get('secretKey')
+    return None
+
+
+def run_coro(coro):
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+class FakeHost:
+    """One server: the Xray container's config directory, mounted from the
+    host at the same path, a Cloudflare that answers for the keys in
+    ``alive``, and a record of every privileged command and script."""
+
+    machine = 'x86_64'
+
+    def __init__(self):
+        self.files = {CONFIG_PATH: json.dumps(plain_config())}
+        self.commands = []
+        self.scripts = []
+        self.script_timeouts = []
+        self.writes = []
+        self.log = []                 # every server-side event, in order
+        self.alive = set()
+        self.wgcf_present = False
+        self.register_code = 0
+        self.container_state = (True, True)
+        self.probe_trace = None      # fixed answer of the live probe
+        self.fail_unbind_write = False
+
+    # -- transport ------------------------------------------------------------
+    def run_sudo_command(self, command, timeout=60):
+        self.commands.append(command)
+        self.log.append(('command', command))
+        exec_match = re.match(r'docker exec (?:-i )?(\S+) (.*)$', command, re.S)
+        body = command
+        if exec_match:
+            words = shlex.split(exec_match.group(2))
+            body = words[2] if words[:2] == ['sh', '-c'] else exec_match.group(2)
+        if body.startswith('cat '):
+            return self._read(shlex.split(body)[1])
+        if body.startswith('curl -s -m '):
+            return self._probe(body)
+        return self._shell(body)
+
+    def run_sudo_script(self, script, timeout=120):
+        self.scripts.append(script)
+        self.log.append(('script', script))
+        self.script_timeouts.append(timeout)
+        heredoc = re.search(r"<<'([A-Z_]+)'\n(.*)\n\1\n?$", script, re.S)
+        if heredoc:
+            payload = heredoc.group(2)
+            if script.startswith('docker run '):
+                return self._prove(payload)
+            target = re.search(r'cat > (\S+)', script).group(1)
+            self.files[target] = payload + '\n'
+            return '', '', 0
+        return '', '', 0
+
+    def docker_container_state(self, name):
+        return self.container_state
+
+    # -- the server ------------------------------------------------------------
+    def _read(self, path):
+        text = self.files.get(path)
+        return (text, '', 0) if text is not None else ('', 'No such file', 1)
+
+    def _shell(self, script):
+        if script == 'command -v wgcf':
+            return ('/usr/local/bin/wgcf\n', '', 0) if self.wgcf_present else ('', '', 1)
+        if script == 'uname -m':
+            return self.machine + '\n', '', 0
+        if script.startswith('test '):
+            code = 0
+            for part in re.split(r' && ', script):
+                flag, path = shlex.split(part)[1:]
+                present = path in self.files
+                if flag == '-f' and not present:
+                    code = 1
+                if flag == '-s' and not (self.files.get(path) or '').strip():
+                    code = 1
+            return '', '', code
+        if script.startswith('mkdir -p '):
+            self.files.setdefault(re.split(r' && ', script)[0].split()[2], '')
+            return '', '', 0
+        if script.startswith('curl -fsSL'):
+            self.wgcf_present = True           # the wgcf download
+            return '', '', 0
+        if script.startswith('rm -rf '):
+            target = shlex.split(script)[2]
+            for path in [p for p in self.files if p == target or p.startswith(target + '/')]:
+                del self.files[path]
+            return '', '', 0
+        if 'wgcf register' in script:
+            if self.register_code:
+                return '', 'TLS handshake failed', self.register_code
+            self.files[WARP_DIR + '/account.toml'] = ACCOUNT
+            return '', '', 0
+        if 'wgcf generate' in script:
+            self.files[WARP_DIR + '/warp0.conf'] = RAW_PROFILE
+            return '', '', 0
+        if script.startswith('sha256sum '):
+            target = shlex.split(script)[1]
+            if target == '/usr/local/bin/wgcf':
+                from warp_runtime import WGCF_SHA256
+                digest = WGCF_SHA256['amd64']
+            else:
+                digest = hashlib.sha256(self.files.get(target, '').encode()).hexdigest()
+            return '%s  %s\n' % (digest, target), '', 0
+        return '', '', 0
+
+    def _trace(self, key):
+        if key in self.alive:
+            return 'fl=123f\nh=1.1.1.1\nip=%s\nts=1.0\nwarp=on\n' % EGRESS
+        return ''
+
+    def _probe(self, curl):
+        if self.probe_trace is not None:
+            trace = self.probe_trace
+            return (trace, '', 0) if trace else ('', '', 28)
+        trace = self._trace(live_secret(json.loads(self.files.get(CONFIG_PATH) or '{}')))
+        return (trace, '', 0) if trace else ('', '', 28)
+
+    def _prove(self, payload):
+        config = json.loads(payload)
+        trace = self._trace(live_secret(config))
+        # what the probe script prints: the trace, an empty line, the core log
+        return (trace + '\nXray 26.11.9 started\n') if trace else '\nfailed to dial\n', '', 0
+
+    def written_configs(self):
+        return self.writes
+
+
+class FakeAwg:
+    """Answers for the AmneziaWG manager the runtime still asks about."""
+    def __init__(self, ssh):
+        self.ssh = ssh
+        self.writes = []
+
+    def _container_name(self, protocol):
+        return 'amnezia-%s' % protocol
+
+    def _write_start_script(self, protocol_type=None, config_path=None, warp_ctx=None):
+        self.writes.append((protocol_type, warp_ctx))
+
+    def _upload_start_script(self, protocol_type=None, warp_ctx=None):
+        self.writes.append((protocol_type, warp_ctx))
+
+
+class _FakeLock:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+# --- pure configuration work --------------------------------------------------
+
+class WarpOutboundTests(unittest.TestCase):
+    def test_outbound_is_built_from_the_identity(self):
+        outbound = ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT)
+        self.assertEqual(outbound['tag'], 'warp-out')
+        self.assertEqual(outbound['protocol'], 'wireguard')
+        settings = outbound['settings']
+        self.assertEqual(settings['secretKey'], PRIVATE_KEY)
+        # IPv4 only, one address with a host prefix
+        self.assertEqual(settings['address'], ['172.16.0.2/32'])
+        self.assertEqual(settings['peers'], [{
+            'publicKey': PEER_KEY,
+            'endpoint': 'engage.cloudflareclient.com:2408',
+            'keepAlive': 25,
+        }])
+        # the first three bytes of the device id, without which no handshake
+        self.assertEqual(settings['reserved'], [0x1e, 0x5d, 0x7e])
+        self.assertTrue(settings['noKernelTun'])
+        self.assertEqual(settings['mtu'], 1280)
+        # a name with A and AAAA records, on an IPv4 host
+        self.assertEqual(outbound['streamSettings'], {'sockopt': {'domainStrategy': 'UseIPv4'}})
+
+    def test_reserved_comes_from_the_device_id_only(self):
+        self.assertEqual(ws.warp_reserved('device_id = "ABCDEF00-1"\n'), [0xab, 0xcd, 0xef])
+        with self.assertRaises(ws.SrvWarpError) as ctx:
+            ws.warp_reserved('license_key = ""\n')
+        self.assertEqual(ctx.exception.code, 'srv_warp_profile_invalid')
+
+    def test_defaults_and_the_port_of_a_bare_endpoint(self):
+        profile = ws.sanitize_warp_profile(RAW_PROFILE.replace(':2408', ''))
+        outbound = ws.warp_outbound(profile, ACCOUNT)
+        self.assertEqual(outbound['settings']['peers'][0]['endpoint'],
+                         'engage.cloudflareclient.com:2408')
+        # the sanitizer strips wgcf's keepalive: the outbound decides
+        self.assertEqual(outbound['settings']['peers'][0]['keepAlive'], 25)
+        self.assertEqual(outbound['settings']['mtu'], 1280)
+
+    def test_half_an_identity_is_refused(self):
+        good = ws.sanitize_warp_profile(RAW_PROFILE)
+        for broken in (
+            good.replace(PRIVATE_KEY, PRIVATE_KEY[:40]),
+            good.replace(PEER_KEY, 'not-a-key'),
+            good.replace('Address = 172.16.0.2', 'Address = nothing'),
+            good.replace('Endpoint = engage.cloudflareclient.com:2408', ''),
+        ):
+            with self.subTest(broken=broken[:40]):
+                with self.assertRaises(ws.SrvWarpError) as ctx:
+                    ws.warp_outbound(broken, ACCOUNT)
+                self.assertEqual(ctx.exception.code, 'srv_warp_profile_invalid')
+        with self.assertRaises(ws.SrvWarpError):
+            ws.warp_outbound(good, 'device_id = "zz"')
+
+    def test_keys_in_hex_and_a_preshared_key_pass_through(self):
+        hex_key = PRIVATE_KEY[:-2] and base64.b64decode(PRIVATE_KEY).hex()
+        profile = RAW_PROFILE.replace(PRIVATE_KEY, hex_key) \
+            .replace('AllowedIPs = 0.0.0.0/0', 'PresharedKey = %s\nAllowedIPs = 0.0.0.0/0' % PEER_KEY)
+        outbound = ws.warp_outbound(ws.sanitize_warp_profile(profile), ACCOUNT)
+        self.assertEqual(outbound['settings']['secretKey'], hex_key)
+        self.assertEqual(outbound['settings']['peers'][0]['preSharedKey'], PEER_KEY)
+
+
+class WarpBindingTests(unittest.TestCase):
+    def test_tunnel_goes_first_and_every_inbound_is_pinned_to_it(self):
+        config = plain_config()
+        config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
+        config['routing']['rules'] += [
+            {'type': 'field', 'ip': ['geoip:private'], 'outboundTag': 'block'},
+            {'type': 'field', 'domain': ['geoip:cn'], 'outboundTag': 'direct'},
+        ]
+        ws.apply_warp_binding(config, OUTBOUND)
+        self.assertEqual([item.get('tag') for item in config['outbounds']],
+                         ['warp-out', 'direct', 'block'])
+        tags = [rule.get('outboundTag') for rule in config['routing']['rules']]
+        self.assertEqual(tags, ['api', 'block', 'warp-out', 'warp-out', 'direct'])
+        tunnel_rules = config['routing']['rules'][2:4]
+        self.assertEqual(tunnel_rules[0]['inboundTag'], ['warp-probe'])
+        self.assertEqual(tunnel_rules[1]['inboundTag'], ['proxy'])
+        # the loopback proxy the panel sends its one request through
+        probe = [item for item in config['inbounds'] if item['tag'] == 'warp-probe'][0]
+        self.assertEqual((probe['listen'], probe['port'], probe['protocol']),
+                         ('127.0.0.1', 10809, 'http'))
+
+    def test_a_rule_that_could_bypass_the_tunnel_is_cut_off(self):
+        # A balancer has no outboundTag to recognise as a block rule: the
+        # tunnel must come before it, or client traffic could leave direct.
+        config = plain_config()
+        config['routing']['rules'].append(
+            {'type': 'field', 'inboundTag': ['proxy'], 'balancerTag': 'b'})
+        ws.apply_warp_binding(config, OUTBOUND)
+        tags = [rule.get('outboundTag') or 'balancer' for rule in config['routing']['rules']]
+        self.assertEqual(tags, ['api', 'warp-out', 'warp-out', 'balancer'])
+        # A block rule further down does not pull the tunnel past the rule
+        # that precedes it: only the block rules that open the list stay
+        # in charge.
+        config = plain_config()
+        config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
+        config['routing']['rules'] += [
+            {'type': 'field', 'inboundTag': ['proxy'], 'outboundTag': 'direct'},
+            {'type': 'field', 'inboundTag': ['proxy'], 'network': 'udp', 'port': '443',
+             'outboundTag': 'block'},
+        ]
+        ws.apply_warp_binding(config, OUTBOUND)
+        tags = [rule.get('outboundTag') for rule in config['routing']['rules']]
+        self.assertEqual(tags, ['api', 'warp-out', 'warp-out', 'direct', 'block'])
+
+    def test_binding_is_idempotent_and_leaves_no_trace_when_removed(self):
+        config = plain_config()
+        before = copy.deepcopy(config)
+        once = ws.apply_warp_binding(copy.deepcopy(config), OUTBOUND)
+        twice = ws.apply_warp_binding(copy.deepcopy(once), OUTBOUND)
+        self.assertEqual(once, twice)
+        self.assertEqual(once['outbounds'][0], OUTBOUND)
+        self.assertTrue(ws.config_warp_bound(once))
+        self.assertFalse(ws.config_warp_bound(config))
+        self.assertTrue(ws.remove_warp_binding(once))
+        self.assertEqual(once, before)
+        self.assertFalse(ws.remove_warp_binding(once))
+
+    def test_an_edited_tunnel_is_replaced_by_the_identity(self):
+        config = bound_config(key='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=')
+        ws.apply_warp_binding(config, OUTBOUND)
+        self.assertEqual(live_secret(config), PRIVATE_KEY)
+        self.assertEqual(len([o for o in config['outbounds'] if ws.is_warp_outbound(o)]), 1)
+
+    def test_throwaway_and_trace_verdict(self):
+        key = ws.warp_throwaway_key()
+        self.assertEqual(len(base64.b64decode(key)), 32)
+        self.assertEqual(ws.warp_probe_verdict('ip=%s\nwarp=on\n' % EGRESS), (True, EGRESS))
+        self.assertEqual(ws.warp_probe_verdict('warp=plus\nip=1.2.3.4'), (True, '1.2.3.4'))
+        self.assertEqual(ws.warp_probe_verdict('warp=off\nip=1.2.3.4'), (False, '1.2.3.4'))
+        self.assertEqual(ws.warp_probe_verdict('<html>301</html>'), (False, ''))
+        self.assertEqual(ws.warp_probe_verdict(''), (False, ''))
+
+
+# --- the manager: what reaches the server ---------------------------------------
+
+class XrayManagerWarpTests(unittest.TestCase):
+    def setUp(self):
+        from managers.xray_manager import XrayManager
+        self.host = FakeHost()
+        self.manager = XrayManager(self.host, 'xray')
+        self.addCleanup(mock.patch.stopall)
+        patcher = mock.patch.object(
+            XrayManager, '_write_server_json',
+            lambda mgr, data, restart=True, **_: self._write(mgr, data, restart))
+        patcher.start()
+        self.writes = []
+
+    def _write(self, mgr, data, restart):
+        if self.host.fail_unbind_write and not ws.config_warp_bound(data):
+            raise RuntimeError('Xray did not come back')
+        self.writes.append((copy.deepcopy(data), restart))
+        self.host.log.append(('write', data))
+        self.host.files[CONFIG_PATH] = json.dumps(data)
+
+    def with_identity(self, alive=True):
+        self.host.files[WARP_DIR + '/account.toml'] = ACCOUNT
+        self.host.files[WARP_DIR + '/warp0.conf'] = ws.sanitize_warp_profile(RAW_PROFILE)
+        if alive:
+            self.host.alive.add(PRIVATE_KEY)
+
+    def test_identity_lives_in_the_config_directory_of_the_instance(self):
+        from managers.xray_manager import XrayManager
+        self.assertEqual(self.manager.warp_dir(), '/opt/amnezia/xray/warp')
+        self.assertEqual(XrayManager(self.host, 'xray__3').warp_dir(), '/opt/amnezia/xray-3/warp')
+
+    def test_identity_is_read_from_the_host_not_through_the_container(self):
+        self.with_identity()
+        account, profile = self.manager.warp_identity()
+        self.assertEqual(account, ACCOUNT.strip())
+        self.assertIn('PrivateKey = %s' % PRIVATE_KEY, profile)
+        self.assertEqual(self.host.commands, [
+            'cat %s/account.toml' % WARP_DIR, 'cat %s/warp0.conf' % WARP_DIR])
+        # only file names reach the command line
+        self.assertNotIn(PRIVATE_KEY, ' '.join(self.host.commands))
+        self.assertTrue(self.manager.warp_has_identity())
+        self.host.files.pop(WARP_DIR + '/account.toml')
+        self.assertEqual(self.manager.warp_identity(), ('', profile))
+        self.assertFalse(self.manager.warp_has_identity())
+
+    def test_stale_means_the_configuration_no_longer_matches_the_identity(self):
+        self.assertFalse(self.manager.warp_bound())
+        self.assertEqual(self.manager.warp_stale(), (False, False))
+        self.host.files[CONFIG_PATH] = json.dumps(bound_config())
+        self.assertEqual(self.manager.warp_stale(), (True, True))    # no identity at all
+        self.with_identity()
+        self.assertEqual(self.manager.warp_stale(), (True, False))
+        self.host.files[CONFIG_PATH] = json.dumps(bound_config(key=ws.warp_throwaway_key()))
+        self.assertEqual(self.manager.warp_stale(), (True, True))    # a restored backup
+
+    def test_bind_puts_the_tunnel_into_the_live_configuration(self):
+        self.with_identity()
+        self.manager.warp_bind()
+        ((written, restart),) = self.writes
+        self.assertTrue(restart)
+        self.assertEqual(written['outbounds'][0], OUTBOUND)
+        self.assertEqual(live_secret(written), PRIVATE_KEY)
+        self.assertTrue(self.manager.warp_bound())
+
+    def test_unbind_reports_nothing_to_do_without_writing(self):
+        self.assertFalse(self.manager.warp_unbind())
+        self.assertEqual(self.writes, [])
+
+    def test_unbind_gives_the_original_back(self):
+        self.host.files[CONFIG_PATH] = json.dumps(bound_config())
+        self.assertTrue(self.manager.warp_unbind())
+        ((written, restart),) = self.writes
+        self.assertTrue(restart)
+        self.assertEqual(written, plain_config())
+
+    def test_keep_bound_reinstates_a_tunnel_an_editor_dropped(self):
+        self.with_identity()
+        edited = plain_config()
+        self.manager.warp_keep_bound(edited)
+        self.assertEqual(edited['outbounds'][0], OUTBOUND)
+        self.assertEqual(self.writes, [])
+
+    def test_live_probe_goes_through_the_loopback_proxy(self):
+        self.host.files[CONFIG_PATH] = json.dumps(bound_config())
+        self.assertEqual(self.manager.warp_probe(), {'ok': False, 'ip': '', 'detail': 'no answer (curl exit 28)'})
+        self.with_identity()
+        probe = self.manager.warp_probe()
+        self.assertEqual((probe['ok'], probe['ip']), (True, EGRESS))
+        self.assertEqual(self.host.commands[-1],
+                         "docker exec amnezia-xray sh -c 'curl -s -m 12 -x http://127.0.0.1:10809 https://1.1.1.1/cdn-cgi/trace'")
+
+    def test_probe_detail_never_carries_the_address(self):
+        detail = self.manager._probe_detail('ip=1.2.3.4\nwarp=off\n', '', 0)
+        self.assertEqual(detail, 'warp=off')
+
+    def test_identity_proof_runs_a_throwaway_core_and_keeps_the_key_off_the_command_line(self):
+        self.host.alive.add(PRIVATE_KEY)
+        proof = self.manager.warp_prove_identity(OUTBOUND)
+        self.assertEqual((proof['ok'], proof['ip']), (True, EGRESS))
+        (script,) = self.host.scripts
+        self.assertEqual(self.host.commands, [])
+        self.assertTrue(script.startswith('docker run --rm -i --entrypoint="" amneziavpn/amnezia-xray sh -c \''), script[:90])
+        self.assertIn("<<'__WARP_PROBE_CONFIG__'", script)
+        head, _, body = script.partition("<<'__WARP_PROBE_CONFIG__'\n")
+        # the key travels in the heredoc the SFTP upload carries, nowhere else
+        self.assertNotIn(PRIVATE_KEY, head)
+        self.assertIn(json.dumps(OUTBOUND), body)
+        self.assertNotIn(PRIVATE_KEY, self.host.commands and ' '.join(self.host.commands))
+        # one outbound and nothing else in the probe: no inbound but the loopback proxy
+        probe_config = json.loads([line for line in body.splitlines() if line.startswith('{')][0])
+        self.assertEqual([item['tag'] for item in probe_config['inbounds']], ['warp-probe'])
+        self.assertEqual([item['tag'] for item in probe_config['outbounds']], ['warp-out'])
+        # attempts x (bounded attempt + a second), and room for the core to start
+        self.assertEqual(self.host.script_timeouts, [8 * 7 + 30])
+
+    def test_identity_proof_times_out_as_a_refusal(self):
+        self.host.alive.clear()
+        proof = self.manager.warp_prove_identity(OUTBOUND, timeout=3)
+        self.assertFalse(proof['ok'])
+        self.assertIn('failed to dial', proof['detail'])
+
+    @unittest.skipUnless(shutil.which('bash'), 'bash not available')
+    def test_identity_proof_script_is_valid_bash(self):
+        script = self.manager._WARP_IDENTITY_PROBE.replace('__IMAGE__', 'img') \
+            .replace('__TRIES__', '8').replace('__CURL__', '6').replace('__PORT__', '10809') \
+            .replace('__URL__', 'url').replace('__CONFIG__\n', '{}\n')
+        with tempfile.NamedTemporaryFile('w', suffix='.sh', delete=False) as handle:
+            handle.write(script)
+        self.addCleanup(os.remove, handle.name)
+        result = __import__('subprocess').run(['bash', '-n', handle.name], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+# --- the runtime: jobs on an Xray instance --------------------------------------
+
+def xray_runtime(test):
+    """A runtime whose server has one Xray and one AmneziaWG instance."""
+    host = FakeHost()
+    awg = FakeAwg(host)
+    tmp = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, tmp, True)
+    data = {'servers': [{'uid': 'srv-1', 'name': 'x',
+                         'protocols': {'xray': {'installed': True},
+                                       'awg': {'installed': True}}}]}
+    store = ws.WarpStateStore(os.path.join(tmp, 'state.json'))
+    runtime = WarpRuntime(
+        load_data=lambda: copy.deepcopy(data),
+        save_data=lambda current: None,
+        data_lock=_FakeLock(),
+        get_ssh=lambda server: host,
+        awg_manager_factory=lambda ssh: awg,
+        state_store=store,
+        job_end=lambda uid, job_id: None,
+        xray_manager_factory=lambda ssh, protocol: _manager(host, protocol),
+    )
+    return host, awg, runtime
+
+
+def _write_config(mgr, data, restart=True, **_):
+    host = mgr.ssh
+    if host.fail_unbind_write and not ws.config_warp_bound(data):
+        raise RuntimeError('Xray did not come back')
+    host.writes.append(copy.deepcopy(data))
+    host.log.append(('write', data))
+    host.files[mgr._config_path()] = json.dumps(data)
+
+
+def _manager(host, protocol):
+    from managers.xray_manager import XrayManager
+    manager = XrayManager(host, protocol)
+    manager._write_server_json = lambda data, restart=True, **kw: _write_config(manager, data, restart)
+    return manager
+
+
+class XrayRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self.host, self.awg, self.runtime = xray_runtime(self)
+        self.store = self.runtime.state_store
+
+    def record(self, protocol='xray'):
+        return ws.proto_record(self.store.load(), 'srv-1', protocol)
+
+    def with_identity(self, alive=True):
+        self.host.files[WARP_DIR + '/account.toml'] = ACCOUNT
+        self.host.files[WARP_DIR + '/warp0.conf'] = ws.sanitize_warp_profile(RAW_PROFILE)
+        if alive:
+            self.host.alive.add(PRIVATE_KEY)
+
+    def live(self):
+        return json.loads(self.host.files[CONFIG_PATH])
+
+    def events(self):
+        """Every server-side event in order, by kind and text."""
+        return [(kind, text if isinstance(text, str) else 'config')
+                for kind, text in self.host.log]
+
+    def test_xray_instances_are_targets_and_their_manager_serves_one(self):
+        server = {'protocols': {'xray': {}, 'xray__2': {}, 'awg': {}, 'awg_legacy': {}}}
+        self.assertEqual(WARP_CONSUMER_BASES, ('awg', 'awg2', 'awg3', 'xray'))
+        self.assertEqual(self.runtime._consumer_protocols(server), ['xray', 'xray__2', 'awg'])
+        self.assertEqual(self.runtime._targets(server, None), ['xray', 'xray__2', 'awg'])
+        self.assertEqual(self.runtime._targets(server, 'xray__2'), ['xray__2'])
+        with self.assertRaises(ws.SrvWarpError) as ctx:
+            self.runtime._targets(server, 'awg_legacy')
+        self.assertEqual(ctx.exception.code, 'srv_warp_protocol_unsupported')
+        manager = _manager(self.host, 'xray__2')
+        self.assertEqual(self.runtime._dir(manager, 'xray__2'), '/opt/amnezia/xray-2/warp')
+        from warp_runtime import _warp_dir
+        self.assertEqual(self.runtime._dir(self.awg, 'awg'), _warp_dir('awg'))
+        bare = WarpRuntime(load_data=lambda: {}, save_data=lambda d: None, data_lock=_FakeLock(),
+                           get_ssh=lambda s: None, awg_manager_factory=lambda ssh: self.awg,
+                           state_store=self.store)
+        with self.assertRaises(ws.SrvWarpError) as ctx:
+            run_coro(bare._manager(server, 'xray'))
+        self.assertEqual(ctx.exception.code, 'srv_warp_protocol_unsupported')
+
+    def test_jobs_that_move_amneziawg_routing_refuse_xray(self):
+        for name in ('switch_egress', 'set_dns', 'reissue'):
+            with self.subTest(job=name):
+                with self.assertRaises(ws.SrvWarpError) as ctx:
+                    self.runtime._require_awg('xray')
+                self.assertEqual(ctx.exception.code, 'srv_warp_protocol_unsupported')
+                self.runtime._require_awg('awg')
+
+    def test_container_check_accepts_a_manager_that_serves_one_instance(self):
+        class One:
+            ssh = None
+
+            def check_container_running(self):     # no protocol argument
+                return True
+        self.assertTrue(self.runtime._container_running(One(), 'xray'))
+        One.check_container_running = lambda self: False
+        self.assertFalse(self.runtime._container_running(One(), 'xray'))
+
+    # -- install ---------------------------------------------------------------
+    def test_install_registers_inside_the_instance_directory(self):
+        run_coro(self.runtime.install(0, 'srv-1', 'xray'))
+        self.assertIn(WARP_DIR + '/account.toml', self.host.files)
+        self.assertIn('PrivateKey = %s' % PRIVATE_KEY,
+                      self.host.files[WARP_DIR + '/warp0.conf'])
+        self.assertNotIn('DNS', self.host.files[WARP_DIR + '/warp0.conf'])
+        self.assertIn("docker exec -i amnezia-xray sh -c 'mkdir -p %s && chmod 700 %s'"
+                      % (WARP_DIR, WARP_DIR), self.host.commands)
+        register = [c for c in self.host.commands if 'wgcf register' in c]
+        self.assertEqual(len(register), 1)
+        self.assertIn('cd %s &&' % WARP_DIR, register[0])
+        # no start script for an Xray instance, and the configuration is
+        # untouched until the operator links WARP
+        self.assertEqual(self.awg.writes, [])
+        self.assertEqual(self.host.writes, [])
+        self.assertEqual(self.live(), plain_config())
+        self.assertTrue(self.record()['warp']['registered'])
+        self.assertEqual(self.record()['warp']['conf_hash'],
+                         hashlib.sha256(self.host.files[WARP_DIR + '/warp0.conf'].encode()).hexdigest())
+
+    def test_install_skips_a_stopped_container(self):
+        self.host.container_state = (True, False)
+        with self.assertLogs('warp_runtime', level='INFO') as logs:
+            with self.assertRaises(ws.SrvWarpError) as ctx:
+                run_coro(self.runtime.install(0, 'srv-1', 'xray'))
+        self.assertEqual(ctx.exception.code, 'srv_warp_no_targets')
+        self.assertTrue(any('container is not running' in line for line in logs.output))
+        self.assertNotIn(WARP_DIR + '/account.toml', self.host.files)
+
+    # -- link ------------------------------------------------------------------
+    def test_link_proves_the_identity_before_the_live_configuration_changes(self):
+        self.with_identity()
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        # proof (a script), then the configuration (a write), then the live probe
+        kinds = [kind for kind, _ in self.events()]
+        self.assertLess(kinds.index('script'), kinds.index('write'))
+        self.assertEqual(kinds[-1], 'command')
+        self.assertTrue(self.events()[-1][1].startswith(
+            "docker exec amnezia-xray sh -c 'curl -s -m 12 -x http://127.0.0.1:10809 "))
+        (written,) = self.host.writes
+        self.assertEqual(written['outbounds'][0], OUTBOUND)
+        self.assertEqual([rule.get('outboundTag') for rule in written['routing']['rules']],
+                         ['api', 'warp-out', 'warp-out'])
+        # no registration: the identity was there
+        self.assertNotIn('wgcf register', ' '.join(self.host.commands))
+        record = self.record()
+        link = record['warp_link']
+        self.assertTrue(link['active'])
+        self.assertTrue(link['dataplane_ok'])
+        self.assertEqual(link['egress_ip'], EGRESS)
+        self.assertTrue(link['dns_via_warp'])
+        self.assertEqual((link['protocol'], link['server_uid']), ('xray', 'srv-1'))
+        self.assertTrue(record['warp']['registered'])
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertEqual(record['warp']['repair_state']['state'], 'ok')
+        self.assertNotIn('client_mtu_warp', link)
+
+    def test_link_registers_when_the_instance_has_no_identity(self):
+        self.host.alive.add(PRIVATE_KEY)
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertIn(WARP_DIR + '/account.toml', self.host.files)
+        self.assertTrue(self.record()['warp_link']['active'])
+        self.assertEqual(self.record()['warp']['registered'], True)
+
+    def test_link_refuses_a_dead_identity_and_changes_nothing_live(self):
+        self.with_identity(alive=False)
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual(self.host.writes, [])
+        self.assertEqual(self.live(), plain_config())
+        record = self.record()
+        self.assertIsNone(ws.warp_link(record))
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertEqual(record['warp']['repair_state'],
+                         {'state': 'error', 'last_error': 'srv_warp_handshake_failed',
+                          'queue_reason': None})
+
+    def test_link_is_refused_while_the_instance_already_egresses_through_warp(self):
+        self.with_identity()
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        writes, scripts = len(self.host.writes), len(self.host.scripts)
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual((len(self.host.writes), len(self.host.scripts)), (writes, scripts))
+
+    def test_link_rolls_back_when_the_live_core_carries_nothing(self):
+        self.with_identity()
+        self.host.probe_trace = ''            # the proof says yes, the live core says no
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual(len(self.host.writes), 2)
+        self.assertEqual(self.live(), plain_config())
+        record = self.record()
+        self.assertIsNone(ws.warp_link(record))
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_link_failed')
+
+    def test_link_marks_needs_rebind_when_the_configuration_cannot_be_taken_back(self):
+        self.with_identity()
+        self.host.probe_trace = ''
+        self.host.fail_unbind_write = True
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertTrue(ws.config_warp_bound(self.live()))
+        record = self.record()
+        self.assertTrue(record['warp']['needs_rebind'])
+        self.assertIsNone(ws.warp_link(record))
+        # why the link failed matters less than the instance being cut off
+        self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
+
+    def test_link_refuses_a_stopped_container(self):
+        self.with_identity()
+        self.host.container_state = (True, False)
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual((self.host.writes, self.host.scripts), ([], []))
+        self.assertEqual(self.record()['warp']['repair_state']['last_error'], 'srv_warp_link_failed')
+
+    # -- unlink ----------------------------------------------------------------
+    def link(self):
+        self.with_identity()
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertTrue(ws.warp_link(self.record()))
+
+    def test_unlink_takes_the_configuration_back_before_the_record(self):
+        self.link()
+        self.host.commands.clear()
+        run_coro(self.runtime.unlink(0, 'srv-1', 'xray'))
+        self.assertEqual(self.live(), plain_config())
+        self.assertIsNone(ws.warp_link(self.record()))
+        self.assertFalse(self.record()['warp']['needs_rebind'])
+        # still registered: unlinking is not uninstalling
+        self.assertTrue(self.record()['warp']['registered'])
+        self.assertIn(WARP_DIR + '/account.toml', self.host.files)
+
+    def test_unlink_of_a_dead_tunnel_that_is_already_gone_writes_nothing(self):
+        def mark(state):
+            rec = ws.proto_record(state, 'srv-1', 'xray')
+            rec['warp']['needs_rebind'] = True
+        self.store.mutate(mark)
+        run_coro(self.runtime.unlink(0, 'srv-1', 'xray'))
+        self.assertEqual(self.host.writes, [])
+        self.assertFalse(self.record()['warp']['needs_rebind'])
+
+    def test_unlink_that_cannot_be_applied_keeps_the_record_honest(self):
+        self.link()
+        self.host.fail_unbind_write = True
+        with self.assertLogs('warp_runtime', level='WARNING'):
+            run_coro(self.runtime.unlink(0, 'srv-1', 'xray'))
+        # the core still egresses through the tunnel: the record must say so
+        self.assertTrue(ws.warp_link(self.record()))
+
+    # -- uninstall -------------------------------------------------------------
+    def test_uninstall_removes_the_identity_without_a_running_container(self):
+        self.with_identity()
+        self.host.container_state = (True, False)
+        run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
+        self.assertNotIn(WARP_DIR + '/account.toml', self.host.files)
+        self.assertEqual(self.host.commands, ['rm -rf %s' % WARP_DIR])
+        record = self.record()
+        self.assertFalse(record['warp']['registered'])
+        self.assertIsNone(ws.warp_link(record))
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertEqual((self.awg.writes, self.host.writes), ([], []))
+
+    def test_uninstall_takes_a_live_link_back_first(self):
+        self.link()
+        self.host.commands.clear()
+        run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
+        self.assertEqual(self.live(), plain_config())
+        self.assertNotIn(WARP_DIR + '/account.toml', self.host.files)
+        self.assertFalse(self.record()['warp']['registered'])
+
+    # -- repair ----------------------------------------------------------------
+    def test_repair_adopts_a_bound_configuration_of_a_registered_instance(self):
+        # Registered, unlinked, and then a configuration that still carries
+        # the tunnel found its way into server.json (an older file put back
+        # by hand): the live outbound is the identity's, so there is nothing
+        # to prove again and nothing to write, only the record to set right.
+        self.with_identity()
+        self.host.files[CONFIG_PATH] = json.dumps(bound_config())
+        def mark(state):
+            ws.proto_record(state, 'srv-1', 'xray')['warp']['registered'] = True
+        self.store.mutate(mark)
+        scripts = len(self.host.scripts)
+        run_coro(self.runtime.repair(0, 'srv-1', 'xray'))
+        self.assertEqual(len(self.host.scripts), scripts)
+        self.assertEqual(self.host.writes, [])
+        record = self.record()
+        self.assertTrue(ws.warp_link(record)['active'])
+        self.assertTrue(record['warp']['registered'])
+        self.assertEqual(record['warp']['repair_state']['state'], 'ok')
+
+    def test_repair_binds_again_after_a_restore(self):
+        # what create_backup + restore leave behind: the tunnel with a key
+        # that belongs to nobody, no identity, the record saying so
+        self.host.files[CONFIG_PATH] = json.dumps(bound_config(key=ws.warp_throwaway_key()))
+        self.host.alive.add(PRIVATE_KEY)
+        def mark(state):
+            rec = ws.proto_record(state, 'srv-1', 'xray')
+            rec['warp']['needs_rebind'] = True
+            rec['warp']['registered'] = False
+            rec['warp_link'] = None
+        self.store.mutate(mark)
+        run_coro(self.runtime.repair(0, 'srv-1', 'xray'))
+        self.assertEqual(live_secret(self.live()), PRIVATE_KEY)
+        self.assertIn(WARP_DIR + '/account.toml', self.host.files)
+        record = self.record()
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertTrue(ws.warp_link(record)['active'])
+        self.assertEqual(record['warp']['repair_state']['state'], 'ok')
+
+    def test_repair_clears_a_needs_rebind_whose_tunnel_is_already_gone(self):
+        def mark(state):
+            rec = ws.proto_record(state, 'srv-1', 'xray')
+            rec['warp']['needs_rebind'] = True
+        self.store.mutate(mark)
+        run_coro(self.runtime.repair(0, 'srv-1', 'xray'))
+        self.assertFalse(self.record()['warp']['needs_rebind'])
+        self.assertNotIn('wgcf register', ' '.join(self.host.commands))
+
+    def test_repair_records_its_failure_and_withdraws_the_link_s_confirmation(self):
+        self.link()
+        self.host.probe_trace = ''
+        run_coro(self.runtime.repair(0, 'srv-1', 'xray'))
+        record = self.record()
+        self.assertEqual(record['warp']['repair_state'],
+                         {'state': 'error', 'last_error': 'srv_warp_link_failed',
+                          'queue_reason': None})
+        self.assertEqual(ws.warp_link(record)['stale'], ws.STALE_DATAPLANE_DOWN)
+        self.assertFalse(ws.warp_link(record)['dataplane_ok'])
+
+    def test_repair_of_a_registered_instance_that_is_not_linked_costs_nothing(self):
+        self.with_identity()
+        self.host.commands.clear()
+        run_coro(self.runtime.repair(0, 'srv-1', 'xray'))
+        self.assertEqual((self.host.writes, self.host.scripts), ([], []))
+        self.assertNotIn('wgcf register', ' '.join(self.host.commands))
+        self.assertIsNone(ws.warp_link(self.record()))
+
+
+# --- backups -------------------------------------------------------------------
+
+class BackupWarpKeyTests(unittest.TestCase):
+    class _Ssh:
+        def __init__(self):
+            self.scripts = []
+
+        def run_sudo_script(self, script, timeout=120):
+            self.scripts.append(script)
+            return '/opt/amnezia/backups/xray/xray-20260101T000000Z.tar.gz\n', '', 0
+
+    def backup_script(self):
+        from managers.backup_manager import BackupManager
+        ssh = self._Ssh()
+        result = BackupManager(ssh).create_backup('xray', 'amnezia-xray')
+        self.assertEqual(result['status'], 'success')
+        return ssh.scripts[0]
+
+    def test_the_key_is_scrubbed_between_the_identity_removal_and_the_archive(self):
+        script = self.backup_script()
+        scrub = script.index('scrub_file() {')
+        self.assertLess(script.index('"$root"/opt/amnezia/xray*/warp'), scrub)
+        self.assertLess(scrub, script.index('tar -C "$work_dir"'))
+        # the throwaway the panel hands over is a valid key
+        throwaway = re.search(r"^warp_throwaway=(\S+)$", script, re.M).group(1)
+        self.assertEqual(throwaway, ws.warp_throwaway_key())
+        self.assertIn('grep -q \'"warp-out"\' "$f" || continue', script)
+        # fail closed: a surviving key is no backup
+        self.assertIn('WARP: the private key survived the backup scrub', script)
+        self.assertNotIn('\x01', script)
+        self.assertNotIn('\x02', script)
+
+    @unittest.skipUnless(shutil.which('bash'), 'bash not available')
+    def test_scrub_section_under_bash(self):
+        import subprocess
+        import pathlib
+        script = self.backup_script()
+        start = script.index('# The WARP tunnel')
+        section = script[start:script.index('for c in ', start)]
+        # The live identity is read from the absolute path the staged copy
+        # came from; relocate that one path for the local run.
+        section = section.replace('account="$(dirname "', 'account="$LIVE$(dirname "')
+        key = PRIVATE_KEY
+        own = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+        config = {'outbounds': [bound_config()['outbounds'][0],
+                                {'tag': 'mine', 'protocol': 'wireguard',
+                                 'settings': {'secretKey': own}}]}
+        config['outbounds'][0]['settings']['secretKey'] = key
+        text = json.dumps(config, indent=2)
+
+        def staged(tmp, account):
+            for sub in ('host', 'container'):
+                path = pathlib.Path(tmp) / sub / 'opt/amnezia/xray/server.json'
+                path.parent.mkdir(parents=True)
+                path.write_text(text, encoding='utf-8')
+            if account is not None:
+                live = pathlib.Path(tmp) / 'live/opt/amnezia/xray/warp/account.toml'
+                live.parent.mkdir(parents=True)
+                live.write_text(account, encoding='utf-8')
+
+        def run(tmp):
+            proc = subprocess.run(
+                ['bash', '-c', 'set -eu\numask 077\nwarp_throwaway="$1"\nwork_dir="$2"\nLIVE="$3"\n' + section,
+                 'scrub', ws.warp_throwaway_key(), tmp, tmp + '/live'],
+                capture_output=True, text=True, timeout=60)
+            return proc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            staged(tmp, 'private_key = "%s"\n' % key)
+            self.assertEqual(run(tmp).returncode, 0)
+            for sub in ('host', 'container'):
+                outbounds = json.loads((pathlib.Path(tmp) / sub / 'opt/amnezia/xray/server.json').read_text(encoding='utf-8'))['outbounds']
+                self.assertEqual(outbounds[0]['settings']['secretKey'], ws.warp_throwaway_key())
+                self.assertEqual(outbounds[1]['settings']['secretKey'], own)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            staged(tmp, None)                      # identity gone: scrub everything
+            self.assertEqual(run(tmp).returncode, 0)
+            outbounds = json.loads((pathlib.Path(tmp) / 'host/opt/amnezia/xray/server.json').read_text(encoding='utf-8'))['outbounds']
+            self.assertEqual([o['settings']['secretKey'] for o in outbounds],
+                             [ws.warp_throwaway_key()] * 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            staged(tmp, 'private_key = "s|d \\1 &x"\n')   # unparsable: as good as gone
+            self.assertEqual(run(tmp).returncode, 0)
+            outbounds = json.loads((pathlib.Path(tmp) / 'host/opt/amnezia/xray/server.json').read_text(encoding='utf-8'))['outbounds']
+            self.assertEqual(outbounds[0]['settings']['secretKey'], ws.warp_throwaway_key())
+
+    def test_restore_reports_a_tunnel_in_the_archive(self):
+        from managers.backup_manager import BackupManager
+
+        def archive(members, name):
+            path = os.path.join(self.tmp, name)
+            with tarfile.open(path, 'w:gz') as tar:
+                for name, text in members.items():
+                    data = text.encode('utf-8')
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            return path
+
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        info = json.dumps({'backup_format': 'amnezia-web-panel-protocol-v1',
+                           'protocol': 'xray'})
+        bound = archive({'backup-info.json': info,
+                         'host/opt/amnezia/xray/server.json': json.dumps(bound_config())},
+                        'bound.tar.gz')
+        plain = archive({'backup-info.json': info,
+                         'container/opt/amnezia/xray/server.json': json.dumps(plain_config())},
+                        'plain.tar.gz')
+        second = archive({'backup-info.json': info,
+                          'host/opt/amnezia/xray-2/server.json': json.dumps(bound_config())},
+                         'second.tar.gz')
+        broken = archive({'backup-info.json': info,
+                          'host/opt/amnezia/xray/server.json': '{not json'},
+                         'broken.tar.gz')
+        # the container copy alone, as a stopped container's backup has it
+        container_only = archive({'backup-info.json': info,
+                                  'container/opt/amnezia/xray-3/server.json': json.dumps(bound_config())},
+                                 'container-only.tar.gz')
+        self.assertTrue(BackupManager._archive_warp_bound(bound))
+        self.assertTrue(BackupManager._archive_warp_bound(second))
+        self.assertTrue(BackupManager._archive_warp_bound(container_only))
+        self.assertFalse(BackupManager._archive_warp_bound(plain))
+        self.assertFalse(BackupManager._archive_warp_bound(broken))
+
+    def test_restore_backup_hands_the_flag_to_the_caller(self):
+        from managers.backup_manager import BackupManager
+        path = os.path.join(tempfile.mkdtemp(), 'x.tar.gz')
+        self.addCleanup(shutil.rmtree, os.path.dirname(path), True)
+        with open(path, 'wb'):
+            pass
+        manager = BackupManager(mock.Mock())
+        with mock.patch.object(manager, '_fetch_remote_archive', return_value=(path, None)), \
+             mock.patch.object(BackupManager, 'inspect_archive',
+                               return_value={'status': 'success',
+                                             'info': {'protocol': 'xray'}}), \
+             mock.patch.object(BackupManager, '_archive_warp_bound', return_value=True), \
+             mock.patch.object(manager.ssh, 'run_sudo_script', return_value=('', '', 0)):
+            result = manager.restore_backup('xray', 'amnezia-xray', 'x-1.tar.gz')
+            self.assertTrue(result['warp_outbound'])
+        with mock.patch.object(manager, '_fetch_remote_archive', return_value=(path, None)), \
+             mock.patch.object(BackupManager, 'inspect_archive',
+                               return_value={'status': 'success',
+                                             'info': {'protocol': 'awg'}}), \
+             mock.patch.object(manager.ssh, 'run_sudo_script', return_value=('', '', 0)):
+            result = manager.restore_backup('awg', 'amnezia-awg', 'awg-1.tar.gz')
+            self.assertNotIn('warp_outbound', result)
+
+
+# --- HTTP surface --------------------------------------------------------------
+
+class XrayWarpApiTests(unittest.TestCase):
+    def setUp(self):
+        import app as panel
+        from fastapi.testclient import TestClient
+        self.panel = panel
+        self.tmp = tempfile.mkdtemp()
+        self._data_file = panel.DATA_FILE
+        self._store = panel.warp_state_store
+        self._runtime_store = panel.warp_runtime.state_store
+        self._monitor = panel._conn_monitor_started
+        panel.DATA_FILE = os.path.join(self.tmp, 'data.json')
+        panel.warp_state_store = ws.WarpStateStore(os.path.join(self.tmp, 'state.json'))
+        panel.warp_runtime.state_store = panel.warp_state_store
+        panel._conn_monitor_started = True
+        with open(panel.DATA_FILE, 'w', encoding='utf-8') as handle:
+            json.dump({'servers': [{
+                'name': 'Xray box', 'host': '198.51.100.10', 'ssh_port': 22,
+                'username': 'root', 'password': 'x', 'private_key': '',
+                'server_info': {}, 'uid': 'srv-uid',
+                'protocols': {'xray': {'installed': True},
+                              'awg': {'installed': True}}}],
+                'users': [{'id': 'admin-id', 'username': 'admin',
+                           'password_hash': panel.hash_password('admin'),
+                           'role': 'admin', 'enabled': True}],
+                'user_connections': []}, handle)
+        self.client = TestClient(panel.app)
+        self.client.__enter__()
+        self.addCleanup(self.client.__exit__, None, None, None)
+        login = self.client.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'})
+        self.assertEqual(login.status_code, 200, login.text)
+
+    def tearDown(self):
+        self.panel.DATA_FILE = self._data_file
+        self.panel.warp_state_store = self._store
+        self.panel.warp_runtime.state_store = self._runtime_store
+        self.panel._conn_monitor_started = self._monitor
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def record(self):
+        return ws.proto_record(self.panel.warp_state_store.load(), 'srv-uid', 'xray')
+
+    def status(self):
+        response = self.client.get('/api/servers/0/warp/status?server_uid=srv-uid')
+        self.assertEqual(response.status_code, 200, response.text)
+        return {item['protocol']: item for item in response.json()['instances']}
+
+    def test_status_lists_xray_instances_with_the_rebind_flag_and_egress(self):
+        instances = self.status()
+        self.assertEqual(sorted(instances), ['awg', 'xray'])
+        self.assertEqual(instances['xray']['state'], 'not_installed')
+        self.assertFalse(instances['xray']['needs_rebind'])
+        self.assertEqual(instances['xray']['egress_ip'], '')
+
+        def mark(state):
+            rec = ws.proto_record(state, 'srv-uid', 'xray')
+            rec['warp']['registered'] = True
+            rec['warp_link'] = {'active': True, 'dataplane_ok': True, 'dns_via_warp': True,
+                                'egress_ip': EGRESS}
+        self.panel.warp_state_store.mutate(mark)
+        xray = self.status()['xray']
+        self.assertEqual(xray['state'], 'connected')
+        self.assertEqual(xray['egress_ip'], EGRESS)
+        self.assertTrue(xray['dns_via_warp'])
+        self.assertFalse(xray['client_mtu'])
+
+        self.panel._warp_note_restored({'uid': 'srv-uid'}, 'xray')
+        xray = self.status()['xray']
+        self.assertEqual(xray['state'], 'error')
+        self.assertTrue(xray['needs_rebind'])
+        self.assertFalse(xray['link_active'])
+        self.assertFalse(xray['registered'])
+        self.assertEqual(xray['last_error'], 'srv_warp_needs_rebind')
+        # the card keeps its buttons: the instance is cut off, not absent
+        self.assertEqual(self.client.get('/api/servers/0/warp/status?server_uid=srv-uid').json()['aggregate'], 'degraded')
+
+    def test_named_protocol_accepts_xray_and_no_other_newcomer(self):
+        server = self.panel.load_data()['servers'][0]
+        self.assertEqual(self.panel._warp_named_protocol(type('R', (), {'protocol': 'xray__2'})(), server), 'xray__2')
+        self.assertEqual(self.panel._warp_named_protocol(type('R', (), {'protocol': ''})(), server), 'xray')
+        with self.assertRaises(self.panel.SrvWarpError) as ctx:
+            self.panel._warp_named_protocol(type('R', (), {'protocol': 'wireguard'})(), server)
+        self.assertEqual(ctx.exception.code, 'srv_warp_protocol_unsupported')
+        self.assertEqual(self.panel._warp_consumer_protocols(server), ['xray', 'awg'])
+
+    def test_restored_backup_marks_the_instance_needs_rebind(self):
+        ssh = mock.Mock()
+        with mock.patch.object(self.panel, 'get_ssh', return_value=ssh), \
+             mock.patch.object(self.panel, 'BackupManager') as manager, \
+             mock.patch.object(self.panel.exit_link_svc, 'reconcile_after_restore',
+                               mock.AsyncMock(return_value={})):
+            manager.return_value.restore_backup.return_value = {
+                'status': 'success', 'protocol': 'xray', 'filename': 'x-1.tar.gz',
+                'warp_outbound': True}
+            response = self.client.post('/api/servers/0/backups/restore',
+                                        json={'protocol': 'xray', 'filename': 'x-1.tar.gz'})
+        self.assertEqual(response.status_code, 200, response.text)
+        ssh.disconnect.assert_called()
+        record = self.record()
+        self.assertTrue(record['warp']['needs_rebind'])
+        self.assertIsNone(ws.warp_link(record))
+        self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
+
+    def test_restored_backup_without_a_tunnel_leaves_the_record_alone(self):
+        with mock.patch.object(self.panel, 'get_ssh', return_value=mock.Mock()), \
+             mock.patch.object(self.panel, 'BackupManager') as manager, \
+             mock.patch.object(self.panel.exit_link_svc, 'reconcile_after_restore',
+                               mock.AsyncMock(return_value={})):
+            manager.return_value.restore_backup.return_value = {
+                'status': 'success', 'protocol': 'xray', 'filename': 'x-1.tar.gz'}
+            response = self.client.post('/api/servers/0/backups/restore',
+                                        json={'protocol': 'xray', 'filename': 'x-1.tar.gz'})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(self.record()['warp'].get('needs_rebind'))
+
+    def test_deleting_the_instance_takes_its_identity_along(self):
+        ssh = mock.Mock()
+        ssh.run_sudo_command.return_value = ('', '', 0)
+        self.panel._drop_warp_instance_state('srv-uid', 'xray__2', ssh=ssh)
+        ssh.run_sudo_command.assert_called_once_with('rm -rf /opt/amnezia/xray-2/warp')
+        # nothing recorded: nothing to write either
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'state.json')))
+        # an AmneziaWG instance has its identity inside its container
+        self.panel._drop_warp_instance_state('srv-uid', 'awg', ssh=ssh)
+        self.assertEqual(ssh.run_sudo_command.call_count, 1)
+
+    def test_config_editor_keeps_an_xray_instance_editable_and_reasserts_the_tunnel(self):
+        from managers.xray_manager import XrayManager
+        def mark(state):
+            rec = ws.proto_record(state, 'srv-uid', 'xray')
+            rec['warp']['registered'] = True
+            rec['warp_link'] = {'active': True}
+        self.panel.warp_state_store.mutate(mark)
+        edited = plain_config()
+        kept = []
+        with mock.patch.object(self.panel, 'get_ssh', return_value=mock.Mock()), \
+             mock.patch.object(XrayManager, 'warp_keep_bound',
+                               lambda mgr, config: kept.append(copy.deepcopy(config))), \
+             mock.patch.object(XrayManager, '_save_server_json',
+                               lambda mgr, data: kept.append('saved')):
+            response = self.client.post('/api/servers/0/server_config/save?server_uid=srv-uid',
+                                        json={'protocol': 'xray', 'config': json.dumps(edited)})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(kept, [edited, 'saved'])
+
+    def test_config_editor_stays_locked_for_a_linked_amneziawg_instance(self):
+        def mark(state):
+            rec = ws.proto_record(state, 'srv-uid', 'awg')
+            rec['warp']['registered'] = True
+            rec['warp_link'] = {'active': True}
+        self.panel.warp_state_store.mutate(mark)
+        response = self.client.post('/api/servers/0/server_config/save?server_uid=srv-uid',
+                                    json={'protocol': 'awg', 'config': '[Interface]\n'})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json().get('code'), 'srv_warp_settings_locked')
+
+
+if __name__ == '__main__':
+    unittest.main()
