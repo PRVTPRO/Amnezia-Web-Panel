@@ -52,7 +52,7 @@ class Socks5BackupTests(unittest.TestCase):
 
         `docker exec rm -rf /etc/3proxy` при восстановлении падал с
         «Device or resource busy», поэтому socks5 восстановливается только
-        через host-пути (проверено вживую на EUROBYTE 21.11).
+        через host-пути (проверено вживую на host-c 21.11).
         """
         paths = BackupManager(FakeSSH())._paths_for(
             'socks5', 'amnezia-socks5proxy')

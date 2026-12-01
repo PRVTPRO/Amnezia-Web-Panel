@@ -455,23 +455,23 @@ class PanelMergeTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.data_path = os.path.join(self.tmp.name, 'data.json')
         source = {
-            'name': 'NATA',
+            'name': 'host-a',
             'host': '192.0.2.10',
             'protocols': {
                 'awg3': {
                     'base_protocol': 'awg3',
                     'container_name': 'amnezia-awg3',
                     'instance': 1,
-                    'port': '55424',
-                    'awg_params': {'port': '55424', 'junk_packet_count': '2',
+                    'port': '51820',
+                    'awg_params': {'port': '51820', 'junk_packet_count': '2',
                                    'i1': '<r 2><b 0xDEADBEEF>'},
                     'public_host': 'old.example.org',
-                    'public_port': '60001',
+                    'public_port': '443',
                     'display_name': 'AmneziaWG 3.1',
                 },
             },
         }
-        target = {'name': 'MAMKAM', 'host': '192.0.2.20', 'protocols': {}}
+        target = {'name': 'host-b', 'host': '192.0.2.20', 'protocols': {}}
         connections = [
             {'id': 'c1', 'user_id': 'u1', 'server_id': 0, 'protocol': 'awg3',
              'client_id': 'key1=', 'name': 'phone', 'created_at': '2026-01-01T00:00:00',

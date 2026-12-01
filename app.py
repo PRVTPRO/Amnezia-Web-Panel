@@ -13684,7 +13684,7 @@ SMARTR_RECONCILE_INTERVAL = 300
 
 # One-shot rewrite of the host timer installed by panels up to v1.8.14: they
 # wrote OnUnitActiveSec, a monotonic schedule that silently stops arming when
-# the service's activation stamp goes stale (ZK and MAMKAM, 2026-11-19: the
+# the service's activation stamp goes stale (host-a and host-b, 2026-11-19: the
 # timer stayed "active" for 9 days without a single run). The unit is written
 # only at install time, so existing installations keep the broken timer forever
 # without this pass. Off switch for tests and for admins who manage the unit

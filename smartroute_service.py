@@ -565,7 +565,7 @@ class SmartRouteService:
 
         Panels up to v1.8.14 wrote ``OnUnitActiveSec=1h``: a monotonic timer
         that silently stops arming when the service's activation stamp goes
-        stale (ZK and MAMKAM, 2026-11-19: "active" but no next run for days).
+        stale (host-a and host-b, 2026-11-19: "active" but no next run for days).
         The unit is rewritten only on install, so existing installations would
         keep the broken timer forever without this pass.
 
@@ -713,7 +713,7 @@ class SmartRouteService:
         mangle accounting chains, while the panel still records the instance
         as split. Until now only the hourly host timer put the throw routes
         back - and if that timer was stuck, RU traffic silently went through
-        the exit node with no error anywhere (ZK, 2026-11-19).
+        the exit node with no error anywhere (host-a, 2026-11-19).
 
         This pass asks the container for its throw count and re-applies the
         host-side enable when it is zero. Idempotent: a healthy instance is

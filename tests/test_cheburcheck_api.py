@@ -38,9 +38,9 @@ def _rec(target, status='clean', **extra):
     return record
 
 
-SRV = [{'name': 'FINN', 'host': '95.81.126.149', 'ssh_port': 54645, 'uid': 'u1',
+SRV = [{'name': 'host-a', 'host': '192.0.2.11', 'ssh_port': 2222, 'uid': 'u1',
         'protocols': {'awg': {}}},
-       {'name': 'EURO', 'host': '46.30.41.17', 'ssh_port': 1803, 'uid': 'u2',
+       {'name': 'host-b', 'host': '192.0.2.12', 'ssh_port': 2222, 'uid': 'u2',
         'protocols': {'xray': {}}}]
 
 
@@ -78,13 +78,13 @@ class CheburcheckApiTests(unittest.TestCase):
         self.assertEqual(body['servers'], {'u1': True, 'u2': False})
         self.assertEqual(body['targets'], {})
         self.assertEqual(body['targets_resolved'],
-                         {'u1': ['95.81.126.149'], 'u2': ['46.30.41.17']})
+                         {'u1': ['192.0.2.11'], 'u2': ['192.0.2.12']})
 
     def test_settings_post_updates_only_known_uids(self):
         r = self.client.post('/api/settings/cheburcheck',
                              json={'enabled': False, 'interval_hours': 3,
                                    'servers': {'u1': False, 'u2': True,
-                                               'FINN': True, 'ghost': True}})
+                                               'host-a': True, 'ghost': True}})
         self.assertEqual(r.status_code, 200, r.text)
         saved = json.loads(self.df.read_text(encoding='utf-8'))
         flags = saved['settings']['cheburcheck']['servers']
@@ -178,7 +178,7 @@ class CheburcheckApiTests(unittest.TestCase):
     def test_name_keyed_flags_migrate_to_uid(self):
         data = {'servers': [dict(s) for s in SRV],
                 'settings': {'cheburcheck': {'enabled': True, 'interval_hours': 1,
-                                             'servers': {'FINN': True, 'OLD': True}}}}
+                                             'servers': {'host-a': True, 'OLD': True}}}}
         changed = self.app._cheburcheck_migrate_settings(data)
         self.assertTrue(changed)
         self.assertEqual(data['settings']['cheburcheck']['servers'],
@@ -216,7 +216,7 @@ class CheburcheckApiTests(unittest.TestCase):
         self.assertEqual(r.json(), {'ok': True, 'started': 0, 'reason': 'no_targets'})
 
     def test_flags_only_lists_flagged_servers(self):
-        self.app.CHEBURCHECK_CACHE['u2'] = {'46.30.41.17': _rec('46.30.41.17')}
+        self.app.CHEBURCHECK_CACHE['u2'] = {'192.0.2.12': _rec('192.0.2.12')}
         r = self.client.get('/api/servers/cheburcheck_flags')
         ids = r.json()['flags']
         self.assertIn('0', ids)            # flagged, synthetic "not checked yet"
@@ -229,7 +229,7 @@ class CheburcheckApiTests(unittest.TestCase):
 
     def test_flags_show_cached_verdict_for_flagged_server(self):
         self.client.post('/api/settings/cheburcheck', json={'servers': {'u2': True}})
-        self.app.CHEBURCHECK_CACHE['u2'] = {'46.30.41.17': _rec('46.30.41.17')}
+        self.app.CHEBURCHECK_CACHE['u2'] = {'192.0.2.12': _rec('192.0.2.12')}
         ids = self.client.get('/api/servers/cheburcheck_flags').json()['flags']
         self.assertEqual(ids['1']['status'], 'clean')
         self.assertEqual(ids['1']['probe']['blocking_regions'], 0)
@@ -237,16 +237,16 @@ class CheburcheckApiTests(unittest.TestCase):
     def test_flags_report_batch_progress(self):
         """Прогресс пакетного прогона нужен интерфейсу настроек («проверено N из M»)."""
         self.app._CHEBURCHECK_PROGRESS.update({'running': True, 'done': 2,
-                                               'total': 5, 'current': 'EURO'})
+                                               'total': 5, 'current': 'host-b'})
         pr = self.client.get('/api/servers/cheburcheck_flags').json()['progress']
-        self.assertEqual(pr, {'running': True, 'done': 2, 'total': 5, 'current': 'EURO'})
+        self.assertEqual(pr, {'running': True, 'done': 2, 'total': 5, 'current': 'host-b'})
 
     def test_get_returns_synthetic_even_when_flag_off(self):
         body = self.client.get('/api/servers/1/cheburcheck').json()
         self.assertFalse(body['enabled_for_server'])
         self.assertEqual(body['status'], 'unknown')
-        self.assertEqual(body['target'], '46.30.41.17')
-        self.assertIn('not checked yet', body['targets']['46.30.41.17']['error'])
+        self.assertEqual(body['target'], '192.0.2.12')
+        self.assertIn('not checked yet', body['targets']['192.0.2.12']['error'])
         self.assertNotIn('data', body)
 
     def test_get_empty_resolution_uses_service_key(self):
@@ -289,12 +289,12 @@ class RunOneTests(unittest.TestCase):
             async def boom(target):
                 raise RuntimeError('503 from upstream')
             with patch.object(cheburcheck, 'fetch_check', boom):
-                srv = {'uid': 'u1', 'name': 'FINN', 'host': '95.81.126.149',
+                srv = {'uid': 'u1', 'name': 'host-a', 'host': '192.0.2.11',
                        'protocols': {'awg': {}}}
-                await self.app._run_cheburcheck_one(srv, '95.81.126.149')
+                await self.app._run_cheburcheck_one(srv, '192.0.2.11')
 
         asyncio.run(go())
-        rec = self._record('u1', '95.81.126.149')
+        rec = self._record('u1', '192.0.2.11')
         self.assertIsNotNone(rec)
         self.assertEqual(rec['status'], 'unknown')
         self.assertIn('check failed', rec['error'])
@@ -305,12 +305,12 @@ class RunOneTests(unittest.TestCase):
         async def go():
             with patch.object(cheburcheck, 'fetch_check', new=_fake_check), \
                  patch.object(cheburcheck, 'fetch_probe', new=_fake_probe_raise):
-                srv = {'uid': 'u1', 'name': 'FINN', 'host': '95.81.126.149',
+                srv = {'uid': 'u1', 'name': 'host-a', 'host': '192.0.2.11',
                        'protocols': {'awg': {}}}
-                await self.app._run_cheburcheck_one(srv, '95.81.126.149')
+                await self.app._run_cheburcheck_one(srv, '192.0.2.11')
 
         asyncio.run(go())
-        rec = self._record('u1', '95.81.126.149')
+        rec = self._record('u1', '192.0.2.11')
         self.assertEqual(rec['status'], 'unknown')
         self.assertIn('probe failed', rec['error'])
 
@@ -320,12 +320,12 @@ class RunOneTests(unittest.TestCase):
         async def go():
             with patch.object(cheburcheck, 'fetch_check', new=_fake_check), \
                  patch.object(cheburcheck, 'fetch_probe', new=_fake_probe_none):
-                srv = {'uid': 'u1', 'name': 'FINN', 'host': '95.81.126.149',
+                srv = {'uid': 'u1', 'name': 'host-a', 'host': '192.0.2.11',
                        'protocols': {'awg': {}}}
-                await self.app._run_cheburcheck_one(srv, '95.81.126.149')
+                await self.app._run_cheburcheck_one(srv, '192.0.2.11')
 
         asyncio.run(go())
-        rec = self._record('u1', '95.81.126.149')
+        rec = self._record('u1', '192.0.2.11')
         self.assertEqual(rec['status'], 'unknown')
         self.assertIn('no verdicts', rec['error'])
 
@@ -335,12 +335,12 @@ class RunOneTests(unittest.TestCase):
         async def go():
             with patch.object(cheburcheck, 'fetch_check', new=_fake_check_blocked), \
                  patch.object(cheburcheck, 'fetch_probe', new=_fake_probe_none):
-                srv = {'uid': 'u2', 'name': 'EURO', 'host': '46.30.41.17',
+                srv = {'uid': 'u2', 'name': 'host-b', 'host': '192.0.2.12',
                        'protocols': {'xray': {}}}
-                await self.app._run_cheburcheck_one(srv, '46.30.41.17')
+                await self.app._run_cheburcheck_one(srv, '192.0.2.12')
 
         asyncio.run(go())
-        rec = self._record('u2', '46.30.41.17')
+        rec = self._record('u2', '192.0.2.12')
         self.assertEqual(rec['status'], 'unknown')   # no probe verdicts at all
         self.assertTrue(rec['static']['blocked'])
 
@@ -351,7 +351,7 @@ class RunOneTests(unittest.TestCase):
             async def boom(target):
                 raise AssertionError('network must not be touched')
             with patch.object(cheburcheck, 'fetch_check', boom):
-                srv = {'uid': 'u1', 'name': 'FINN', 'host': '95.81.126.149'}
+                srv = {'uid': 'u1', 'name': 'host-a', 'host': '192.0.2.11'}
                 await self.app._run_cheburcheck_one(srv, '')
 
         asyncio.run(go())
@@ -371,12 +371,12 @@ class RunOneTests(unittest.TestCase):
         async def go():
             with patch.object(cheburcheck, 'fetch_check', new=_fake_check), \
                  patch.object(cheburcheck, 'fetch_probe', new=fake_probe):
-                srv = {'uid': 'u1', 'name': 'FINN', 'host': '95.81.126.149',
+                srv = {'uid': 'u1', 'name': 'host-a', 'host': '192.0.2.11',
                        'protocols': {'awg': {}}}
-                await self.app._run_cheburcheck_one(srv, '95.81.126.149')
+                await self.app._run_cheburcheck_one(srv, '192.0.2.11')
 
         asyncio.run(go())
-        rec = self._record('u1', '95.81.126.149')
+        rec = self._record('u1', '192.0.2.11')
         self.assertEqual(rec['status'], 'unknown')
         self.assertIn('API-токен', rec['error'])
         self.assertNotIn('probe returned no verdicts', rec['error'])
@@ -398,8 +398,8 @@ class RunOneTests(unittest.TestCase):
         async def go():
             with patch.object(cheburcheck, 'fetch_check', new=_fake_check), \
                  patch.object(cheburcheck, 'fetch_probe', new=fake_probe):
-                srv = {'uid': 'u1', 'name': 'FINN', 'host': '95.81.126.149'}
-                await self.app._run_cheburcheck_one(srv, '95.81.126.149')
+                srv = {'uid': 'u1', 'name': 'host-a', 'host': '192.0.2.11'}
+                await self.app._run_cheburcheck_one(srv, '192.0.2.11')
 
         asyncio.run(go())
         self.assertEqual(seen['token'], 'settings-token-1')
@@ -410,16 +410,16 @@ class RunOneTests(unittest.TestCase):
         async def go():
             with patch.object(cheburcheck, 'fetch_check', new=_fake_check), \
                  patch.object(cheburcheck, 'fetch_probe', new=_fake_probe_none):
-                srv = {'uid': 'u1', 'name': 'FINN', 'host': '95.81.126.149',
+                srv = {'uid': 'u1', 'name': 'host-a', 'host': '192.0.2.11',
                        'protocols': {'awg': {}}}
-                await self.app._run_cheburcheck_one(srv, '95.81.126.149',
-                                                   ['95.81.126.149'])
+                await self.app._run_cheburcheck_one(srv, '192.0.2.11',
+                                                   ['192.0.2.11'])
 
         with self.assertLogs(self.app.logger, level='INFO') as logs:
             asyncio.run(go())
         text = '\n'.join(logs.output)
-        self.assertIn('cheburcheck: 95.81.126.149 for FINN started', text)
-        self.assertIn('cheburcheck: 95.81.126.149 for FINN finished', text)
+        self.assertIn('cheburcheck: 192.0.2.11 for host-a started', text)
+        self.assertIn('cheburcheck: 192.0.2.11 for host-a finished', text)
 
 
 async def _fake_check(target):
@@ -528,7 +528,7 @@ class SettingsTargetsTests(CheburcheckApiTests):
         self.assertEqual(body['targets'], {'u1': ['extra.example.com']})
         # The extra list adds to the SSH address, it does not replace it.
         self.assertEqual(body['targets_resolved']['u1'],
-                         ['95.81.126.149', 'extra.example.com'])
+                         ['192.0.2.11', 'extra.example.com'])
 
     def test_override_invalid_value_rejects_whole_post(self):
         before = self.df.read_text(encoding='utf-8')
@@ -666,7 +666,7 @@ class SingleRunTests(CheburcheckApiTests):
                 st = self.client.get('/api/servers/0/cheburcheck').json()
             self.assertFalse(st['running'])
             self.assertEqual(st['status'], 'clean')
-            self.assertEqual(st['targets']['95.81.126.149']['status'], 'clean')
+            self.assertEqual(st['targets']['192.0.2.11']['status'], 'clean')
 
     def test_run_endpoint_refuses_when_master_off(self):
         self.client.post('/api/settings/cheburcheck', json={'enabled': False})
@@ -719,15 +719,15 @@ class CacheTests(unittest.TestCase):
     def test_flat_cache_migrates_and_legacy_is_removed(self):
         path = self._legacy()
         path_obj = Path(path)
-        path_obj.write_text(json.dumps({'u1': _rec('95.81.126.149')}),
+        path_obj.write_text(json.dumps({'u1': _rec('192.0.2.11')}),
                             encoding='utf-8')
         loaded = self.app._cheburcheck_load_cache()
-        self.assertEqual(loaded['u1']['95.81.126.149']['status'], 'clean')
+        self.assertEqual(loaded['u1']['192.0.2.11']['status'], 'clean')
         self.assertFalse(path_obj.exists())
 
     def test_record_without_target_is_dropped(self):
         path = self._legacy()
-        bad = _rec('95.81.126.149')
+        bad = _rec('192.0.2.11')
         bad['target'] = ''
         Path(path).write_text(json.dumps({'u1': bad}), encoding='utf-8')
         self.assertEqual(self.app._cheburcheck_load_cache(), {})
@@ -756,14 +756,14 @@ class CacheTests(unittest.TestCase):
 
     def test_startup_writes_sibling_after_consuming_legacy(self):
         path = self._legacy()
-        Path(path).write_text(json.dumps({'u1': _rec('95.81.126.149')}),
+        Path(path).write_text(json.dumps({'u1': _rec('192.0.2.11')}),
                               encoding='utf-8')
         data = {'servers': [{'uid': 'u1'}]}
         self.app._cheburcheck_startup_cache(data)
         sibling = Path(self.app._cheburcheck_cache_path())
         self.assertTrue(sibling.exists())
         saved = json.loads(sibling.read_text(encoding='utf-8'))
-        self.assertEqual(saved['u1']['95.81.126.149']['status'], 'clean')
+        self.assertEqual(saved['u1']['192.0.2.11']['status'], 'clean')
 
     def test_startup_drops_orphan_uids(self):
         sibling = Path(self.app._cheburcheck_cache_path())
@@ -928,8 +928,8 @@ class BatchProgressTests(unittest.TestCase):
         self._patch.stop()
         self._tmp.cleanup()
 
-    PREPARED = [({'name': 'FINN', 'uid': 'u1'}, ['95.81.126.149']),
-                ({'name': 'EURO', 'uid': 'u2'}, ['46.30.41.17'])]
+    PREPARED = [({'name': 'host-a', 'uid': 'u1'}, ['192.0.2.11']),
+                ({'name': 'host-b', 'uid': 'u2'}, ['192.0.2.12'])]
 
     def test_progress_grows_once_per_server(self):
         seen = []
@@ -941,7 +941,7 @@ class BatchProgressTests(unittest.TestCase):
             asyncio.run(self.app._cheburcheck_run_batch(self.PREPARED))
 
         self.assertEqual([s['done'] for s in seen], [0, 1])
-        self.assertEqual([s['current'] for s in seen], ['FINN', 'EURO'])
+        self.assertEqual([s['current'] for s in seen], ['host-a', 'host-b'])
         self.assertTrue(all(s['total'] == 2 and s['running'] for s in seen))
         self.assertEqual(self.app._CHEBURCHECK_PROGRESS['done'], 2)
         self.assertFalse(self.app._CHEBURCHECK_PROGRESS['running'])

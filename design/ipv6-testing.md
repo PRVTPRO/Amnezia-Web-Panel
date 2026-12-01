@@ -75,7 +75,7 @@ The tests use `http://127.0.0.1:8000`. They do not start the panel.
 
 `tests/test_ipv6_hardening.py`, `tests/test_ipv6_docker_detect.py`,
 `tests/test_ipv6_core_fixes.py`, `tests/test_ipv6_api_fixes.py` and
-`tests/test_ipv6_ui_fixes.py` are committed on the `feat/ipv6-ovh-test`
+`tests/test_ipv6_ui_fixes.py` are committed on the `feat/ipv6-test`
 branch. They are collected by the Group A command automatically. The three
 `*_fixes.py` files pin the defects found by the independent review.
 

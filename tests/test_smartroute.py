@@ -156,7 +156,7 @@ class RipeHeredocRegressionTests(unittest.TestCase):
     """Bug 1 regression: the python parser embedded in the update script must
     join CIDRs with REAL newlines (escape fix) and read the delegated file
     from argv[2] - `python3 - <heredoc` would consume stdin as the program
-    and parse nothing (live-found on MAMKAM: output was a single empty line).
+    and parse nothing (live-found on host-b: output was a single empty line).
     The test mirrors the real ripe_parse invocation: program file + data path.
     """
 
@@ -250,7 +250,7 @@ class InstallRemoveScriptTests(unittest.TestCase):
             self.assertIn(needle, script)
         # Regression: OnUnitActiveSec is derived from the service's last
         # activation and silently stops arming when that stamp goes stale
-        # (ZK 2026-11-19: timer "active", no next run, no hourly re-apply).
+        # (host-a 2026-11-19: timer "active", no next run, no hourly re-apply).
         self.assertIn('OnCalendar=*-*-* ', script)
         self.assertNotIn('OnUnitActiveSec', script)
         # The install must prove the timer is armed instead of reporting success
@@ -489,7 +489,7 @@ class ManagerFlowTests(unittest.TestCase):
         self.assertLess(status['timer_age_sec'], 120)
 
     def test_host_status_unarmed_timer_is_stale(self):
-        # "Active" but no next elapse: exactly the ZK case, the card must warn.
+        # "Active" but no next elapse: exactly the host-a case, the card must warn.
         ssh = FakeSSH()
         ssh.list_timers_out = ''
         status = SmartRouteManager(ssh).host_status()

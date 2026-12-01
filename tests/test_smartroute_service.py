@@ -18,7 +18,7 @@ SUBNET_DEFAULT = f"{AWG_DEFAULTS['subnet_ip']}/{AWG_DEFAULTS['subnet_cidr']}"
 def make_data(installed=True):
     return {'servers': [{
         'uid': 'srv-entry',
-        'name': 'MAMKAM',
+        'name': 'host-b',
         'smartroute': {
             'installed': installed,
             'own_subnets': [],
@@ -637,7 +637,7 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse([c for c in FakeSRM.calls if c[0] == 'enable_instance'])
 
     async def test_reconcile_reapplies_lost_split_routes(self):
-        # Simulates the ZK case: container recreated, table 200 empty, panel
+        # Simulates the host-a case: container recreated, table 200 empty, panel
         # still records the instance as split.
         FakeSRM.throw_routes = 0
         report = await self.svc.reconcile()
@@ -736,7 +736,7 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(smartroute_service, 'SmartRouteManager', PerHost):
             report = await self.svc.reconcile()
         states = {e['server']: e for e in report}
-        self.assertTrue(states['MAMKAM']['repaired'])
+        self.assertTrue(states['host-b']['repaired'])
         self.assertEqual(states['BROKEN']['skipped'], 'prefix-list')
 
     async def test_reconcile_of_one_server_ignores_other_hosts(self):
@@ -775,7 +775,7 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
     async def test_migrate_timer_reports_each_host(self):
         FakeSRM.migrate_state = 'migrated'
         report = await self.svc.migrate_timer()
-        self.assertEqual(report[0]['server'], 'MAMKAM')
+        self.assertEqual(report[0]['server'], 'host-b')
         self.assertEqual(report[0]['state'], 'migrated')
         self.assertIn(('migrate_timer',), FakeSRM.calls)
 
@@ -866,7 +866,7 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
         # A5: the first panel start finishes one host and fails the other; the
         # next start must skip the finished host and retry only the pending one.
         self.store['data']['servers'].append({
-            'uid': 'srv-second', 'name': 'ZK',
+            'uid': 'srv-second', 'name': 'host-a',
             'smartroute': {'installed': True, 'own_subnets': [], 'dns_via_exit': False},
             'protocols': {}})
         self.svc.get_ssh = lambda server: server.get('uid')

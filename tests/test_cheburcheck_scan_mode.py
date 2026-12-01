@@ -21,9 +21,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER_TEMPLATE = os.path.join(ROOT, 'templates', 'server.html')
 INDEX_TEMPLATE = os.path.join(ROOT, 'templates', 'index.html')
 
-SRV = [{'name': 'FINN', 'host': '95.81.126.149', 'ssh_port': 54645,
+SRV = [{'name': 'host-a', 'host': '192.0.2.11', 'ssh_port': 2222,
         'uid': 'u1', 'protocols': {'awg': {}}},
-       {'name': 'EURO', 'host': '46.30.41.17', 'ssh_port': 1803,
+       {'name': 'host-b', 'host': '192.0.2.12', 'ssh_port': 2222,
         'uid': 'u2', 'protocols': {'xray': {}}}]
 
 
@@ -112,16 +112,16 @@ class RunOneScanModeTests(unittest.TestCase):
         self._patch.stop()
         self._tmp.cleanup()
 
-    def _record(self, uid='u1', target='95.81.126.149'):
+    def _record(self, uid='u1', target='192.0.2.11'):
         return self.app.CHEBURCHECK_CACHE.get(uid, {}).get(target)
 
     def _run(self, check, probe):
         async def go():
             with patch.object(cheburcheck, 'fetch_check', new=check), \
                  patch.object(cheburcheck, 'fetch_probe', new=probe):
-                srv = {'uid': 'u1', 'name': 'FINN',
-                       'host': '95.81.126.149', 'protocols': {'awg': {}}}
-                await self.app._run_cheburcheck_one(srv, '95.81.126.149')
+                srv = {'uid': 'u1', 'name': 'host-a',
+                       'host': '192.0.2.11', 'protocols': {'awg': {}}}
+                await self.app._run_cheburcheck_one(srv, '192.0.2.11')
         asyncio.run(go())
 
     def test_without_token_is_static_only_and_no_probe_request(self):
@@ -134,9 +134,9 @@ class RunOneScanModeTests(unittest.TestCase):
             with patch.object(cheburcheck, 'fetch_check', new=_fake_check), \
                  patch.object(cheburcheck, 'fetch_probe', new=no_token_probe), \
                  patch.object(cheburcheck, '_read_probe_stream') as stream:
-                srv = {'uid': 'u1', 'name': 'FINN',
-                       'host': '95.81.126.149', 'protocols': {'awg': {}}}
-                await self.app._run_cheburcheck_one(srv, '95.81.126.149')
+                srv = {'uid': 'u1', 'name': 'host-a',
+                       'host': '192.0.2.11', 'protocols': {'awg': {}}}
+                await self.app._run_cheburcheck_one(srv, '192.0.2.11')
                 stream.assert_not_called()
         asyncio.run(go())
         rec = self._record()
@@ -180,14 +180,14 @@ class ApiScanModeTests(unittest.TestCase):
 
     def test_get_endpoint_returns_scan_mode(self):
         self.app.CHEBURCHECK_CACHE['u1'] = {
-            '95.81.126.149': _rec('95.81.126.149', 'static_only')}
+            '192.0.2.11': _rec('192.0.2.11', 'static_only')}
         body = self.client.get('/api/servers/0/cheburcheck').json()
         self.assertIn('scan_mode', body)
         self.assertEqual(body['scan_mode'], 'static_only')
 
     def test_flags_endpoint_returns_scan_mode(self):
         self.app.CHEBURCHECK_CACHE['u1'] = {
-            '95.81.126.149': _rec('95.81.126.149', 'static_only')}
+            '192.0.2.11': _rec('192.0.2.11', 'static_only')}
         flags = self.client.get(
             '/api/servers/cheburcheck_flags').json()['flags']
         self.assertIn('scan_mode', flags['0'])
