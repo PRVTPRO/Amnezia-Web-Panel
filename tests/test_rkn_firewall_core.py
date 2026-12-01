@@ -2697,5 +2697,22 @@ class ColdStartTransactionTests(SandboxCase):
         self.assertIn('cold_start: ok', status.stdout)
 
 
+class LockBusyStderrTests(SandboxCase):
+    """Регрессия: lock() глушил stderr, и сообщение о занятой блокировке
+    не доходило до вызывающего (видно только в логе)."""
+
+    def test_busy_lock_is_reported_on_stderr(self):
+        # flock отказывает: имитируем занятую блокировку другим экземпляром.
+        # Вызываем именно lock(), а не cmd_on: блокировку берёт диспетчер.
+        self.sb._write_stub('flock', '#!/usr/bin/env bash\nexit 1\n')
+        proc = self.sb.run_code('lock')
+        self.assertNotEqual(proc.returncode, 0)
+        # Проверяем, что stderr не заглушён: раньше 2>/dev/null на exec 9>
+        # уносил это сообщение в никуда. Кириллицу в ассерт не берём, чтобы
+        # тест не зависел от кодировки файла.
+        self.assertIn('ERROR:', proc.stderr)
+        self.assertTrue(proc.stderr.strip(), 'stderr пуст: сообщение заглушено')
+
+
 if __name__ == '__main__':
     unittest.main()

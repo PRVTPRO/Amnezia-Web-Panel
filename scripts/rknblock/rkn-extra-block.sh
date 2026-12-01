@@ -70,7 +70,7 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG_FILE" 2>/dev/null; }
 die() { echo "ERROR: $*" >&2; log "ERROR: $*"; exit 1; }
 
 lock() {
-    exec 9>"$LOCK_FILE" 2>/dev/null || die "не удалось открыть $LOCK_FILE"
+    exec 9>"$LOCK_FILE" || die "не удалось открыть $LOCK_FILE"
     flock -n 9 || die "другой экземпляр rkn-extra-block уже работает"
 }
 
@@ -2511,7 +2511,7 @@ cmd_set() {
 # --- reconcile (rkn-extra-block-ensure.timer) --------------------------------
 # Без сети и без списков. Всегда rc=0; ошибка — в лог и status-файл.
 lock_try() {
-    exec 9>"$LOCK_FILE" 2>/dev/null || return 1
+    exec 9>"$LOCK_FILE" || return 1
     flock -n 9 || return 1
 }
 
