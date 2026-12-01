@@ -1154,6 +1154,7 @@
         'port_busy': _('copy_instance_port_busy'),
         'image': _('copy_instance_image'),
         'disk_low': _('copy_instance_disk_low'),
+        'endpoint_conflict': _('copy_instance_endpoint_conflict'),
         'no_targets': _('copy_instance_target_missing'),
         'running': _('copy_instance_running'),
         'step': _('copy_instance_step'),
@@ -1229,6 +1230,9 @@
                     free: plan.disk_free_mb,
                     need: Math.ceil((plan.image_bytes || 0) / 1048576),
                 }));
+            }
+            if (warnings.indexOf('endpoint_conflict') !== -1) {
+                parts.push(copyFmt(COPY_LABELS.endpoint_conflict, {port: plan.port}));
             }
             if (preview) preview.textContent = parts.join(' · ');
             if (start) start.disabled = false;
