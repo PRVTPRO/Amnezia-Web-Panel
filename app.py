@@ -6728,50 +6728,155 @@ def api_server_stats(request: Request, server_id: int):
         return JSONResponse({'error': str(e)}, status_code=500)
 
 
-RKN_RAW_BASE = ('https://raw.githubusercontent.com/PRVTPRO/Amnezia-Web-Panel/'
-                'main/scripts/rknblock')
-
-# The installer ships with this panel checkout, not from GitHub main: the
-# phased install must work immediately without waiting for an upstream merge.
+# The panel never fetches the script from GitHub: every operation ships the
+# files bundled with this checkout. A mutable `main` could silently change a
+# firewall on a host, so install/repair/upgrade/uninstall are self-contained.
 RKN_INSTALL_CMD = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                'scripts', 'rknblock', 'install-rkn-extra.sh')
 
-RKN_SCRIPT_URL = f'{RKN_RAW_BASE}/rkn-extra-block.sh'
-
-# Repair ships the files bundled with this panel checkout, not a GitHub fetch:
-# a host whose boot restore is broken may also be unable to reach the internet.
 RKN_BLOCK_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              'scripts', 'rknblock')
-RKN_REPAIR_FILES = (
+
+# (source name in scripts/rknblock, destination on the host, mode)
+RKN_PAYLOAD_FILES = (
     ('rkn-extra-block.sh', '/usr/local/sbin/rkn-extra-block', '0755'),
     ('rkn-extra-block.service', '/etc/systemd/system/rkn-extra-block.service', '0644'),
     ('rkn-extra-block.timer', '/etc/systemd/system/rkn-extra-block.timer', '0644'),
+    ('rkn-extra-block-ensure.service', '/etc/systemd/system/rkn-extra-block-ensure.service', '0644'),
+    ('rkn-extra-block-ensure.timer', '/etc/systemd/system/rkn-extra-block-ensure.timer', '0644'),
+    ('rkn-agent.sh', '/usr/local/sbin/rkn-agent-collect', '0755'),
+    ('rkn-agent.service', '/etc/systemd/system/rkn-agent.service', '0644'),
+    ('rkn-agent.timer', '/etc/systemd/system/rkn-agent.timer', '0644'),
 )
+
+# Backwards-compatible name used by repair tests/tools.
+RKN_REPAIR_FILES = RKN_PAYLOAD_FILES
+
+# Raw probe after `uninstall`: the panel only drops the record when every
+# frontend, set, path and active unit is gone. `.old-*` archives are allowed.
+RKN_UNINSTALL_PROBE = r'''left=0
+for b in iptables iptables-legacy ip6tables ip6tables-legacy; do
+    command -v "$b" >/dev/null 2>&1 || continue
+    "$b" -S 2>/dev/null | grep -Eq -- '-j RKN_EXTRA_(IN|OUT|DOCKER)' && { echo "LEFTOVER_JUMP:$b"; left=1; }
+    "$b" -S 2>/dev/null | grep -Eq -- '^-N RKN_EXTRA_' && { echo "LEFTOVER_CHAIN:$b"; left=1; }
+done
+ipset list -n 2>/dev/null | grep -Eq '^rkn_extra_' && { echo LEFTOVER_IPSET; left=1; }
+for p in /etc/rkn-extra-block /var/lib/rkn-extra-block \
+         /usr/local/sbin/rkn-extra-block /usr/local/sbin/rkn-agent-collect \
+         /etc/systemd/system/rkn-extra-block.service \
+         /etc/systemd/system/rkn-extra-block.timer \
+         /etc/systemd/system/rkn-extra-block-ensure.service \
+         /etc/systemd/system/rkn-extra-block-ensure.timer \
+         /etc/systemd/system/rkn-agent.service \
+         /etc/systemd/system/rkn-agent.timer; do
+    [ -e "$p" ] && { echo "LEFTOVER_PATH:$p"; left=1; }
+done
+for u in rkn-extra-block.service rkn-extra-block.timer \
+         rkn-extra-block-ensure.service rkn-extra-block-ensure.timer \
+         rkn-agent.service rkn-agent.timer; do
+    systemctl is-active --quiet "$u" 2>/dev/null && { echo "LEFTOVER_ACTIVE:$u"; left=1; }
+done
+exit "$left"
+'''
+
+
+def _rkn_read_lf(path):
+    with open(path, 'rb') as fh:
+        return fh.read().replace(b'\r\n', b'\n')
+
+
+def _rkn_bundle_members():
+    """Files for the tar payload, all LF-normalized.
+
+    Layout: repo/<payload file> (installer phase_download/files), the installer
+    itself and SHA256SUMS. One archive serves install, repair and run fallback.
+    """
+    members = {}
+    for name, _dest, _mode in RKN_PAYLOAD_FILES:
+        members['repo/' + name] = _rkn_read_lf(os.path.join(RKN_BLOCK_DIR, name))
+    members['install-rkn-extra.sh'] = _rkn_read_lf(RKN_INSTALL_CMD)
+    sums = []
+    for name in sorted(members):
+        sums.append('%s  %s\n' % (hashlib.sha256(members[name]).hexdigest(), name))
+    members['SHA256SUMS'] = ''.join(sums).encode('utf-8')
+    return members
+
+
+def _rkn_bundle_archive():
+    """tar.gz + base64 of the bundled payload (compact SSH command)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:gz', compresslevel=9) as tar:
+        for name, data in sorted(_rkn_bundle_members().items()):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mtime = 0
+            info.mode = 0o644
+            tar.addfile(info, io.BytesIO(data))
+    return base64.b64encode(buf.getvalue()).decode('ascii')
+
+
+def _rkn_bundle_extract_snippet():
+    """Remote: decode archive, verify SHA256, bash -n shell files."""
+    archive = _rkn_bundle_archive()
+    return (
+        'tmp_dir=$(mktemp -d /tmp/amnezia-rkn.XXXXXXXXXX) || exit $?; '
+        'trap \'rm -rf -- "$tmp_dir"\' EXIT; '
+        f'printf \'%s\' \'{archive}\' | base64 -d | tar xzf - -C "$tmp_dir" || exit $?; '
+        'cd "$tmp_dir" || exit $?; '
+        'sha256sum -c SHA256SUMS >/dev/null || { echo RKN_PAYLOAD_CHECKSUM >&2; exit 1; }; '
+        'for f in repo/*.sh install-rkn-extra.sh; do '
+        'bash -n "$f" || { echo "RKN_PAYLOAD_SYNTAX:$f" >&2; exit 1; }; done'
+    )
+
+
+def _rkn_bundle_specs():
+    return '\n'.join('%s|%s|%s' % ('repo/' + name, dest, mode)
+                     for name, dest, mode in RKN_PAYLOAD_FILES)
+
+
+def _rkn_bundle_install_snippet(backup_prefix='/root/backups-rkn-repair-'):
+    """Remote: backup existing files, install all payload files temp+mv.
+
+    SHA256 and bash -n run before any destination is touched. Every file is
+    staged as <dest>.amnezia-tmp first; only then are the destinations replaced,
+    so a checksum/syntax failure leaves the old copy in place. The EXIT trap
+    removes only .amnezia-tmp files for the destinations in this payload (no
+    wildcards, no working copies, no backups).
+    """
+    extract = _rkn_bundle_extract_snippet()
+    specs = _rkn_bundle_specs()
+    return extract + f'''
+ts=$(date -u +%Y%m%d-%H%M%S)
+bak="{backup_prefix}$ts"
+mkdir -p "$bak"
+cat > "$tmp_dir/specs" <<'RKN_SPECS'
+{specs}
+RKN_SPECS
+cleanup_payload() {{
+    if [ -f "$tmp_dir/specs" ]; then
+        while IFS='|' read -r _src dest _mode; do
+            [ -n "$dest" ] && rm -f "$dest.amnezia-tmp"
+        done < "$tmp_dir/specs"
+    fi
+    rm -rf -- "$tmp_dir"
+}}
+trap cleanup_payload EXIT
+while IFS='|' read -r src dest mode; do
+    [ -n "$src" ] || continue
+    [ -f "$src" ] || {{ echo "RKN_PAYLOAD_MISSING:$src" >&2; exit 1; }}
+    if [ -f "$dest" ]; then cp -a "$dest" "$bak"/ || exit 1; fi
+    install -m "$mode" "$src" "$dest.amnezia-tmp" || exit 1
+done < "$tmp_dir/specs"
+while IFS='|' read -r src dest mode; do
+    [ -n "$src" ] || continue
+    mv -f "$dest.amnezia-tmp" "$dest" || exit 1
+done < "$tmp_dir/specs"
+'''
 
 
 def _rkn_repair_script():
-    """Remote script: back up, install bundled units/script, enable, restore.
-
-    Files are embedded as base64 so the same payload works over both root and
-    sudo SSH (run_sudo_script) without extra SFTP privileges for /etc.
-    """
-    payload = []
-    for name, dest, mode in RKN_REPAIR_FILES:
-        with open(os.path.join(RKN_BLOCK_DIR, name), 'r', encoding='utf-8') as fh:
-            content = fh.read().replace('\r\n', '\n')
-        encoded = base64.b64encode(content.encode('utf-8')).decode('ascii')
-        payload.append(f"printf '%s' '{encoded}' | base64 -d > '{dest}.amnezia-tmp'")
-        payload.append(f"chmod {mode} '{dest}.amnezia-tmp'")
-        payload.append(f"mv -f '{dest}.amnezia-tmp' '{dest}'")
-    install = '\n'.join(payload)
-    return f"""set -eu
-ts=$(date -u +%Y%m%d-%H%M%S)
-bak="/root/backups-rkn-repair-$ts"
-mkdir -p "$bak"
-for f in /usr/local/sbin/rkn-extra-block /etc/systemd/system/rkn-extra-block.service /etc/systemd/system/rkn-extra-block.timer; do
-    if [ -f "$f" ]; then cp -a "$f" "$bak"/; fi
-done
-{install}
+    """Remote script: bundled backup/verify/install, then the repair command."""
+    return _rkn_bundle_install_snippet() + """
 systemctl daemon-reload
 systemctl enable rkn-extra-block.timer
 systemctl enable --now rkn-extra-block.timer
@@ -6781,33 +6886,55 @@ systemctl enable rkn-extra-block.service
 
 
 def _rkn_install_script(phase='all'):
-    """Remote command that runs one phase of the bundled installer.
+    """Run one installer phase from the bundled panel checkout.
 
-    The installer is embedded as base64 for the same reason as the repair
-    script: it works over both root and sudo SSH without SFTP access to /etc.
+    The archive is LF-normalized and shipped as tar.gz+base64, so the SSH
+    command stays well below ARG_MAX and never touches GitHub.
     """
-    with open(RKN_INSTALL_CMD, 'r', encoding='utf-8') as fh:
-        content = fh.read().replace('\r\n', '\n')
-    encoded = base64.b64encode(content.encode('utf-8')).decode('ascii')
-    return ('tmp_dir=$(mktemp -d /tmp/amnezia-rkn.XXXXXXXXXX) || exit $?; '
-            'trap \'rm -rf -- "$tmp_dir"\' EXIT; '
-            f'printf \'%s\' \'{encoded}\' | base64 -d > "$tmp_dir/install-rkn-extra.sh" '
-            f'&& bash "$tmp_dir/install-rkn-extra.sh" {phase}')
+    extract = _rkn_bundle_extract_snippet()
+    if phase in ('files', 'all'):
+        # Install the whole payload safely (checksum/bash -n/backup/temp+mv)
+        # before phase_files runs; it then re-installs the same verified bytes.
+        extract = _rkn_bundle_install_snippet()
+    return (extract + '\nRKN_STAGE_DIR="$tmp_dir" bash "$tmp_dir/install-rkn-extra.sh" '
+            + phase)
 
 
 def _rkn_run_cmd(subcommand):
-    """Fetch the current script to /tmp, refresh the host copy, run a subcommand.
+    """Run a subcommand on the installed copy only: no network, no payload.
 
-    Server-side copies may predate newer subcommands (`uninstall`, `set`);
-    always driving a fresh copy keeps every server able to run every
-    subcommand regardless of the version it was installed with.
+    The caller retries with _rkn_bundled_run_cmd when the installed copy is
+    missing or prints its usage (a host from before `set`/`clearscans`).
     """
-    return ('tmp_dir=$(mktemp -d /tmp/amnezia-rkn.XXXXXXXXXX) || exit $?; '
-            'trap \'rm -rf -- "$tmp_dir"\' EXIT; '
-            f'curl -fsSL {RKN_SCRIPT_URL} -o "$tmp_dir/rkn-extra-block-run.sh" '
-            '&& install -m 0755 "$tmp_dir/rkn-extra-block-run.sh" /usr/local/sbin/rkn-extra-block '
-            f'&& bash "$tmp_dir/rkn-extra-block-run.sh" {subcommand}; '
-            'rc=$?; exit $rc')
+    return ('rkn_cmd=/usr/local/sbin/rkn-extra-block; '
+            'if [ -x "$rkn_cmd" ]; then "$rkn_cmd" ' + subcommand + '; '
+            'else echo RKN_SCRIPT_MISSING >&2; exit 127; fi')
+
+
+def _rkn_bundled_run_cmd(subcommand):
+    """Bundled upgrade of every payload file, then run the subcommand."""
+    return (_rkn_bundle_install_snippet() +
+            '\n/usr/local/sbin/rkn-extra-block ' + subcommand + '\n')
+
+
+def _rkn_needs_upgrade(response):
+    """True when the installed copy is missing or does not know the command."""
+    try:
+        detail = json.loads(response.body).get('error', '')
+    except Exception:
+        return False
+    markers = ('RKN_SCRIPT_MISSING', 'Использование:', 'Usage:',
+               'unrecognized', 'unknown command')
+    return any(marker in detail for marker in markers)
+
+
+async def _rkn_run_with_upgrade(server, subcommand, timeout):
+    err = await _rkn_ssh_run(server, _rkn_run_cmd(subcommand), timeout)
+    if err is None:
+        return None
+    if not _rkn_needs_upgrade(err):
+        return err
+    return await _rkn_ssh_run(server, _rkn_bundled_run_cmd(subcommand), timeout)
 
 
 def _rkn_record(server):
@@ -6885,6 +7012,36 @@ async def _rkn_ssh_run(server, cmd, timeout):
         return JSONResponse({'error': f'command failed: {detail[-1500:]}{hint}'},
                             status_code=500)
     return None
+
+
+async def _rkn_ssh_capture(server, cmd, timeout):
+    """Like _rkn_ssh_run but returns (out, err, code) without hiding rc != 0.
+
+    Used by the post-uninstall raw probe: a non-empty residue must be visible to
+    the panel instead of being converted into a generic command failure.
+    """
+    ssh = await asyncio.to_thread(get_ssh, server)
+    try:
+        await asyncio.to_thread(ssh.connect)
+        if _rkn_server_index(load_data(), None, server.get('uid'), server) is None:
+            raise ValueError('Server identity changed; refresh the inventory')
+        out, err, code = await asyncio.to_thread(ssh.run_sudo_script, cmd, timeout)
+    finally:
+        try:
+            ssh.disconnect()
+        except Exception:
+            pass
+    if _rkn_server_index(load_data(), None, server.get('uid'), server) is None:
+        raise ValueError('Server identity changed; refresh the inventory')
+    return out, err, code
+
+
+async def _rkn_mark_uninstall_error(server_id, server_uid, server, detail):
+    """Keep the installed record and persist why uninstall was not accepted."""
+    def mark(rec):
+        rec['installed'] = True
+        rec['last_error'] = str(detail)[:500]
+    await _rkn_store_record(server_id, server_uid, mark, server)
 
 
 @app.post('/api/servers/{server_id}/rknblock/install', tags=["Servers"])
@@ -7044,9 +7201,20 @@ async def api_rknblock_uninstall(request: Request, server_id: int, server_uid: s
         return JSONResponse({'error': 'Server not found'}, status_code=404)
     server = dict(data['servers'][server_id])
     server_uid = server.get('uid')
-    err = await _rkn_ssh_run(server, _rkn_run_cmd('uninstall'), 180)
+    err = await _rkn_ssh_run(server, _rkn_bundled_run_cmd('uninstall'), 240)
     if err is not None:
         return err
+    try:
+        out, perr, pcode = await _rkn_ssh_capture(server, RKN_UNINSTALL_PROBE, 60)
+    except Exception as e:
+        detail = f'post-uninstall probe failed: {e}'
+        await _rkn_mark_uninstall_error(server_id, server_uid, server, detail)
+        return JSONResponse({'error': detail}, status_code=500)
+    if pcode != 0 or (out or '').strip():
+        detail = (out or perr or 'RKN residue after uninstall').strip()
+        await _rkn_mark_uninstall_error(server_id, server_uid, server, detail)
+        return JSONResponse({'error': f'uninstall residue: {detail[-1500:]}'},
+                            status_code=500)
     if not await _rkn_drop_record(server_id, server_uid, server):
         return JSONResponse({'error': 'Server not found'}, status_code=404)
     RKN_FLAG_CACHE.clear()
@@ -7071,7 +7239,7 @@ async def api_rknblock_enable(request: Request, server_id: int, req: RknBlockEna
     if not _rkn_record(server).get('installed'):
         return JSONResponse({'error': 'App is not installed'}, status_code=409)
     server_uid = server.get('uid')
-    err = await _rkn_ssh_run(server, _rkn_run_cmd('on' if req.enabled else 'off'), 180)
+    err = await _rkn_run_with_upgrade(server, 'on' if req.enabled else 'off', 180)
     if err is not None:
         return err
 
@@ -7100,7 +7268,7 @@ async def api_rknblock_update(request: Request, server_id: int, server_uid: str 
     server = dict(data['servers'][server_id])
     if not _rkn_record(server).get('installed'):
         return JSONResponse({'error': 'App is not installed'}, status_code=409)
-    err = await _rkn_ssh_run(server, _rkn_run_cmd('update'), 300)
+    err = await _rkn_run_with_upgrade(server, 'update', 300)
     if err is not None:
         return err
     RKN_FLAG_CACHE.pop(server_id, None)
@@ -7206,7 +7374,7 @@ async def api_rknblock_options(request: Request, server_id: int, req: RknBlockOp
     values = req.model_dump()
     pairs = ' '.join(f'{k}={"on" if values[k] else "off"}' for k in RKN_OPTION_FLAGS)
     server_uid = server.get('uid')
-    err = await _rkn_ssh_run(server, _rkn_run_cmd(f'set {pairs}'), 120)
+    err = await _rkn_run_with_upgrade(server, f'set {pairs}', 120)
     if err is not None:
         return err
 
@@ -7222,12 +7390,40 @@ async def api_rknblock_options(request: Request, server_id: int, req: RknBlockOp
     return {'status': 'success', 'flags': values}
 
 
-RKN_SCAN_SSH_CMD = ("rkn-extra-block status 2>/dev/null | head -30; "
-                      "echo '===LOG==='; tail -n 2000 /var/log/rkn-scans.json 2>/dev/null")
+RKN_SCAN_SSH_CMD = ("rkn-extra-block status 2>/dev/null | head -60; "
+                      "echo '===LOG==='; tail -n 5000 /var/log/rkn-scans.json 2>/dev/null")
+# The tail is the retained rkn-scans.json window (rkn-agent caps it at 5000
+# lines), not the full history; the UI labels it as retained events.
+
+
+def _rkn_status_value(status_part, name, pattern=r'\w+', lower=True):
+    """Anchored `^name: value` lookup.
+
+    Anchoring is mandatory: `firewall_health: failed` must not be parsed as
+    `health: failed`, and old scripts without the line must yield None.
+    """
+    m = re.search(r'^\s*' + re.escape(name) + r':\s*(' + pattern + r')\s*$',
+                  status_part, re.M)
+    if not m:
+        return None
+    return m.group(1).lower() if lower else m.group(1)
+
+
+def _rkn_health_is_ok(parsed):
+    """New health fields must never be reported as ok when idle/failed."""
+    health = parsed.get('health')
+    if health is not None and health != 'ok':
+        return False
+    fw = parsed.get('firewall_health')
+    if fw is not None and fw != 'ok':
+        return False
+    if parsed.get('lists_health') == 'missing':
+        return False
+    return True
 
 
 def _parse_rkn_scan_output(out, flag_enabled):
-    """Parse `rkn-extra-block status` + rkn-scans.json tail into a summary dict."""
+    """Parse `rkn-extra-block status` + retained rkn-scans.json tail."""
     agent_state = 'unknown'
     log_part = ''
     status_part = ''
@@ -7238,39 +7434,39 @@ def _parse_rkn_scan_output(out, flag_enabled):
             agent_state = first_line.split(':', 1)[1].strip()
     # Наполненность наборов из cmd_status: "входящие...: v4=N сетей v6=M сетей"
     sets = {'in4': 0, 'in6': 0, 'out4': 0, 'out6': 0}
-    counts = re.findall(r'v[46]=(\d+)', status_part)
-    if len(counts) >= 4:
-        sets = dict(zip(('in4', 'in6', 'out4', 'out6'), (int(c) for c in counts[:4])))
-    # Флаги направлений из строки "flags: block_in=on block_out=on log_in=on log_out=on"
+    m_in = re.search(r'^\s*входящие[^\n]*v4=(\d+)[^\n]*v6=(\d+)', status_part, re.M)
+    m_out = re.search(r'^\s*исходящие[^\n]*v4=(\d+)[^\n]*v6=(\d+)', status_part, re.M)
+    if m_in and m_out:
+        sets = {'in4': int(m_in.group(1)), 'in6': int(m_in.group(2)),
+                'out4': int(m_out.group(1)), 'out6': int(m_out.group(2))}
+    else:  # старый/локализованный статус: прежний порядок четырёх v4=/v6=
+        counts = re.findall(r'v[46]=(\d+)', status_part)
+        if len(counts) >= 4:
+            sets = dict(zip(('in4', 'in6', 'out4', 'out6'),
+                            (int(c) for c in counts[:4])))
+    # Флаги направлений из строки "flags: block_in=on ..."
     flags = {}
-    m = re.search(r'flags:\s*([^\n]+)', status_part)
+    m = re.search(r'^\s*flags:\s*([^\n]+)', status_part, re.M)
     if m:
         for kv in m.group(1).split():
             if '=' in kv:
                 k, v = kv.split('=', 1)
                 flags[k.strip()] = v.strip()
-    # Дата последнего обновления баз из строки "last_update: 2026-10-16T12:00:00Z"
-    last_update = None
-    m = re.search(r'last_update:\s*(\S+)', status_part)
-    if m and m.group(1) != '—':
-        last_update = m.group(1)
-    # Новый статус печатает health: ok|failed после проверки наборов и правил.
-    # Старые версии строку не печатают; тогда здоровье определяется по sets.
-    health = None
-    m = re.search(r'health:\s*(\w+)', status_part)
-    if m:
-        health = m.group(1).lower()
-    # boot_restore: enabled|disabled|unknown — will systemd run `boot` after a
-    # reboot. unit: ok when the service file carries [Install], legacy for the
-    # 2026-10 installs whose unit had none (is-enabled=static -> disabled).
-    boot_restore = None
-    m = re.search(r'boot_restore:\s*(\w+)', status_part)
-    if m:
-        boot_restore = m.group(1).lower()
-    unit = None
-    m = re.search(r'unit:\s*(\w+)', status_part)
-    if m:
-        unit = m.group(1).lower()
+    last_update = _rkn_status_value(status_part, 'last_update', r'\S+', lower=False)
+    if last_update == '—':
+        last_update = None
+    # health: ok|failed|idle. Anchored: never the `*_health` components.
+    health = _rkn_status_value(status_part, 'health')
+    firewall_health = _rkn_status_value(status_part, 'firewall_health')
+    lists_health = _rkn_status_value(status_part, 'lists_health')
+    telemetry_health = _rkn_status_value(status_part, 'telemetry_health')
+    docker_layer = _rkn_status_value(status_part, 'docker_layer')
+    docker_enforcement = _rkn_status_value(status_part, 'docker_enforcement')
+    mode = _rkn_status_value(status_part, 'mode')
+    update_status = _rkn_status_value(status_part, 'update_status')
+    telemetry_epoch = _rkn_status_value(status_part, 'telemetry_epoch', r'v\d+')
+    boot_restore = _rkn_status_value(status_part, 'boot_restore')
+    unit = _rkn_status_value(status_part, 'unit')
     events = []
     for line in (log_part or '').splitlines():
         line = line.strip()
@@ -7312,11 +7508,25 @@ def _parse_rkn_scan_output(out, flag_enabled):
         problems.append('lists_empty')
     if health == 'failed':
         problems.append('health_failed')
+    elif health == 'idle':
+        problems.append('health_idle')
+    if firewall_health == 'failed':
+        problems.append('firewall_failed')
+    if lists_health == 'missing':
+        problems.append('lists_missing')
 
     return {
         'flag_enabled': bool(flag_enabled),
         'agent_state': agent_state,
         'health': health,
+        'firewall_health': firewall_health,
+        'lists_health': lists_health,
+        'telemetry_health': telemetry_health,
+        'docker_layer': docker_layer,
+        'docker_enforcement': docker_enforcement,
+        'mode': mode,
+        'update_status': update_status,
+        'telemetry_epoch': telemetry_epoch,
         'boot_restore': boot_restore,
         'unit': unit,
         'sets_ok': sets_ok,
@@ -7389,7 +7599,7 @@ async def api_rkn_scans(request: Request, server_id: int, server_uid: str | None
     parsed['running'] = bool(installed and live_on)
     parsed['healthy'] = bool(installed and live_on
                              and parsed.get('sets_ok')
-                             and parsed.get('health') != 'failed')
+                             and _rkn_health_is_ok(parsed))
     parsed['last_error'] = record.get('last_error')
     # Older scripts do not print boot_restore/unit at all: absence of the lines
     # is itself a signal to offer the repair (the host predates the fix).
@@ -7412,8 +7622,7 @@ async def api_rkn_scans_clear(request: Request, server_id: int, server_uid: str 
     if server_id is None:
         return JSONResponse({'error': 'Server not found'}, status_code=404)
     server = dict(data['servers'][server_id])
-    error = await _rkn_ssh_run(server,
-        'rkn-extra-block clearscans 2>/dev/null || : > /var/log/rkn-scans.json', 30)
+    error = await _rkn_run_with_upgrade(server, 'clearscans', 60)
     if error is not None:
         return error
     RKN_FLAG_CACHE.pop(server_id, None)
@@ -7992,7 +8201,7 @@ async def api_rkn_scan_flags(request: Request):
                        'running': bool(installed and live_on),
                        'healthy': bool(installed and live_on
                                        and parsed.get('sets_ok')
-                                       and parsed.get('health') != 'failed'),
+                                       and _rkn_health_is_ok(parsed)),
                        'problems': parsed.get('problems', []),
                        'events24': parsed['last_24h'],
                        'last': parsed['last_event'],
@@ -8341,6 +8550,7 @@ RKN_AUTO_REPAIR = os.environ.get('RKN_AUTO_REPAIR', '1').lower() not in (
     '0', 'false', 'no', 'off')
 RKN_AUTO_REPAIR_DELAY = 15  # let the panel start serving first; tests patch to 0
 RKN_AUTO_REPAIR_TIMEOUT = 300
+# Legacy boot-restore only; never a v5 rollout or Docker backend switch.
 RKN_MIGRATION_KEY = 'rkn_boot_restore_v1'
 
 
@@ -8369,11 +8579,13 @@ async def _rkn_note_boot_state(uid, boot_restore, error=None):
 
 
 async def rkn_boot_restore_migration():
-    """Repair legacy RKN installs once, after the panel has started.
+    """Repair legacy boot-restore installs once, after the panel has started.
 
-    Never raises: one unreachable host must not affect the others or the
-    panel. A failed host leaves the migration incomplete, so the next panel
-    restart retries it; fixed hosts are skipped by the status probe.
+    Scope is deliberately limited to the legacy [Install] bug. This is NOT a
+    v5 rollout: it does not switch the Docker firewall backend, does not apply
+    the new topology and does not upgrade healthy hosts. A failed host leaves
+    the migration incomplete, so the next panel restart retries it; fixed hosts
+    are skipped by the status probe.
     """
     if not RKN_AUTO_REPAIR:
         logger.info("RKN boot-restore migration disabled by RKN_AUTO_REPAIR")

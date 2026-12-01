@@ -1,55 +1,76 @@
 #!/usr/bin/env bash
 # rkn-extra-block — дополнительная блокировка по спискам C24Be/AS_Network_List.
-# Два независимых от amnezia-blocker контуры:
+# Два независимых от amnezia-blocker контура:
 #   IN  (RKN_EXTRA_IN):  подсети РКН/гос-структур — ВХОДЯЩИЕ соединения (INPUT, DROP NEW)
-#   OUT (RKN_EXTRA_OUT): сети VK/Max/OK — ИСХОДЯЩИЕ (OUTPUT + FORWARD, REJECT tcp-reset)
-# Списки обновляются ежедневно (systemd timer), заливка в ipset атомарная (temp -> swap).
+#   OUT (RKN_EXTRA_OUT): сети VK/Max/OK — ИСХОДЯЩИЕ (OUTPUT/FORWARD, REJECT tcp-reset)
 #
-# Команды: on | off | status | update | boot | repair | set флаг=on|off... | log on|off|status | scan [файлы...]
-#   on      — включить (подгрузить списки если пустые, повесить прыжки в цепочки)
-#   off     — выключить (снять прыжки; наборы ipset сохраняются для мгновенного on)
-#   status  — состояние, размеры наборов, флаги, дата обновления баз, наличие правил,
-#             автозапуск (boot_restore) и формат юнита (unit)
-#   update  — скачать свежие списки и атомарно перезалить наборы (пишет last_update)
-#   boot    — вызывается systemd при старте (update + восстановить прыжки если state=on)
-#   repair  — идемпотентно восстановить юниты с [Install], enable и живые правила
-#             (нужен для хостов, установленных до появления [Install]: после
-#             ребута boot-restore у них не запускался)
-#   set     — раздельные флаги block_in|block_out|log_in|log_out = on|off (по умолчанию on)
-#   log on  — журналировать срабатывания (journalctl -k -g RKN_EXTRA), по умолчанию ВЫКЛ
-#   scan    — ретроспектива: найти IP из списков в логах (по умолчанию nginx/auth)
+# ТЗ №5 (пакет A): ядро firewall.
+#   * backend Docker определяется по `docker info`; nftables => unsupported (host-only),
+#     iptables => выбор iptables/iptables-legacy по фактической DOCKER-USER;
+#   * docker-трафик идёт FORWARD -> DOCKER-USER -> RKN_EXTRA_DOCKER -> IN -> OUT;
+#     при отсутствии DOCKER-USER — fallback FORWARD -> RKN_EXTRA_DOCKER;
+#   * кэш наборов /var/lib/rkn-extra-block/cache (sets.dump, nets.map, manifest.json)
+#     с проверкой SHA/счётчиков и восстановлением при загрузке;
+#   * reconcile-юниты rkn-extra-block-ensure.{service,timer} (без сети и списков).
+#
+# Команды: on | off | status | verify | update | boot | ensure-jumps | repair |
+#           set флаг=on|off... | log on|off|status | scan [файлы...] |
+#           clearscans | uninstall
+#
+# Кэш/состояние:
+#   /etc/rkn-extra-block/{state,config,block_*,log_*,last_update,last_error,baseline}
+#   /var/lib/rkn-extra-block/cache/{sets.dump,nets.map,manifest.json}
 
 set -u
 
-CONF_DIR="/etc/rkn-extra-block"
-STATE_FILE="$CONF_DIR/state"
-LOG_STATE_FILE="$CONF_DIR/log_state"
-LOG_FILE="/var/log/rkn-extra-block.log"
-LOCK_FILE="/run/rkn-extra-block.lock"
-CONFIG_FILE="$CONF_DIR/config"
-UNIT_SERVICE="/etc/systemd/system/rkn-extra-block.service"
-UNIT_TIMER="/etc/systemd/system/rkn-extra-block.timer"
+CONF_DIR="${CONF_DIR:-/etc/rkn-extra-block}"
+STATE_FILE="${STATE_FILE:-$CONF_DIR/state}"
+LOG_STATE_FILE="${LOG_STATE_FILE:-$CONF_DIR/log_state}"
+LOG_FILE="${LOG_FILE:-/var/log/rkn-extra-block.log}"
+LOCK_FILE="${LOCK_FILE:-/run/rkn-extra-block.lock}"
+CONFIG_FILE="${CONFIG_FILE:-$CONF_DIR/config}"
+LAST_ERROR_FILE="${LAST_ERROR_FILE:-$CONF_DIR/last_error}"
+BASELINE_FILE="${BASELINE_FILE:-$CONF_DIR/baseline}"
+UPDATE_STATUS_FILE="${UPDATE_STATUS_FILE:-$CONF_DIR/update_status}"
+ENSURE_STATUS_FILE="${ENSURE_STATUS_FILE:-/run/rkn-extra-block-ensure.status}"
+
+CACHE_DIR="${CACHE_DIR:-/var/lib/rkn-extra-block/cache}"
+DATA_DIR="${DATA_DIR:-/var/lib/rkn-extra-block}"
+SETS_DUMP="${SETS_DUMP:-$CACHE_DIR/sets.dump}"
+CACHE_MAP="${CACHE_MAP:-$CACHE_DIR/nets.map}"
+MANIFEST="${MANIFEST:-$CACHE_DIR/manifest.json}"
+MANIFEST_FORMAT=5
+CACHE_MAX_AGE_DAYS=30
+
+UNIT_SERVICE="${UNIT_SERVICE:-/etc/systemd/system/rkn-extra-block.service}"
+UNIT_TIMER="${UNIT_TIMER:-/etc/systemd/system/rkn-extra-block.timer}"
+SBIN_DIR="${SBIN_DIR:-/usr/local/sbin}"
+BACKUP_ROOT="${BACKUP_ROOT:-/root/backups}"
+SCAN_LOG="${SCAN_LOG:-/var/log/rkn-scans.json}"
 
 IN_CHAIN="RKN_EXTRA_IN"
 OUT_CHAIN="RKN_EXTRA_OUT"
+DOCKER_CHAIN="RKN_EXTRA_DOCKER"
 IN_SET4="rkn_extra_in4"
 IN_SET6="rkn_extra_in6"
 OUT_SET4="rkn_extra_out4"
 OUT_SET6="rkn_extra_out6"
+SET_NAMES="$IN_SET4 $IN_SET6 $OUT_SET4 $OUT_SET6"
 
 # Максимальные размеры с запасом (сейчас: in4 ~1151, out4 ~204 сетей)
 MAXELEM=65536
 
-log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG_FILE"; }
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG_FILE" 2>/dev/null; }
 die() { echo "ERROR: $*" >&2; log "ERROR: $*"; exit 1; }
 
 lock() {
-    exec 9>"$LOCK_FILE" || die "не удалось открыть $LOCK_FILE"
+    exec 9>"$LOCK_FILE" 2>/dev/null || die "не удалось открыть $LOCK_FILE"
     flock -n 9 || die "другой экземпляр rkn-extra-block уже работает"
 }
 
-get_state() { [ -f "$STATE_FILE" ] && cat "$STATE_FILE" || echo "off"; }
-set_state() { echo "$1" > "$STATE_FILE"; }
+get_state() { [ -f "$STATE_FILE" ] && cat "$STATE_FILE" 2>/dev/null || echo "off"; }
+set_state() { mkdir -p "$(dirname "$STATE_FILE")"; echo "$1" > "$STATE_FILE"; }
+set_last_error() { mkdir -p "$(dirname "$LAST_ERROR_FILE")"; echo "$1" > "$LAST_ERROR_FILE" 2>/dev/null; }
 
 # --- флаги направлений (block_in/block_out/log_in/log_out) -------------------
 # Файл-флаг: $CONF_DIR/<flag>, содержимое on|off. Отсутствие файла = on.
@@ -78,10 +99,22 @@ load_config() {
     URL_OUT4="https://raw.githubusercontent.com/C24Be/AS_Network_List/main/blacklists_iptables/blacklist-vk-v4.ipset"
     URL_OUT6="https://raw.githubusercontent.com/C24Be/AS_Network_List/main/blacklists_iptables/blacklist-vk-v6.ipset"
     URL_MAP="https://raw.githubusercontent.com/C24Be/AS_Network_List/main/blacklists/blacklist_with_comments.txt"
+    RKN_DOCKER_ENFORCEMENT="auto"
     [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+    case "${RKN_DOCKER_ENFORCEMENT:-auto}" in
+        disabled) RKN_DOCKER_ENFORCEMENT=disabled ;;
+        *) RKN_DOCKER_ENFORCEMENT=auto ;;
+    esac
 }
 
-have6() { command -v ip6tables &>/dev/null && [ -e /proc/net/if_inet6 ]; }
+have6() {
+    # RKN_HAVE6=1/0 — явный операторский override (и детерминизм тестов).
+    case "${RKN_HAVE6:-}" in
+        1) return 0 ;;
+        0) return 1 ;;
+    esac
+    command -v ip6tables &>/dev/null && [ -e /proc/net/if_inet6 ]
+}
 
 ensure_deps() {
     for d in ipset iptables curl flock; do
@@ -89,48 +122,512 @@ ensure_deps() {
     done
 }
 
-# --- ipset helpers -----------------------------------------------------------
-
-create_set() { # $1=name $2=family(inet|inet6)
-    # ВАЖНО: family и inet — ДВА отдельных аргумента; "family inet" одним словом
-    # ipset 7.x отвергает с "Unknown argument".
-    ipset create "$1" hash:net family "$2" maxelem $MAXELEM 2>/dev/null || true
+ensure_deps_restore() {
+    for d in ipset iptables flock; do
+        command -v "$d" &>/dev/null || die "нет зависимости: $d (apt install ipset iptables)"
+    done
 }
 
-# Атомарная перезаливка: скачать, вытащить 'add'-строки, залить в _tmp, swap.
+# --- backend Docker ----------------------------------------------------------
+# Docker backend определяется ТОЛЬКО через docker info. nftables => unsupported:
+# в этом режиме контур работает host-only (INPUT/OUTPUT), DOCKER-USER не трогаем.
+_run_timeout() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$@"
+    else
+        shift
+        "$@"
+    fi
+}
+
+DOCKER_DRIVER_RAW=""
+DOCKER_LAYER="unknown"
+
+# Один вызов docker info: слой и raw driver кэшируются, detect_backend их
+# переиспользует (раньше docker info вызывался вторым проходом).
+_detect_docker_layer() {
+    DOCKER_DRIVER_RAW=""
+    if ! command -v docker >/dev/null 2>&1; then DOCKER_LAYER=absent; return; fi
+    local out rc
+    out=$(_run_timeout 5 docker info --format '{{.FirewallBackend.Driver}}' 2>/dev/null); rc=$?
+    if [ "$rc" -ne 0 ]; then
+        # Old Docker has no FirewallBackend field and the template fails.
+        # Distinguish it from a dead daemon: if `docker info` still answers,
+        # the backend is the legacy iptables one.
+        if _run_timeout 5 docker info --format '{{.ServerVersion}}' >/dev/null 2>&1 \
+                || _run_timeout 5 docker info >/dev/null 2>&1; then
+            DOCKER_LAYER=iptables
+        else
+            DOCKER_LAYER=unknown
+        fi
+        return
+    fi
+    DOCKER_DRIVER_RAW=$(printf '%s' "$out" | tr -d '\r' | tr '[:upper:]' '[:lower:]' | tr -d ' ')
+    case "$DOCKER_DRIVER_RAW" in
+        "") DOCKER_LAYER=iptables ;;                 # поле отсутствует (старый docker) => iptables
+        nftables*) DOCKER_LAYER=unsupported ;;       # nftables, nftables+firewalld
+        iptables*) DOCKER_LAYER=iptables ;;          # iptables, iptables-legacy, iptables+firewalld
+        *firewalld*) DOCKER_LAYER=unsupported ;;
+        *) DOCKER_LAYER=unknown ;;
+    esac
+}
+
+docker_layer() {
+    _detect_docker_layer
+    echo "$DOCKER_LAYER"
+}
+
+BACKEND_LAYER="unknown"
+BACKEND_ERROR=""
+DOCKER_DRIVER=""
+IPT4="iptables"
+IPT6="ip6tables"
+MODE4="forward"
+MODE6="forward"
+DOCKER_USER4=0
+DOCKER_USER6=0
+
+_family_bins() { # 4|6 -> предпочтительный backend, затем второй
+    if [ "$1" = "6" ]; then
+        if [ "$DOCKER_DRIVER" = "iptables-legacy" ]; then
+            echo "ip6tables-legacy ip6tables"
+        else
+            echo "ip6tables ip6tables-legacy"
+        fi
+    else
+        if [ "$DOCKER_DRIVER" = "iptables-legacy" ]; then
+            echo "iptables-legacy iptables"
+        else
+            echo "iptables iptables-legacy"
+        fi
+    fi
+}
+
+_set_family_bin() { # fam bin
+    if [ "$1" = "6" ]; then IPT6="$2"; else IPT4="$2"; fi
+}
+
+# --- чтение цепочек: четыре состояния, а не два --------------------------------
+# Коды:
+#   0 — прочитано (stdout: строки `-N/-A ...`);
+#   1 — цепочки НЕТ (`No chain/target/match by that name`) — это не ошибка;
+#   2 — цепочка принадлежит ДРУГОМУ backend (`is incompatible, use 'nft' tool`);
+#   3 — ошибка чтения (xtables lock, права, таймаут) — нельзя считать «пусто».
+_xt_classify() { # $1=stderr -> 1 нет цепочки | 2 чужой backend | 3 ошибка
+    case "$1" in
+        *"No chain/target/match"*|*"does not exist"*|*"No chain"*|*"not found"*)
+            return 1 ;;
+        *"is incompatible"*|*"use 'nft' tool"*|*"use iptables-legacy"*)
+            return 2 ;;
+    esac
+    return 3
+}
+
+_xt_family() { # $1=bin -> 4|6
+    case "$1" in
+        *6*) echo 6 ;;
+        *) echo 4 ;;
+    esac
+}
+
+# Один backend: есть ли у него эта цепочка.
+# rc: 0 — есть; 1 — цепочки нет (`No chain/target/match`); 3 — прочитать нельзя.
+_xt_chain_probe() { # $1=bin $2=chain
+    local bin="$1" chain="$2" out
+    if out=$(xt "$bin" -S "$chain" 2>&1); then return 0; fi
+    case "$out" in
+        *"No chain/target/match"*|*"No chain"*|*"does not exist"*|*"not found"*)
+            return 1 ;;
+    esac
+    return 3
+}
+
+# Проверка владельца цепочки: legacy-бинарь и/или nft.
+# ВАЖНО (регрессия 2026-12-01, хосты с legacy-таблицами): xtables-nft 1.8.9 отвечает
+# "chain 'X' in table 'filter' is incompatible, use 'nft' tool" и на НЕ
+# существующую цепочку, если таблица filter помечена как созданная не им.
+# Поэтому такой ответ сам по себе НЕ доказывает существование цепочки —
+# смотрим, видит ли её реальный владелец.
+# rc: 0 — цепочка существует (владелец её видит);
+#     1 — цепочки нет (проверено, ни один владелец её не видит);
+#     3 — проверить нельзя (нет утилит или отказ чтения).
+_chain_owner_state() { # $1=fam $2=chain
+    local fam="$1" chain="$2" lbin nftfam out probed=0 unknown=0 st
+    if [ "$fam" = "6" ]; then lbin="ip6tables-legacy"; nftfam="ip6"
+    else lbin="iptables-legacy"; nftfam="ip"; fi
+
+    if command -v "$lbin" >/dev/null 2>&1; then
+        st=0
+        _xt_chain_probe "$lbin" "$chain" || st=$?
+        [ "$st" -eq 0 ] && return 0
+        if [ "$st" -eq 1 ]; then probed=$((probed + 1)); else unknown=1; fi
+    fi
+
+    if command -v nft >/dev/null 2>&1; then
+        if out=$(nft list chain "$nftfam" filter "$chain" 2>&1); then
+            return 0
+        fi
+        case "$out" in
+            *"No such file or directory"*|*"does not exist"*|*"No such"*)
+                probed=$((probed + 1)) ;;
+            *) unknown=1 ;;
+        esac
+    fi
+
+    # Хоть один владелец проверен и ни один не сказал «не прочитать» — цепочки нет.
+    [ "$unknown" -eq 0 ] && [ "$probed" -gt 0 ] && return 1
+    return 3
+}
+
+# Классификация отказа чтения с проверкой владельца для «is incompatible».
+_chain_fail_state() { # $1=bin $2=stderr $3=chain -> 1 нет | 2 чужой backend | 3 ошибка
+    local bin="$1" err="$2" chain="${3:-}" st=0 ost=0
+    _xt_classify "$err" || st=$?
+    if [ "$st" -eq 2 ]; then
+        # «is incompatible» = цепочка живёт в другом backend, НО только если
+        # владелец это подтверждает. Иначе это «цепочки нет» (код 1).
+        # 0 от _chain_owner_state значит «цепочка есть у владельца» => для этого
+        # backend'а это код 2 (не видна здесь), а не 0 (видна и пуста).
+        _chain_owner_state "$(_xt_family "$bin")" "$chain" || ost=$?
+        case "$ost" in
+            0) return 2 ;;
+            1) return 1 ;;
+        esac
+        return 3
+    fi
+    return "$st"
+}
+
+xt_chain_read() { # $1=bin $2=chain
+    local bin="$1" chain="$2" out err st=0
+    if out=$(xt "$bin" -S "$chain" 2>/dev/null); then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    # Повтор нужен только чтобы прочитать stderr и классифицировать отказ.
+    err=$(xt "$bin" -S "$chain" 2>&1 >/dev/null)
+    _chain_fail_state "$bin" "$err" "$chain"; st=$?
+    return "$st"
+}
+# Состояние цепочки: 0 есть в этом backend, 1 нет, 2 принадлежит другому
+# backend (подтверждено владельцем), 3 не читается (lock/права).
+# Один вызов xtables: содержимое не нужно, только классификация отказа.
+_chain_state() { # $1=bin $2=chain
+    local bin="$1" chain="$2" out
+    if out=$(xt "$bin" -S "$chain" 2>&1); then return 0; fi
+    _chain_fail_state "$bin" "$out" "$chain"
+    return $?
+}
+
+# --- xtables lock ------------------------------------------------------------
+# Каждый вызов xtables (включая -S и *-restore) берёт глобальный xtables lock.
+# Без -w команда падает сразу ("Another app is currently holding the xtables
+# lock"), а ensure-таймер, update и ручной verify работают одновременно: это и
+# разрывало пересборку посередине (-F прошёл, правила нет), после чего verify
+# минуту видел пустую цепочку. -w ждёт освобождения блокировки вместо отказа.
+XT_WAIT="${RKN_XTABLES_WAIT:-5}"
+case "$XT_WAIT" in ''|*[!0-9]*) XT_WAIT=5 ;; esac
+xt() { # $1=bin rest=аргументы xtables
+    local b="$1"; shift
+    "$b" -w "$XT_WAIT" "$@"
+}
+
+# Реальный файл backend: одно и то же xtables multi может быть доступно
+# и как iptables, и как iptables-legacy (alternatives/symlink).
+_real_bin() { # bin -> resolved path (fallback: PATH lookup or name)
+    local bin="$1" p r
+    p=$(command -v "$bin" 2>/dev/null) || { printf '%s' "$bin"; return; }
+    if command -v readlink >/dev/null 2>&1; then
+        r=$(readlink -f "$p" 2>/dev/null || true)
+        [ -n "$r" ] && { printf '%s' "$r"; return; }
+    fi
+    printf '%s' "$p"
+}
+
+# Чей backend реально держит правила: 3 — docker-jump в FORWARD, 2 — наш
+# диспетчер в FORWARD, 1 — наши цепочки созданы, 0 — следов нет.
+# Нужен, чтобы выбор не зависел от порядка перебора имён: читать и писать
+# правила надо тем backend'ом, где они уже лежат.
+_bin_owns_score() { # $1=bin
+    local b="$1" fw
+    fw=$(xt "$b" -S FORWARD 2>/dev/null) || { echo 0; return; }
+    if printf '%s\n' "$fw" | grep -qE -- '-j DOCKER(-[A-Za-z0-9]+)?$'; then
+        echo 3; return
+    fi
+    if printf '%s\n' "$fw" | grep -qE -- "-j $DOCKER_CHAIN\$"; then
+        echo 2; return
+    fi
+    if xt "$b" -S "$DOCKER_CHAIN" >/dev/null 2>&1; then
+        echo 1; return
+    fi
+    echo 0
+}
+
+# Выбор backend по фактической видимости DOCKER-USER. Aliases одного real file
+# (iptables -> xtables-legacy-multi) не считаются разными backend'ами.
+# Разные real backend'ы, видящие DOCKER-USER => ambiguous.
+# v6 без DOCKER-USER — штатное состояние (docker не создаёт его в ip6tables),
+# поэтому отсутствие docker-jump там не ошибка: backend выбирается по нашим
+# правилам, а при полной неопределённости — предпочтительный по имени.
+_select_family() { # 4|6
+    local fam="$1" bins b real i seen vis_idx=-1 own_idx=-1 best_score=0 score
+    local -a rep_bins=() rep_reals=()
+    bins=$(_family_bins "$fam")
+    for b in $bins; do
+        command -v "$b" >/dev/null 2>&1 || continue
+        real=$(_real_bin "$b")
+        seen=0
+        for i in "${!rep_reals[@]}"; do
+            [ "${rep_reals[$i]}" = "$real" ] && { seen=1; break; }
+        done
+        [ "$seen" -eq 1 ] && continue
+        rep_bins+=("$b")
+        rep_reals+=("$real")
+    done
+
+    if [ "${#rep_bins[@]}" -eq 0 ]; then BACKEND_ERROR="iptables_missing"; return 1; fi
+
+    # docker-режим: цепочка DOCKER-USER РЕАЛЬНО существует в этом backend'е
+    # (код 0). Код 2 значит «цепочка подтверждена владельцем, но не видна
+    # отсюда» — писать в неё этим backend'ом нельзя, поэтому docker-режим по
+    # нему НЕ включается (регрессия 2026-12-01: nft-бинарь отвечал
+    # «is incompatible» на отсутствующую цепочку, и v6 уходил в docker-режим).
+    # Jump FORWARD -> DOCKER-USER может быть потерян (рестарт Docker) — это
+    # тоже docker-режим, apply_topology восстановит ровно один jump.
+    local owner_idx=-1 owners=0 chains_seen=0 cst=1
+    for i in "${!rep_bins[@]}"; do
+        b="${rep_bins[$i]}"
+        cst=0
+        _chain_state "$b" DOCKER-USER || cst=$?
+        if [ "$cst" -eq 0 ] || [ "$cst" -eq 2 ]; then
+            chains_seen=$((chains_seen + 1))
+        fi
+        if [ "$cst" -eq 0 ]; then
+            owners=$((owners + 1))
+            [ "$owner_idx" -eq -1 ] && owner_idx="$i"
+            if xt "$b" -C FORWARD -j DOCKER-USER >/dev/null 2>&1; then
+                if [ "$vis_idx" -eq -1 ]; then vis_idx="$i"; else BACKEND_ERROR="ambiguous"; return 1; fi
+            fi
+        fi
+    done
+    if [ "$vis_idx" -ge 0 ]; then
+        _set_family_bin "$fam" "${rep_bins[$vis_idx]}"
+        if [ "$fam" = "6" ]; then DOCKER_USER6=1; else DOCKER_USER4=1; fi
+        return 0
+    fi
+    if [ "$owners" -eq 1 ] && [ "$chains_seen" -ge 1 ]; then
+        _set_family_bin "$fam" "${rep_bins[$owner_idx]}"
+        if [ "$fam" = "6" ]; then DOCKER_USER6=1; else DOCKER_USER4=1; fi
+        return 0
+    fi
+
+    if [ "${#rep_bins[@]}" -eq 1 ]; then
+        _set_family_bin "$fam" "${rep_bins[0]}"
+        if [ "$fam" = "6" ]; then DOCKER_USER6=0; else DOCKER_USER4=0; fi
+        return 0
+    fi
+
+    # DOCKER-USER отсутствует (fallback). Backend — тот, где живут правила.
+    for i in "${!rep_bins[@]}"; do
+        score=$(_bin_owns_score "${rep_bins[$i]}")
+        if [ "$score" -gt "$best_score" ]; then
+            best_score="$score"; own_idx="$i"
+        fi
+    done
+    if [ "$own_idx" -ge 0 ]; then
+        _set_family_bin "$fam" "${rep_bins[$own_idx]}"
+        if [ "$fam" = "6" ]; then DOCKER_USER6=0; else DOCKER_USER4=0; fi
+        return 0
+    fi
+
+    if [ "$fam" = "6" ]; then
+        # Ни у кого нет следов: v6-топология без DOCKER-USER штатная, берём
+        # предпочтительный backend и дальше работаем только им (запись+чтение).
+        _set_family_bin 6 "${rep_bins[0]}"
+        DOCKER_USER6=0
+        return 0
+    fi
+    BACKEND_ERROR="mismatch"; return 1
+}
+
+detect_backend() {
+    _detect_docker_layer
+    BACKEND_LAYER="$DOCKER_LAYER"
+    BACKEND_ERROR=""
+    DOCKER_DRIVER=""
+    MODE4="forward"; MODE6="forward"
+    DOCKER_USER4=0; DOCKER_USER6=0
+    IPT4="iptables"; IPT6="ip6tables"
+    case "$BACKEND_LAYER" in
+        absent|unsupported|unknown)
+            if ! command -v iptables >/dev/null 2>&1; then
+                BACKEND_ERROR="iptables_missing"; return 1
+            fi
+            if [ "$BACKEND_LAYER" = "unsupported" ]; then
+                # host-only: режим не используется, но читать/писать надо тем же
+                # бинарём, что и rest; иначе verify смотрит в чужой backend.
+                _select_family 4 || { IPT4="iptables"; BACKEND_ERROR=""; }
+                if have6 && command -v ip6tables >/dev/null 2>&1; then
+                    _select_family 6 || { IPT6="ip6tables"; BACKEND_ERROR=""; }
+                fi
+                return 0
+            fi
+            # Бинарь выбираем по фактическим правилам, а не по голому имени:
+            # иначе запись (apply_topology) и чтение (verify) могут смотреть в
+            # разные backend'ы, и verify ловит ложное расхождение.
+            if _select_family 4; then
+                MODE4=$([ "$DOCKER_USER4" = "1" ] && echo docker || echo forward)
+            else
+                IPT4="iptables"; MODE4="forward"; BACKEND_ERROR=""
+            fi
+            if [ "$BACKEND_LAYER" = "unknown" ] && [ "$MODE4" != "docker" ] \
+                    && xt "$IPT4" -S DOCKER-USER >/dev/null 2>&1; then
+                MODE4="docker"
+            fi
+            if have6 && command -v ip6tables >/dev/null 2>&1; then
+                if _select_family 6; then
+                    MODE6=$([ "$DOCKER_USER6" = "1" ] && echo docker || echo forward)
+                else
+                    IPT6="ip6tables"; MODE6="forward"; BACKEND_ERROR=""
+                fi
+            fi
+            return 0
+            ;;
+        iptables)
+            DOCKER_DRIVER="$DOCKER_DRIVER_RAW"
+            _select_family 4 || return 1
+            MODE4=$([ "$DOCKER_USER4" = "1" ] && echo docker || echo forward)
+            if have6 && command -v ip6tables >/dev/null 2>&1; then
+                if ! _select_family 6; then
+                    log "BACKEND-WARN v6: $BACKEND_ERROR (продолжаю на v4)"
+                    BACKEND_ERROR=""
+                    MODE6="forward"
+                    IPT6="ip6tables"
+                else
+                    MODE6=$([ "$DOCKER_USER6" = "1" ] && echo docker || echo forward)
+                fi
+            fi
+            return 0
+            ;;
+    esac
+    BACKEND_ERROR="unknown"
+    return 1
+}
+
+mode_combined() {
+    if [ "$MODE4" = "$MODE6" ]; then echo "$MODE4"; else echo mixed; fi
+}
+# --- ipset helpers -----------------------------------------------------------
+
+create_set() { # $1=name $2=family(inet|inet6) [$3=hashsize]
+    # ВАЖНО: family и inet — ДВА отдельных аргумента; "family inet" одним словом
+    # ipset 7.x отвергает с "Unknown argument".
+    local hs="${3:-1024}"
+    ipset create "$1" hash:net family "$2" hashsize "$hs" maxelem "$MAXELEM" 2>/dev/null || true
+}
+
+set_exists() { ipset list -n 2>/dev/null | grep -qx "$1"; }
+set_count() { ipset list "$1" 2>/dev/null | awk '/^Number of entries:/ {print $4; f=1} END {if (!f) print 0}' | head -n1; }
+set_header_field() { # set field(family|hashsize|maxelem)
+    ipset list -t "$1" 2>/dev/null | awk -v want="$2" '
+        /^Header:/ { for (i = 1; i <= NF; i++) if ($i == want) { print $(i + 1); exit } }'
+}
+
+valid_cidr() { # cidr family(inet|inet6); bare IPv4 => /32, bare IPv6 => /128
+    local c="$1" fam="$2" ip pre
+    case "$c" in
+        */*) ip="${c%/*}"; pre="${c#*/}" ;;
+        *) ip="$c"
+           if [ "$fam" = "inet" ]; then pre=32; else pre=128; fi ;;
+    esac
+    [ -n "$ip" ] || return 1
+    case "$pre" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$pre" -ge 1 ] || return 1                 # /0 запрещён (0.0.0.0/0, ::/0)
+    if [ "$fam" = "inet" ]; then
+        [ "$pre" -le 32 ] || return 1
+        printf '%s\n' "$ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
+        printf '%s\n' "$ip" | awk -F. '{for (i = 1; i <= 4; i++) if ($i + 0 < 0 || $i + 0 > 255) exit 1}'
+        [ "$?" -eq 0 ] || return 1
+    else
+        [ "$pre" -le 128 ] || return 1
+        printf '%s\n' "$ip" | grep -q ':' || return 1
+        printf '%s\n' "$ip" | grep -Eq '^[0-9a-fA-F:]+$' || return 1
+    fi
+    return 0
+}
+
+# Строгая проверка скачанного списка: только `add <name> <cidr|bare host>`,
+# валидный адрес (bare v4 => /32, bare v6 => /128), без /0, не больше MAXELEM.
+validate_list_file() { # $1=file $2=family $3=label
+    local file="$1" fam="$2" label="$3" n bad
+    n=$(grep -c '^add ' "$file" 2>/dev/null || true)
+    [ "$n" -ge 1 ] || { log "SWAP-FAIL $label: 0 записей"; return 1; }
+    if [ "$n" -gt "$MAXELEM" ]; then
+        log "SWAP-FAIL $label: $n записей > MAXELEM=$MAXELEM"
+        return 1
+    fi
+    bad=$(awk -v fam="$fam" '
+        /^add / {
+            if (NF != 3) { print NR ":fields"; exit }
+        }' "$file")
+    [ -z "$bad" ] || { log "SWAP-FAIL $label: строка $bad (нужно add <name> <cidr>)"; return 1; }
+    while read -r cidr; do
+        [ -n "$cidr" ] || continue
+        if ! valid_cidr "$cidr" "$fam"; then
+            log "SWAP-FAIL $label: невалидный CIDR '$cidr'"
+            return 1
+        fi
+    done < <(awk '$1 == "add" { print $3 }' "$file")
+    if [ $((n * 5)) -ge $((MAXELEM * 4)) ]; then
+        log "SWAP-WARN $label: $n записей >= 80% MAXELEM"
+    fi
+    return 0
+}
+
+# Атомарная перезаливка: скачать, проверить, залить в _tmp, count-check, swap.
 # При любом провале старый набор остаётся нетронутым, причина — в лог.
 swap_list() { # $1=url $2=set_name $3=family
     local url="$1" set="$2" family="$3"
-    local tmp; tmp=$(mktemp) || die "mktemp"
+    local tmp hs restore cerr adds
+    tmp=$(mktemp) || { log "SWAP-FAIL $set: mktemp"; return 1; }
     if ! curl -fsS --max-time 90 "$url" -o "$tmp"; then
         log "SWAP-FAIL $set: не скачался $url — старый набор сохранён"
         rm -f "$tmp"; return 1
     fi
-    local adds; adds=$(grep -c '^add ' "$tmp")
-    if [ "$adds" -lt 1 ]; then
-        log "SWAP-FAIL $set: в $url 0 записей — старый набор сохранён"
+    tr -d '\r' < "$tmp" > "$tmp.lf" && mv -f "$tmp.lf" "$tmp"
+    if ! validate_list_file "$tmp" "$family" "$set"; then
         rm -f "$tmp"; return 1
     fi
-    local restore; restore=$(mktemp) || die "mktemp"
+    adds=$(grep -c '^add ' "$tmp")
+    hs=$(set_header_field "$set" hashsize 2>/dev/null); [ -n "$hs" ] || hs=1024
+
+    restore=$(mktemp) || { rm -f "$tmp"; log "SWAP-FAIL $set: mktemp"; return 1; }
     {
-        echo "create ${set}_tmp hash:net family $family maxelem $MAXELEM"
-        tr -d '\r' < "$tmp" | grep '^add ' | sed "s|^add [^ ]*|add ${set}_tmp|"
+        echo "create ${set}_tmp hash:net family $family hashsize $hs maxelem $MAXELEM"
+        awk -v s="${set}_tmp" '$1 == "add" { print "add " s " " $3 }' "$tmp"
     } > "$restore"
-    local cerr
-    cerr=$(ipset create "$set" hash:net family "$family" maxelem $MAXELEM 2>&1) \
-        || log "CREATE-WARN $set: $cerr"
-    ipset destroy "${set}_tmp" 2>/dev/null
+
+    ipset destroy "${set}_tmp" 2>/dev/null || true
     if ! ipset restore -exist < "$restore" 2>>"$LOG_FILE"; then
         log "SWAP-FAIL $set: ipset restore вернул ошибку — старый набор сохранён"
-        ipset destroy "${set}_tmp" 2>/dev/null
+        ipset destroy "${set}_tmp" 2>/dev/null || true
         rm -f "$tmp" "$restore"; return 1
     fi
-    cerr=$(ipset swap "${set}_tmp" "$set" 2>&1) || {
-        log "SWAP-FAIL $set: $cerr — набор $set не обновлён"
-        ipset destroy "${set}_tmp" 2>/dev/null
+    if [ "$(set_count "${set}_tmp")" -lt 1 ]; then
+        log "SWAP-FAIL $set: временный набор пуст — старый набор сохранён"
+        ipset destroy "${set}_tmp" 2>/dev/null || true
         rm -f "$tmp" "$restore"; return 1
-    }
-    ipset destroy "${set}_tmp" 2>/dev/null
+    fi
+    if ! set_exists "$set"; then
+        cerr=$(ipset create "$set" hash:net family "$family" hashsize "$hs" maxelem "$MAXELEM" 2>&1) \
+            || log "CREATE-WARN $set: $cerr"
+    fi
+    if ! cerr=$(ipset swap "${set}_tmp" "$set" 2>&1); then
+        log "SWAP-FAIL $set: $cerr — набор $set не обновлён"
+        ipset destroy "${set}_tmp" 2>/dev/null || true
+        rm -f "$tmp" "$restore"; return 1
+    fi
+    ipset destroy "${set}_tmp" 2>/dev/null || true
     rm -f "$tmp" "$restore"
     log "SWAP-OK $set: $adds сетей"
     return 0
@@ -180,364 +677,1282 @@ build_map() {
     log "MAP-OK: $(wc -l < "$out") сетей с метками"
     return 0
 }
+# --- cache: sets.dump + nets.map + manifest.json -----------------------------
 
-# life-of-a-chain helpers ------------------------------------------------------
-# iptables-nft refuses to touch a chain that belongs to the legacy backend and
-# says so with "incompatible". Merely ignoring that error left the chain empty
-# (the lists were intact, the rules were not). Recreate such a chain through
-# nft itself and retry once; every other failure is reported and propagated.
-_chain_recreate() { # $1=iptables|ip6tables $2=ip|ip6 $3=chain
-    local bin="$1" fam="$2" ch="$3"
-    log "CHAIN-RECREATE $fam/$ch: incompatible backend, recreating via nft"
-    nft delete chain "$fam" filter "$ch" 2>>"$LOG_FILE" || true
-    "$bin" -N "$ch" 2>>"$LOG_FILE" || true
+sha256_file() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
+
+manifest_field() { # top-level string field
+    [ -f "$MANIFEST" ] || return 1
+    sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$MANIFEST" | head -n1
 }
 
-chain_ready() { # $1=bin $2=family $3=chain ; flush/create and report failure
-    local bin="$1" fam="$2" ch="$3" err
-    "$bin" -N "$ch" 2>/dev/null || true
-    if err=$("$bin" -F "$ch" 2>&1); then
-        return 0
-    fi
-    case "$err" in
-        *incompatible*)
-            _chain_recreate "$bin" "$fam" "$ch"
-            if "$bin" -F "$ch" 2>>"$LOG_FILE"; then
-                log "CHAIN-OK $fam/$ch: recreated"
-                return 0
-            fi
-            ;;
-    esac
-    log "CHAIN-FAIL $fam/$ch: $err"
+manifest_number_field() { # top-level numeric field
+    [ -f "$MANIFEST" ] || return 1
+    sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p" "$MANIFEST" | head -n1
+}
+
+manifest_set_line() { # set -> its one-line JSON object
+    [ -f "$MANIFEST" ] || return 1
+    local line
+    line=$(grep -F "\"$1\":" "$MANIFEST" 2>/dev/null | head -n1)
+    [ -n "$line" ] || return 1
+    printf '%s\n' "$line"
+}
+
+manifest_set_field() { # set field (string or number)
+    local line; line=$(manifest_set_line "$1") || return 1
+    [ -n "$line" ] || return 1
+    printf '%s\n' "$line" | \
+        sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" | head -n1
+}
+
+manifest_has_v6() {
+    [ -f "$MANIFEST" ] || return 1
+    manifest_set_line "$IN_SET6" >/dev/null 2>&1 && return 0
+    manifest_set_line "$OUT_SET6" >/dev/null 2>&1 && return 0
     return 1
 }
 
-add_rule() { # $1=bin $2=family $3=chain $4=description, rest = iptables args
-    local bin="$1" fam="$2" ch="$3" desc="$4"; shift 4
-    local err
-    if err=$("$bin" -A "$ch" "$@" 2>&1); then
-        return 0
-    fi
-    case "$err" in
-        *incompatible*)
-            _chain_recreate "$bin" "$fam" "$ch"
-            if err=$("$bin" -A "$ch" "$@" 2>&1); then
-                log "RULE-RETRY-OK $desc"
-                return 0
-            fi
-            ;;
-    esac
-    log "RULE-FAIL $desc: $err"
-    return 1
+nets_map_sha() {
+    [ -f "$MANIFEST" ] || return 1
+    sed -n 's/.*"nets_map"[^}]*"sha256"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$MANIFEST" | head -n1
 }
 
-apply_jumps() {
-    local rc=0
-    if ! iptables -C INPUT -j "$IN_CHAIN" 2>/dev/null; then
-        iptables -I INPUT 1 -j "$IN_CHAIN" || { log "JUMP-FAIL INPUT -> $IN_CHAIN"; rc=1; }
-    fi
-    if ! iptables -C OUTPUT -j "$OUT_CHAIN" 2>/dev/null; then
-        iptables -I OUTPUT 1 -j "$OUT_CHAIN" || { log "JUMP-FAIL OUTPUT -> $OUT_CHAIN"; rc=1; }
-    fi
-    if ! iptables -C FORWARD -j "$OUT_CHAIN" 2>/dev/null; then
-        iptables -I FORWARD 1 -j "$OUT_CHAIN" || { log "JUMP-FAIL FORWARD -> $OUT_CHAIN"; rc=1; }
-    fi
-    if have6; then
-        ip6tables -C INPUT -j "$IN_CHAIN" 2>/dev/null || ip6tables -I INPUT 1 -j "$IN_CHAIN" 2>/dev/null || { log "JUMP-FAIL v6 INPUT -> $IN_CHAIN"; rc=1; }
-        ip6tables -C OUTPUT -j "$OUT_CHAIN" 2>/dev/null || ip6tables -I OUTPUT 1 -j "$OUT_CHAIN" 2>/dev/null || { log "JUMP-FAIL v6 OUTPUT -> $OUT_CHAIN"; rc=1; }
-        ip6tables -C FORWARD -j "$OUT_CHAIN" 2>/dev/null || ip6tables -I FORWARD 1 -j "$OUT_CHAIN" 2>/dev/null || { log "JUMP-FAIL v6 FORWARD -> $OUT_CHAIN"; rc=1; }
-    fi
-    return "$rc"
+cache_age_ok() {
+    local created ts now
+    created=$(manifest_field created_at) || return 1
+    [ -n "$created" ] || return 1
+    ts=$(date -u -d "$created" +%s 2>/dev/null) || return 1
+    now=$(date -u +%s 2>/dev/null) || return 1
+    [ $((now - ts)) -le $((CACHE_MAX_AGE_DAYS * 86400)) ]
 }
 
-set_count() { ipset list "$1" 2>/dev/null | grep -c '^[0-9]' || true; }
-
-# Verify the contour is actually usable, not merely "installed". A zero set
-# or a missing iptables jump means the app did nothing even though the
-# installer exited successfully; report that as a hard failure.
-cmd_verify() {
-    local fail=0
-    local st in4 in6 out4 out6
-    st=$(get_state)
-    in4=$(set_count "$IN_SET4"); in6=$(set_count "$IN_SET6")
-    out4=$(set_count "$OUT_SET4"); out6=$(set_count "$OUT_SET6")
-
-    if [ "$st" != "on" ]; then
-        echo "FAIL: state=$st (expected on)" >&2
-        fail=1
-    fi
-    echo "sets: in4=$in4 in6=$in6 out4=$out4 out6=$out6"
-    if [ "$in4" -le 0 ]; then
-        echo "FAIL: $IN_SET4 is empty - C24Be lists were not loaded" >&2
-        fail=1
-    fi
-    if [ "$out4" -le 0 ]; then
-        echo "FAIL: $OUT_SET4 is empty - C24Be lists were not loaded" >&2
-        fail=1
-    fi
-    if ! iptables -C INPUT -j "$IN_CHAIN" 2>/dev/null; then
-        echo "FAIL: missing iptables INPUT jump to $IN_CHAIN" >&2
-        fail=1
-    fi
-    if ! iptables -C OUTPUT -j "$OUT_CHAIN" 2>/dev/null; then
-        echo "FAIL: missing iptables OUTPUT jump to $OUT_CHAIN" >&2
-        fail=1
-    fi
-    if ! iptables -C FORWARD -j "$OUT_CHAIN" 2>/dev/null; then
-        echo "FAIL: missing iptables FORWARD jump to $OUT_CHAIN" >&2
-        fail=1
-    fi
-
-    if block_flag block_in; then
-        if ! iptables -S "$IN_CHAIN" 2>/dev/null | grep -q -- '--match-set'; then
-            echo "FAIL: $IN_CHAIN has no blocking rule" >&2
-            fail=1
-        fi
-    fi
-    if block_flag block_out; then
-        if ! iptables -S "$OUT_CHAIN" 2>/dev/null | grep -q -- '--match-set'; then
-            echo "FAIL: $OUT_CHAIN has no blocking rule" >&2
-            fail=1
-        fi
-    fi
-
-    if have6; then
-        if [ "$in6" -gt 0 ] && ! ip6tables -C INPUT -j "$IN_CHAIN" 2>/dev/null; then
-            echo "FAIL: missing ip6tables INPUT jump to $IN_CHAIN" >&2
-            fail=1
-        fi
-        if [ "$out6" -gt 0 ] && ! ip6tables -C OUTPUT -j "$OUT_CHAIN" 2>/dev/null; then
-            echo "FAIL: missing ip6tables OUTPUT jump to $OUT_CHAIN" >&2
-            fail=1
-        fi
-        if [ "$out6" -gt 0 ] && ! ip6tables -C FORWARD -j "$OUT_CHAIN" 2>/dev/null; then
-            echo "FAIL: missing ip6tables FORWARD jump to $OUT_CHAIN" >&2
-            fail=1
-        fi
-    fi
-
-    if [ "$fail" -eq 0 ]; then
-        echo "OK: RKN block active (in4=$in4 out4=$out4)"
-        return 0
-    fi
-    return 1
-}
-
-remove_jumps() {
-    local rc=0
-    while iptables -C INPUT -j "$IN_CHAIN" 2>/dev/null; do
-        iptables -D INPUT -j "$IN_CHAIN" || { log "JUMP-DEL-FAIL INPUT -> $IN_CHAIN"; rc=1; break; }
+# Manifest пишется последним: temp -> fsync -> rename. Вызывать только после
+# полностью успешного update (все обязательные и настроенные списки + nets.map).
+cache_write() {
+    mkdir -p "$CACHE_DIR" 2>/dev/null || return 1
+    local dump_tmp="$SETS_DUMP.tmp" map_tmp="$CACHE_MAP.tmp" man_tmp="$MANIFEST.tmp"
+    local map_sha="" created last first=1 s fam hs me cnt sha save_names=""
+    for s in $SET_NAMES; do
+        set_exists "$s" && save_names="$save_names $s"
     done
-    while iptables -C OUTPUT -j "$OUT_CHAIN" 2>/dev/null; do
-        iptables -D OUTPUT -j "$OUT_CHAIN" || { log "JUMP-DEL-FAIL OUTPUT -> $OUT_CHAIN"; rc=1; break; }
+    [ -n "$save_names" ] || return 1
+    : > "$dump_tmp" || { rm -f "$dump_tmp"; return 1; }
+    for s in $save_names; do
+        if ! ipset save "$s" >> "$dump_tmp" 2>/dev/null; then
+            rm -f "$dump_tmp"
+            return 1
+        fi
     done
-    while iptables -C FORWARD -j "$OUT_CHAIN" 2>/dev/null; do
-        iptables -D FORWARD -j "$OUT_CHAIN" || { log "JUMP-DEL-FAIL FORWARD -> $OUT_CHAIN"; rc=1; break; }
-    done
-    if have6; then
-        while ip6tables -C INPUT -j "$IN_CHAIN" 2>/dev/null; do
-            ip6tables -D INPUT -j "$IN_CHAIN" || { log "JUMP-DEL-FAIL v6 INPUT -> $IN_CHAIN"; rc=1; break; }
-        done
-        while ip6tables -C OUTPUT -j "$OUT_CHAIN" 2>/dev/null; do
-            ip6tables -D OUTPUT -j "$OUT_CHAIN" || { log "JUMP-DEL-FAIL v6 OUTPUT -> $OUT_CHAIN"; rc=1; break; }
-        done
-        while ip6tables -C FORWARD -j "$OUT_CHAIN" 2>/dev/null; do
-            ip6tables -D FORWARD -j "$OUT_CHAIN" || { log "JUMP-DEL-FAIL v6 FORWARD -> $OUT_CHAIN"; rc=1; break; }
-        done
+    grep -q "^create $IN_SET4 " "$dump_tmp" || { rm -f "$dump_tmp"; return 1; }
+    grep -q "^create $OUT_SET4 " "$dump_tmp" || { rm -f "$dump_tmp"; return 1; }
+
+    if [ -f "$CONF_DIR/nets.map" ]; then
+        cp "$CONF_DIR/nets.map" "$map_tmp" || return 1
+        map_sha=$(sha256_file "$map_tmp")
     fi
-    return "$rc"
+    created=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    last="${RKN_UPDATE_TS:-$(cat "$CONF_DIR/last_update" 2>/dev/null || echo "$created")}"
+
+    {
+        printf '{\n'
+        printf '  "format_version": %s,\n' "$MANIFEST_FORMAT"
+        printf '  "created_at": "%s",\n' "$created"
+        printf '  "last_update": "%s",\n' "$last"
+        printf '  "nets_map": {"sha256": "%s"},\n' "$map_sha"
+        printf '  "sets": {\n'
+        for s in $SET_NAMES; do
+            grep -q "^create $s " "$dump_tmp" || continue
+            fam=$(awk -v s="$s" '$1=="create" && $2==s {for(i=1;i<=NF;i++) if($i=="family") print $(i+1)}' "$dump_tmp" | head -n1)
+            hs=$(awk -v s="$s" '$1=="create" && $2==s {for(i=1;i<=NF;i++) if($i=="hashsize") print $(i+1)}' "$dump_tmp" | head -n1)
+            me=$(awk -v s="$s" '$1=="create" && $2==s {for(i=1;i<=NF;i++) if($i=="maxelem") print $(i+1)}' "$dump_tmp" | head -n1)
+            [ -n "$fam" ] || fam=inet
+            [ -n "$hs" ] || hs=1024
+            [ -n "$me" ] || me=$MAXELEM
+            cnt=$(awk -v s="$s" '$1=="add" && $2==s' "$dump_tmp" | wc -l)
+            sha=$(awk -v s="$s" '$1=="add" && $2==s' "$dump_tmp" | sha256sum | awk '{print $1}')
+            [ "$first" = "1" ] || printf ',\n'
+            first=0
+            printf '    "%s": {"family": "%s", "type": "hash:net", "hashsize": %s, "maxelem": %s, "count": %s, "sha256": "%s"}' \
+                "$s" "$fam" "$hs" "$me" "$cnt" "$sha"
+        done
+        printf '\n  }\n}\n'
+    } > "$man_tmp" || return 1
+
+    grep -q "\"$IN_SET4\"" "$man_tmp" || { rm -f "$dump_tmp" "$man_tmp"; return 1; }
+    sync 2>/dev/null || true
+    mv -f "$dump_tmp" "$SETS_DUMP" || return 1
+    if [ -f "$map_tmp" ]; then mv -f "$map_tmp" "$CACHE_MAP" || return 1; fi
+    mv -f "$man_tmp" "$MANIFEST" || return 1
+    sync 2>/dev/null || true
+    return 0
 }
 
-build_chains() {
-    local log_in="no" log_out="no" blk_in="no" blk_out="no" rc=0
-    log_flag "log_in" && log_in="yes"
-    log_flag "log_out" && log_out="yes"
-    block_flag "block_in" && blk_in="yes"
-    block_flag "block_out" && blk_out="yes"
+# Восстановление одного набора из копии dump. Только `add set CIDR`: строки с
+# timeout/counters/comment/nomatch, невалидные CIDR и /0 отвергаются целиком.
+restore_set_from_dump() { # $1=set $2=dump
+    local set="$1" dump="$2" fam type hs me cnt sha tmpadd n cidr rc=0
+    manifest_set_line "$set" >/dev/null 2>&1 || return 1
+    fam=$(manifest_set_field "$set" family) || return 1
+    type=$(manifest_set_field "$set" type) || return 1
+    hs=$(manifest_set_field "$set" hashsize) || return 1
+    me=$(manifest_set_field "$set" maxelem) || return 1
+    cnt=$(manifest_set_field "$set" count) || return 1
+    sha=$(manifest_set_field "$set" sha256) || return 1
+    [ "$type" = "hash:net" ] || { log "RESTORE-FAIL $set: type=$type"; return 1; }
+    case "$fam" in inet|inet6) ;; *) log "RESTORE-FAIL $set: family=$fam"; return 1 ;; esac
+    case "$hs$me$cnt" in ''|*[!0-9]*) log "RESTORE-FAIL $set: плохие числа"; return 1 ;; esac
+    [ "$hs" -ge 1 ] && [ "$me" -ge 1 ] && [ "$cnt" -ge 1 ] || return 1
 
-    # Правила ссылаются на наборы ipset: если набора нет (контур не установлен
-    # или набор ещё не создан), цепочка остаётся пустой — без мусора в stderr.
-    if chain_ready iptables ip "$IN_CHAIN"; then
-        if ipset list "$IN_SET4" >/dev/null 2>&1; then
-            if [ "$log_in" = "yes" ]; then
-                add_rule iptables ip "$IN_CHAIN" "IN log v4" -m set --match-set "$IN_SET4" src \
-                    -m conntrack --ctstate NEW -m limit --limit 10/min \
-                    -j LOG --log-prefix "RKN_EXTRA_IN " --log-level 4 || rc=1
-            fi
-            # Входящие от РКН-подсетей: тишина (DROP), только новые соединения
-            if [ "$blk_in" = "yes" ]; then
-                add_rule iptables ip "$IN_CHAIN" "IN drop v4" -m set --match-set "$IN_SET4" src \
-                    -m conntrack --ctstate NEW -j DROP || rc=1
-            fi
-        else
-            log "CHAIN-WARN $IN_CHAIN: набор $IN_SET4 отсутствует, цепочка пуста"
-        fi
-    else
-        rc=1
-    fi
-
-    if chain_ready iptables ip "$OUT_CHAIN"; then
-        if ipset list "$OUT_SET4" >/dev/null 2>&1; then
-            if [ "$log_out" = "yes" ]; then
-                add_rule iptables ip "$OUT_CHAIN" "OUT log v4" -p tcp -m set --match-set "$OUT_SET4" dst \
-                    -m limit --limit 10/min -j LOG --log-prefix "RKN_EXTRA_OUT " --log-level 4 || rc=1
-            fi
-            # Исходящие к VK/Max/OK: штатный обрыв как в amnezia-blocker (REJECT)
-            if [ "$blk_out" = "yes" ]; then
-                add_rule iptables ip "$OUT_CHAIN" "OUT reject tcp v4" -p tcp -m set \
-                    --match-set "$OUT_SET4" dst -j REJECT --reject-with tcp-reset || rc=1
-                add_rule iptables ip "$OUT_CHAIN" "OUT reject v4" -m set \
-                    --match-set "$OUT_SET4" dst -j REJECT || rc=1
-            fi
-        else
-            log "CHAIN-WARN $OUT_CHAIN: набор $OUT_SET4 отсутствует, цепочка пуста"
-        fi
-    else
-        rc=1
-    fi
-
-    if have6; then
-        if chain_ready ip6tables ip6 "$IN_CHAIN"; then
-            if ipset list "$IN_SET6" >/dev/null 2>&1; then
-                if [ "$log_in" = "yes" ]; then
-                    add_rule ip6tables ip6 "$IN_CHAIN" "IN log v6" -m set --match-set "$IN_SET6" src \
-                        -m conntrack --ctstate NEW -m limit --limit 10/min \
-                        -j LOG --log-prefix "RKN_EXTRA_IN6 " --log-level 4 || rc=1
-                fi
-                if [ "$blk_in" = "yes" ]; then
-                    add_rule ip6tables ip6 "$IN_CHAIN" "IN drop v6" -m set --match-set "$IN_SET6" src \
-                        -m conntrack --ctstate NEW -j DROP || rc=1
-                fi
-            fi
-        else
-            rc=1
-        fi
-
-        if chain_ready ip6tables ip6 "$OUT_CHAIN"; then
-            if ipset list "$OUT_SET6" >/dev/null 2>&1; then
-                if [ "$log_out" = "yes" ]; then
-                    add_rule ip6tables ip6 "$OUT_CHAIN" "OUT log v6" -p tcp -m set --match-set "$OUT_SET6" dst \
-                        -m limit --limit 10/min -j LOG --log-prefix "RKN_EXTRA_OUT6 " --log-level 4 || rc=1
-                fi
-                if [ "$blk_out" = "yes" ]; then
-                    add_rule ip6tables ip6 "$OUT_CHAIN" "OUT reject tcp v6" -p tcp -m set \
-                        --match-set "$OUT_SET6" dst -j REJECT --reject-with tcp-reset || rc=1
-                    add_rule ip6tables ip6 "$OUT_CHAIN" "OUT reject v6" -m set \
-                        --match-set "$OUT_SET6" dst -j REJECT || rc=1
-                fi
-            fi
-        else
-            rc=1
-        fi
-    fi
-    return "$rc"
-}
-
-# --- commands ----------------------------------------------------------------
-
-cmd_update() {
-    load_config
-    local failed=0
-    swap_list "$URL_IN4" "$IN_SET4" inet || failed=1
-    if have6; then
-        swap_list "$URL_IN6" "$IN_SET6" inet6 || failed=1
-    else
-        log "SKIP $IN_SET6: на хосте нет IPv6"
-    fi
-    swap_list "$URL_OUT4" "$OUT_SET4" inet || failed=1
-    if have6; then
-        swap_list "$URL_OUT6" "$OUT_SET6" inet6 || failed=1
-    else
-        log "SKIP $OUT_SET6: на хосте нет IPv6"
-    fi
-    mkdir -p "$CONF_DIR"
-    build_map "$URL_MAP" "$CONF_DIR/nets.map" || log "MAP-FAIL: старый nets.map сохранён"
-
-    local in4 out4
-    in4=$(set_count "$IN_SET4"); out4=$(set_count "$OUT_SET4")
-    if [ "$in4" -le 0 ] || [ "$out4" -le 0 ]; then
-        log "UPDATE-FAIL: critical sets empty (in4=$in4 out4=$out4)"
-        echo "ERROR: C24Be lists are empty (in4=$in4 out4=$out4). Check the server's access to raw.githubusercontent.com." >&2
+    if ! awk -v s="$set" '$1=="add" && $2==s && NF!=3 {bad=1} END{exit bad?1:0}' "$dump"; then
+        log "RESTORE-FAIL $set: запрещённые опции в dump"
         return 1
     fi
-    if [ "$failed" -eq 0 ]; then
-        date -u +%Y-%m-%dT%H:%M:%SZ > "$CONF_DIR/last_update"
+    tmpadd=$(mktemp) || return 1
+    awk -v s="$set" '$1=="add" && $2==s {print}' "$dump" > "$tmpadd"
+    n=$(wc -l < "$tmpadd")
+    if [ "$n" -ne "$cnt" ]; then
+        log "RESTORE-FAIL $set: count $n != manifest $cnt"
+        rm -f "$tmpadd"; return 1
+    fi
+    if [ "$(sha256_file "$tmpadd")" != "$sha" ]; then
+        log "RESTORE-FAIL $set: sha256 не совпал"
+        rm -f "$tmpadd"; return 1
+    fi
+    while read -r cidr; do
+        [ -n "$cidr" ] || continue
+        if ! valid_cidr "$cidr" "$fam"; then
+            log "RESTORE-FAIL $set: невалидный CIDR '$cidr'"
+            rm -f "$tmpadd"; return 1
+        fi
+    done < <(awk '{print $3}' "$tmpadd")
+
+    if set_exists "$set"; then
+        ipset destroy "${set}_tmp" 2>/dev/null || true
+        if ! ipset create "${set}_tmp" hash:net family "$fam" hashsize "$hs" maxelem "$me" 2>>"$LOG_FILE"; then
+            rm -f "$tmpadd"; return 1
+        fi
+        if ! awk -v d="${set}_tmp" '{print "add " d " " $3}' "$tmpadd" | ipset restore -exist 2>>"$LOG_FILE"; then
+            rc=1
+        elif [ "$(set_count "${set}_tmp")" -ne "$cnt" ]; then
+            log "RESTORE-FAIL $set: temp count != $cnt"
+            rc=1
+        elif ! ipset swap "${set}_tmp" "$set" 2>>"$LOG_FILE"; then
+            log "RESTORE-FAIL $set: swap"
+            rc=1
+        fi
+        ipset destroy "${set}_tmp" 2>/dev/null || true
     else
-        log "UPDATE-WARN: some lists failed, non-empty sets kept, last_update not changed"
+        if ! ipset create "$set" hash:net family "$fam" hashsize "$hs" maxelem "$me" 2>>"$LOG_FILE"; then
+            rm -f "$tmpadd"; return 1
+        fi
+        if ! awk -v d="$set" '{print "add " d " " $3}' "$tmpadd" | ipset restore -exist 2>>"$LOG_FILE"; then
+            rc=1
+        elif [ "$(set_count "$set")" -ne "$cnt" ]; then
+            log "RESTORE-FAIL $set: count != $cnt"
+            rc=1
+        fi
+        if [ "$rc" -ne 0 ]; then ipset destroy "$set" 2>/dev/null || true; fi
+    fi
+    rm -f "$tmpadd"
+    [ "$rc" -eq 0 ] && log "RESTORE-OK $set: $cnt сетей"
+    return "$rc"
+}
+
+RESTORE_V4_OK=0
+RESTORE_V6_OK=0
+
+# Восстановление под уже взятым flock. v4 и v6 независимы: провал v6 не валит v4.
+restore_cache() {
+    RESTORE_V4_OK=0; RESTORE_V6_OK=0
+    [ -f "$MANIFEST" ] || { log "RESTORE-FAIL: нет manifest.json"; return 1; }
+    [ "$(manifest_number_field format_version)" = "$MANIFEST_FORMAT" ] || {
+        log "RESTORE-FAIL: format_version != $MANIFEST_FORMAT"; return 1; }
+    if ! cache_age_ok; then log "RESTORE-FAIL: кэш старше $CACHE_MAX_AGE_DAYS дней"; return 1; fi
+    [ -f "$SETS_DUMP" ] || { log "RESTORE-FAIL: нет sets.dump"; return 1; }
+
+    local dump; dump=$(mktemp) || return 1
+    if ! cp "$SETS_DUMP" "$dump"; then rm -f "$dump"; return 1; fi
+
+    local v4=1 v6=1 v6_manifest=0 s msha csha
+    restore_set_from_dump "$IN_SET4" "$dump" || v4=0
+    restore_set_from_dump "$OUT_SET4" "$dump" || v4=0
+    for s in "$IN_SET6" "$OUT_SET6"; do
+        if manifest_set_line "$s" >/dev/null 2>&1; then
+            v6_manifest=1
+            restore_set_from_dump "$s" "$dump" || v6=0
+        fi
+    done
+    rm -f "$dump"
+
+    # nets.map из кэша — только при совпадении SHA.
+    if [ -f "$CACHE_MAP" ]; then
+        msha=$(nets_map_sha) || msha=""
+        csha=$(sha256_file "$CACHE_MAP")
+        if [ -n "$msha" ] && [ "$msha" = "$csha" ]; then
+            mkdir -p "$CONF_DIR" 2>/dev/null || true
+            cp "$CACHE_MAP" "$CONF_DIR/nets.map.tmp" 2>/dev/null && \
+                mv -f "$CONF_DIR/nets.map.tmp" "$CONF_DIR/nets.map" 2>/dev/null || true
+        else
+            log "RESTORE-WARN: nets.map sha256 не совпал — оставлен прежний"
+        fi
+    fi
+
+    [ "$v4" -eq 1 ] && RESTORE_V4_OK=1
+    [ "$v6" -eq 1 ] && RESTORE_V6_OK=1
+    if [ "$v4" -eq 1 ] && [ ! -f "$CONF_DIR/last_update" ]; then
+        local lu; lu=$(manifest_field last_update 2>/dev/null || true)
+        [ -n "$lu" ] && echo "$lu" > "$CONF_DIR/last_update" 2>/dev/null || true
+    fi
+    # Fail-closed: манифест обещает v6, а восстановить его не удалось.
+    # Старый/ipv4-only манифест без v6 по-прежнему допустим.
+    if [ "$v6_manifest" -eq 1 ] && [ "$v6" -ne 1 ]; then
+        log "RESTORE-FAIL: manifest содержит v6, восстановление v6 неполное"
+        return 1
+    fi
+    [ "$v4" -eq 1 ] || return 1
+    return 0
+}
+# --- chain / jump helpers ----------------------------------------------------
+# iptables-nft refuses to touch a chain that belongs to the legacy backend and
+# says so with "incompatible". Recreate only OUR chains via nft; DOCKER-USER is
+# never flushed, deleted or recreated.
+_chain_recreate() { # $1=iptables|ip6tables $2=ip|ip6 $3=chain
+    local bin="$1" fam="$2" ch="$3"
+    case "$ch" in
+        "$IN_CHAIN"|"$OUT_CHAIN"|"$DOCKER_CHAIN") ;;
+        *) log "CHAIN-RECREATE-REFUSED $fam/$ch: не наша цепочка"; return 1 ;;
+    esac
+    log "CHAIN-RECREATE $fam/$ch: incompatible backend, recreating via nft"
+    nft delete chain "$fam" filter "$ch" 2>>"$LOG_FILE" || true
+    xt "$bin" -N "$ch" 2>>"$LOG_FILE" || true
+}
+
+# restore-бинарь того же backend, что и бинарь правил:
+# iptables -> iptables-restore, iptables-legacy -> iptables-legacy-restore,
+# ip6tables -> ip6tables-restore, ip6tables-legacy -> ip6tables-legacy-restore.
+# Смешивать backend нельзя: nft-restore не увидит legacy-цепочки и наоборот.
+restore_bin() { # $1=bin
+    case "$1" in
+        iptables) echo "iptables-restore" ;;
+        ip6tables) echo "ip6tables-restore" ;;
+        iptables-legacy) echo "iptables-legacy-restore" ;;
+        ip6tables-legacy) echo "ip6tables-legacy-restore" ;;
+        "") echo "" ;;
+        *) echo "$1-restore" ;;
+    esac
+}
+
+# Чужие цепочки (DOCKER-USER, FORWARD, INPUT, DOCKER-*) не трогаем никогда.
+_our_chain() { # $1=chain
+    case "$1" in
+        "$IN_CHAIN"|"$OUT_CHAIN"|"$DOCKER_CHAIN") return 0 ;;
+    esac
+    return 1
+}
+
+# Единственный источник правил: build_chains применяет ровно эти строки, а
+# cmd_verify сравнивает с ними фактический `iptables -S` (без дрейфа).
+chain_rules() { # $1=fam(4|6) $2=chain
+    local fam="$1" chain="$2" set prefix
+    case "$chain" in
+        "$IN_CHAIN")
+            if [ "$fam" = "6" ]; then set="$IN_SET6"; prefix="RKN_EXTRA_IN6"; else set="$IN_SET4"; prefix="RKN_EXTRA_IN"; fi
+            if log_flag log_in; then
+                echo "-A $chain -m set --match-set $set src -m conntrack --ctstate NEW -m limit --limit 10/min -j LOG --log-prefix \"$prefix \""
+            fi
+            if block_flag block_in; then
+                echo "-A $chain -m set --match-set $set src -m conntrack --ctstate NEW -j DROP"
+            fi
+            ;;
+        "$OUT_CHAIN")
+            if [ "$fam" = "6" ]; then set="$OUT_SET6"; prefix="RKN_EXTRA_OUT6"; else set="$OUT_SET4"; prefix="RKN_EXTRA_OUT"; fi
+            if log_flag log_out; then
+                echo "-A $chain -m set --match-set $set dst -m limit --limit 10/min -j LOG --log-prefix \"$prefix \""
+            fi
+            if block_flag block_out; then
+                echo "-A $chain -p tcp -m set --match-set $set dst -j REJECT --reject-with tcp-reset"
+                if [ "$fam" = "6" ]; then
+                    echo "-A $chain -m set --match-set $set dst -j REJECT --reject-with icmp6-port-unreachable"
+                else
+                    echo "-A $chain -m set --match-set $set dst -j REJECT --reject-with icmp-port-unreachable"
+                fi
+            fi
+            ;;
+        "$DOCKER_CHAIN")
+            echo "-A $chain -j $IN_CHAIN"
+            echo "-A $chain -j $OUT_CHAIN"
+            ;;
+    esac
+}
+
+# Ожидаемое содержимое цепочки. Если набор отсутствует, правило ссылалось бы на
+# несуществующий set: цепочка должна остаться пустой (как и в прежнем поведении).
+chain_expected() { # $1=fam $2=chain
+    local fam="$1" chain="$2" set
+    case "$chain" in
+        "$IN_CHAIN")
+            if [ "$fam" = "6" ]; then set="$IN_SET6"; else set="$IN_SET4"; fi ;;
+        "$OUT_CHAIN")
+            if [ "$fam" = "6" ]; then set="$OUT_SET6"; else set="$OUT_SET4"; fi ;;
+        *)
+            chain_rules "$fam" "$chain"; return 0 ;;
+    esac
+    set_exists "$set" && chain_rules "$fam" "$chain"
+    return 0
+}
+
+# Фактическое содержимое цепочки в том же формате, что и chain_rules.
+# rc: 0 — прочитано; 1 — цепочки нет; 2 — цепочка чужого backend;
+#     3 — цепочка не читается (lock/ошибка).
+chain_actual() { # $1=bin $2=chain
+    local bin="$1" chain="$2" out rc
+    out=$(xt_chain_read "$bin" "$chain"); rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    printf '%s\n' "$out" | sed '1{/^-N /d;}'
+}
+
+# Быстрый путь: содержимое уже совпадает — не трогаем цепочку вообще.
+chain_matches() { # $1=bin $2=fam $3=chain
+    local expected actual arc
+    expected=$(chain_expected "$2" "$3")
+    actual=$(chain_actual "$1" "$3"); arc=$?
+    if [ "$arc" -eq 2 ]; then
+        # Чтение отказало (lock): не пересобираем «на всякий случай» —
+        # следующий цикл/verify увидит фактическое состояние.
+        log "CHAIN-READ-FAIL $3 ($1): пересборка отложена"
+        return 0
+    fi
+    [ "$arc" -eq 0 ] || return 1
+    [ "$actual" = "$expected" ]
+}
+
+# Jump'ы, которые нужно применить в ТОЙ ЖЕ транзакции restore, что и цепочки.
+# Заполняется plan_family_jumps, читается apply_chains_atomic и сразу сбрасывается.
+JUMP_TXN=()
+COLD_START_PARTIAL=0
+
+_jump_txn_del() { JUMP_TXN+=("-D $1 -j $2"); }
+_jump_txn_ins() { JUMP_TXN+=("-I $1 1 -j $2"); }
+PLAN_FAM=""
+
+# Часть jump'ов нельзя применить в транзакции (цепочки нет/чужая/не читается):
+# это обязано быть видно в логе и в status, а не молча.
+_mark_partial() { # $1=fam
+    [ -n "${1:-}" ] || return 0
+    mkdir -p "$CONF_DIR" 2>/dev/null || true
+    grep -qx "$1" "$CONF_DIR/cold_start_partial" 2>/dev/null && return 0
+    echo "$1" >> "$CONF_DIR/cold_start_partial" 2>/dev/null || true
+}
+
+# Планирует один jump без мутаций: считает фактические вхождения и решает, что
+# писать в транзакцию. mode=place — ровно один на позиции 1; mode=present —
+# достаточно одного, позицию задаёт владелец цепочки (Docker).
+plan_jump_atomic() { # $1=bin $2=chain $3=target [$4=place|present]
+    local bin="$1" chain="$2" target="$3" mode="${4:-place}" p n i
+    local cst=0
+    _chain_state "$bin" "$chain" || cst=$?
+    if [ "$cst" -ne 0 ]; then
+        log "JUMP-TXN-SKIP $chain -> $target ($bin): цепочки нет/чужая/не читается (rc=$cst)"
+        COLD_START_PARTIAL=1
+        _mark_partial "$PLAN_FAM"
+        return 0
+    fi
+    p=$(jump_positions "$bin" "$chain" "$target") || {
+        log "JUMP-TXN-SKIP $chain -> $target ($bin): состояние не прочитано"
+        COLD_START_PARTIAL=1
+        _mark_partial "$PLAN_FAM"
+        return 0; }
+    p=$(printf '%s' "$p" | tr '\n' ' '); p="${p% }"
+    n=$(printf '%s' "$p" | wc -w)
+    if [ "$mode" = "present" ] && [ "$n" -eq 1 ]; then return 0; fi
+    if [ "$mode" = "place" ] && [ "$n" -eq 1 ] && [ "$p" = "1" ]; then return 0; fi
+    i=0
+    while [ "$i" -lt "$n" ]; do
+        _jump_txn_del "$chain" "$target"
+        i=$((i + 1))
+    done
+    if [ "$mode" = "place" ] || [ "$n" -eq 0 ]; then
+        _jump_txn_ins "$chain" "$target"
     fi
     return 0
 }
 
-cmd_on() {
-    create_set "$IN_SET4" inet
-    if have6; then create_set "$IN_SET6" inet6; fi
-    create_set "$OUT_SET4" inet
-    if have6; then create_set "$OUT_SET6" inet6; fi
+# Все наши jump'ы семейства — в одну транзакцию с цепочками (N1/N3):
+# между «цепочки применены» и «jump'ы вставлены» не должно быть окна.
+plan_family_jumps() { # $1=fam $2=bin
+    local fam="$1" bin="$2" mode cst=0
+    JUMP_TXN=()
+    COLD_START_PARTIAL=0
+    PLAN_FAM="$fam"
+    if [ "$BACKEND_LAYER" = "unsupported" ]; then return 0; fi
+    if [ "$fam" = "6" ]; then mode="$MODE6"; else mode="$MODE4"; fi
+    # Страховка: docker-режим без реально существующей DOCKER-USER даёт jump в
+    # несуществующую цепочку (`Chain 'DOCKER-USER' does not exist`), и v6
+    # остаётся вообще без пути. Если цепочки нет/она не видна этому backend'у —
+    # принудительно штатный fallback FORWARD -> RKN_EXTRA_DOCKER.
+    if [ "$mode" = "docker" ]; then
+        _chain_state "$bin" DOCKER-USER || cst=$?
+        if [ "$cst" -ne 0 ]; then
+            log "JUMP-MODE-FALLBACK $fam: DOCKER-USER не видна ($bin, rc=$cst), прямой jump FORWARD -> $DOCKER_CHAIN"
+            if [ "$fam" = "6" ]; then MODE6="forward"; else MODE4="forward"; fi
+            mode="forward"
+        fi
+    fi
+    plan_jump_atomic "$bin" INPUT "$IN_CHAIN" place
+    plan_jump_atomic "$bin" OUTPUT "$OUT_CHAIN" place
+    if [ "$mode" = "docker" ]; then
+        plan_jump_atomic "$bin" DOCKER-USER "$DOCKER_CHAIN" place
+        plan_jump_atomic "$bin" FORWARD DOCKER-USER present
+    else
+        plan_jump_atomic "$bin" FORWARD "$DOCKER_CHAIN" place
+    fi
+    return 0
+}
 
-    local in4 out4
-    in4=$(set_count "$IN_SET4"); out4=$(set_count "$OUT_SET4")
-    if [ "$in4" -lt 1 ] || [ "$out4" -lt 1 ]; then
-        if ! cmd_update; then
-            set_state off
-            die "cannot enable: C24Be lists are empty; check server access to raw.githubusercontent.com"
+# Применяет НАШИ цепочки одной транзакцией `iptables-restore --noflush`:
+# restore коммитит таблицу целиком, поэтому цепочка не бывает частично собранной
+# (прежний путь -N -> -F -> правила по одному давал окно без правил и краткий
+# fail-open). В файл попадают только наши цепочки, флаг --noflush обязателен:
+# без него restore снёс бы всю таблицу вместе с чужими цепочками.
+# rc: 0 — применено; 1 — restore отказал (ошибка/lock); 2 — restore-бинаря нет
+#     (цепочки не трогаем); 3 — «incompatible»: наши цепочки принадлежат
+#     другому backend.
+RESTORE_JT=()
+
+# Собирает restore-файл: наши цепочки + (опционально) наши jump'ы.
+# Чужие цепочки не флашим, политики не меняем: в файле только -F/-N наших
+# цепочек, их правила и строки -D/-I с нашим target.
+_restore_compose() { # $1=bin $2=fam $3=with_jumps $4=file rest=chains
+    local bin="$1" fam="$2" with_jumps="$3" file="$4" ch line
+    shift 4
+    {
+        echo "*filter"
+        for ch in "$@"; do
+            if xt "$bin" -S "$ch" >/dev/null 2>&1; then
+                echo "-F $ch"
+            else
+                echo "-N $ch"
+            fi
+            chain_expected "$fam" "$ch"
+        done
+        if [ "$with_jumps" -eq 1 ]; then
+            for line in "${RESTORE_JT[@]}"; do
+                echo "$line"
+            done
+        fi
+        echo "COMMIT"
+    } > "$file" 2>>"$LOG_FILE"
+}
+
+apply_chains_atomic() { # $1=fam $2=bin rest=наши цепочки
+    local fam="$1" bin="$2" rbin tmp ch err
+    local -a jt=()
+    shift 2
+    # Jump'ы, спланированные вызывающим, применяются в этой же транзакции.
+    if [ "${#JUMP_TXN[@]}" -gt 0 ]; then
+        jt=("${JUMP_TXN[@]}")
+    fi
+    JUMP_TXN=()
+    RESTORE_JT=()
+    [ "${#jt[@]}" -gt 0 ] && RESTORE_JT=("${jt[@]}")
+    for ch in "$@"; do
+        if ! _our_chain "$ch"; then
+            log "RESTORE-REFUSED $fam/$ch: не наша цепочка"
+            return 1
+        fi
+    done
+    [ "$#" -gt 0 ] || return 1
+    rbin=$(restore_bin "$bin")
+    if [ -z "$rbin" ] || ! command -v "$rbin" >/dev/null 2>&1; then
+        log "RESTORE-UNAVAILABLE $fam: $rbin не найден, цепочки не меняю"
+        if [ "${#jt[@]}" -gt 0 ]; then
+            COLD_START_PARTIAL=1
+            _mark_partial "$fam"
+        fi
+        return 2
+    fi
+    tmp=$(mktemp) || return 2
+    _restore_compose "$bin" "$fam" 1 "$tmp" "$@"
+    if [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        log "RESTORE-FAIL $fam: пустой restore-файл"
+        return 1
+    fi
+    # -w обязателен: без него restore отказывает строкой "line N failed", если
+    # в этот момент другой экземпляр (verify/update) держит xtables lock.
+    if err=$("$rbin" -w "$XT_WAIT" --noflush < "$tmp" 2>&1); then
+        rm -f "$tmp"
+        log "RESTORE-OK $fam: $* одной транзакцией через $rbin"
+        return 0
+    fi
+    case "$err" in
+        *incompatible*)
+            rm -f "$tmp"
+            log "RESTORE-INCOMPATIBLE $fam: $err"
+            return 3 ;;
+        # restore не умеет -I/-D (старая сборка xtables или упрощённая
+        # реализация): jump'ы применим отдельным шагом и честно отметим это.
+        *"unsupported command"*|*"unknown option"*|*"Bad argument"*|*"unrecognized option"*)
+            if [ "${#jt[@]}" -gt 0 ]; then
+                log "RESTORE-JUMP-UNSUPPORTED $fam: $err — jump'ы отдельным шагом"
+                COLD_START_PARTIAL=1
+                _mark_partial "$fam"
+                _restore_compose "$bin" "$fam" 0 "$tmp" "$@"
+                if err=$("$rbin" -w "$XT_WAIT" --noflush < "$tmp" 2>&1); then
+                    rm -f "$tmp"
+                    log "RESTORE-OK $fam: цепочки применены без jump'ов (jump'ы отдельно)"
+                    return 0
+                fi
+            fi
+            ;;
+    esac
+    rm -f "$tmp"
+    log "RESTORE-FAIL $fam ($rbin): $err"
+    return 1
+}
+
+build_family_chains() { # $1=fam $2=bin
+    local fam="$1" bin="$2" nftfam set ch rc=0 need=0 arc=0
+    local -a targets=()
+    if [ "$fam" = "6" ]; then nftfam=ip6; set="$IN_SET6"; else nftfam=ip; set="$IN_SET4"; fi
+    if ! set_exists "$set"; then
+        log "CHAIN-WARN $IN_CHAIN: набор $set отсутствует, цепочка пуста"
+    fi
+    if [ "$fam" = "6" ]; then set="$OUT_SET6"; else set="$OUT_SET4"; fi
+    if ! set_exists "$set"; then
+        log "CHAIN-WARN $OUT_CHAIN: набор $set отсутствует, цепочка пуста"
+    fi
+
+    targets=("$IN_CHAIN" "$OUT_CHAIN")
+    # Dispatcher нужен только когда docker-forward реально проходит через нас.
+    if [ "$BACKEND_LAYER" != "unsupported" ]; then
+        targets+=("$DOCKER_CHAIN")
+    fi
+
+    # Идемпотентный ensure: если всё уже на месте, -F/restore не нужны вовсе.
+    for ch in "${targets[@]}"; do
+        if ! chain_matches "$bin" "$fam" "$ch"; then need=1; break; fi
+    done
+    if [ "$need" -eq 0 ]; then
+        log "CHAIN-CURRENT $fam: содержимое совпадает с ожидаемым, пересборка не нужна"
+        return 0
+    fi
+
+    # Холодный старт/пересборка: jump'ы едут в той же транзакции, что и правила,
+    # иначе между «цепочки есть» и «jump'ы вставлены» контур не фильтрует.
+    plan_family_jumps "$fam" "$bin"
+    apply_chains_atomic "$fam" "$bin" "${targets[@]}"; arc=$?
+    if [ "$arc" -eq 0 ]; then
+        if [ "$COLD_START_PARTIAL" -eq 1 ]; then
+            _mark_partial "$fam"
+            log "COLD-START-PARTIAL $fam: часть jump'ов применится отдельным шагом"
+        fi
+        return 0
+    fi
+
+    if [ "$arc" -eq 3 ]; then
+        # Наши цепочки созданы другим backend'ом («is incompatible»). Пересоздаём
+        # ТОЛЬКО наши цепочки через nft и повторяем ту же транзакцию: без -F и
+        # без поштучных -A, окна «пустая цепочка» не возникает.
+        log "CHAIN-RECREATE-ALL $fam: наши цепочки в другом backend, пересоздаю"
+        for ch in "${targets[@]}"; do
+            _chain_recreate "$bin" "$nftfam" "$ch" || true
+        done
+        plan_family_jumps "$fam" "$bin"
+        apply_chains_atomic "$fam" "$bin" "${targets[@]}"; arc=$?
+        if [ "$arc" -eq 0 ]; then
+            log "CHAIN-RECREATE-OK $fam: цепочки пересозданы и применены одной транзакцией"
+            return 0
         fi
     fi
 
-    if ! build_chains; then
-        set_state off
-        die "cannot enable: failed to rebuild iptables chains (see $LOG_FILE)"
-    fi
-    if ! apply_jumps; then
-        set_state off
-        die "cannot enable: failed to install iptables jumps"
-    fi
-    set_state on
-    if ! cmd_verify; then
-        set_state off
-        die "cannot enable: verification failed (lists or iptables rules are not active)"
-    fi
-    log "ON"
-    echo "rkn-extra-block: ON"
-    cmd_status_short
+    # Fail-closed: пошагового пути (-F + -A по одному) больше нет — он давал окно
+    # без правил. Не тронутые цепочки остаются как были, вызывающий увидит ошибку.
+    log "CHAIN-APPLY-FAIL $fam (rc=$arc): цепочки не меняю (fail-closed, без flush)"
+    return 1
 }
 
-cmd_off() {
-    if ! remove_jumps; then
-        log "OFF-FAIL: some iptables jumps could not be removed"
-        echo "ERROR: could not remove all iptables jumps" >&2
-        return 1
+build_chains() {
+    local rc=0
+    rm -f "$CONF_DIR/cold_start_partial" 2>/dev/null || true
+    build_family_chains 4 "$IPT4" || rc=1
+    if have6 && command -v "$IPT6" >/dev/null 2>&1; then
+        build_family_chains 6 "$IPT6" || rc=1
     fi
-    set_state off
-    if iptables -C INPUT -j "$IN_CHAIN" 2>/dev/null \
-            || iptables -C OUTPUT -j "$OUT_CHAIN" 2>/dev/null \
-            || iptables -C FORWARD -j "$OUT_CHAIN" 2>/dev/null; then
-        log "OFF-FAIL: iptables jumps are still present"
-        echo "ERROR: could not remove all iptables jumps" >&2
-        return 1
-    fi
-    log "OFF"
-    echo "rkn-extra-block: OFF (наборы ipset сохранены, повторное включение мгновенное)"
+    return "$rc"
 }
 
-cmd_status() {
-    local st; st=$(get_state)
-    local in4 in6 out4 out6
+# Номера правил, где есть `-j <target>`. Отказ чтения (-S не смог) — это НЕ
+# «правил нет»: раньше пустой вывод на ошибке xtables lock принимался за
+# отсутствие jump, и ensure вставлял второй `FORWARD -> DOCKER-USER`.
+# Номера правил, где есть `-j <target>`.
+# rc: 0 — прочитано (цепочки нет = пусто), 2 — цепочка чужого backend,
+#     3 — отказ чтения (lock/permission). Пустой вывод на ошибке lock раньше
+#     принимался за «jump отсутствует» и приводил к вставке второго jump.
+jump_positions() { # $1=bin $2=chain $3=target
+    local bin="$1" chain="$2" target="$3" out rc
+    out=$(xt_chain_read "$bin" "$chain"); rc=$?
+    [ "$rc" -eq 1 ] && return 0
+    [ "$rc" -ne 0 ] && return "$rc"
+    printf '%s\n' "$out" | awk -v t="$target" '
+        NR == 1 && /^-N / { next }
+        /^-P / { next }
+        { n++; if ($0 ~ ("-j " t "$")) print n }'
+}
+
+# Идемпотентная топология: ровно один jump на позиции 1.
+#   * уже есть (в т.ч. добавленный Docker) — второй не вставляем (перед вставкой
+#     дополнительная точная проверка -C: закрывает гонку «вставили между чтением
+#     и записью»);
+#   * дубликаты схлопываем в один;
+#   * потерян — восстанавливаем ровно один.
+# Каждая итерация перечитывает фактическое состояние, поэтому результат не
+# зависит от того, кто ещё правил цепочку; отказ чтения — ошибка, а не «пусто».
+# Позиции jump'а для топологии: пусто = jump'ов нет. Отказ чтения и «чужая
+# цепочка в другом backend» — не повод менять topology: возвращаем ошибку.
+_jump_positions_or_log() { # $1=bin $2=chain $3=target
+    local bin="$1" chain="$2" target="$3" pos rc
+    pos=$(jump_positions "$bin" "$chain" "$target"); rc=$?
+    case "$rc" in
+        0) printf '%s' "$pos"; return 0 ;;
+        2) log "JUMP-FOREIGN-BACKEND $chain -> $target ($bin): цепочка принадлежит другому backend"
+           return 1 ;;
+    esac
+    log "JUMP-READ-FAIL $chain -> $target ($bin): цепочка не прочитана, topology не меняю"
+    return 1
+}
+
+ensure_jump() { # $1=bin $2=chain $3=target
+    local bin="$1" chain="$2" target="$3" pos last n tries=0
+    while :; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 6 ]; then
+            log "JUMP-UNSTABLE $chain -> $target: не удалось свести к одному jump"
+            return 1
+        fi
+        if ! pos=$(_jump_positions_or_log "$bin" "$chain" "$target"); then
+            return 1
+        fi
+        pos=$(printf '%s' "$pos" | tr '\n' ' ')
+        pos="${pos% }"
+        n=$(printf '%s' "$pos" | wc -w)
+        if [ "$n" -eq 0 ]; then
+            if xt "$bin" -C "$chain" -j "$target" >/dev/null 2>&1; then
+                log "JUMP-ADOPT $chain -> $target: jump уже есть, второй не добавляю"
+                return 0
+            fi
+            xt "$bin" -I "$chain" 1 -j "$target" 2>>"$LOG_FILE" || {
+                log "JUMP-FAIL $chain -> $target"; return 1; }
+            continue
+        fi
+        if [ "$n" -gt 1 ]; then
+            last=$(printf '%s' "$pos" | awk '{print $NF}')
+            xt "$bin" -D "$chain" "$last" 2>>"$LOG_FILE" || {
+                log "JUMP-DEDUP-FAIL $chain -> $target #$last"; return 1; }
+            continue
+        fi
+        if [ "$pos" != "1" ]; then
+            xt "$bin" -I "$chain" 1 -j "$target" 2>>"$LOG_FILE" || {
+                log "JUMP-FAIL $chain -> $target"; return 1; }
+            xt "$bin" -D "$chain" "$((pos + 1))" 2>>"$LOG_FILE" || {
+                log "JUMP-MOVE-FAIL $chain -> $target"; return 1; }
+            continue
+        fi
+        return 0
+    done
+}
+
+# Jump во внешнюю, docker-owned цепочку (FORWARD -> DOCKER-USER): нужен ровно
+# один, позицию задаёт Docker — мы её не переставляем и второй не добавляем.
+ensure_jump_present() { # $1=bin $2=chain $3=target
+    local bin="$1" chain="$2" target="$3" pos last n tries=0
+    while :; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 6 ]; then
+            log "JUMP-UNSTABLE $chain -> $target: не удалось свести к одному jump"
+            return 1
+        fi
+        if ! pos=$(_jump_positions_or_log "$bin" "$chain" "$target"); then
+            return 1
+        fi
+        pos=$(printf '%s' "$pos" | tr '\n' ' ')
+        pos="${pos% }"
+        n=$(printf '%s' "$pos" | wc -w)
+        if [ "$n" -eq 0 ]; then
+            if xt "$bin" -C "$chain" -j "$target" >/dev/null 2>&1; then
+                log "JUMP-ADOPT $chain -> $target: jump уже есть, второй не добавляю"
+                return 0
+            fi
+            xt "$bin" -I "$chain" 1 -j "$target" 2>>"$LOG_FILE" || {
+                log "JUMP-FAIL $chain -> $target"; return 1; }
+            continue
+        fi
+        if [ "$n" -gt 1 ]; then
+            last=$(printf '%s' "$pos" | awk '{print $NF}')
+            xt "$bin" -D "$chain" "$last" 2>>"$LOG_FILE" || {
+                log "JUMP-DEDUP-FAIL $chain -> $target #$last"; return 1; }
+            continue
+        fi
+        return 0
+    done
+}
+
+remove_targets() { # $1=bin $2=chain rest=targets
+    local bin="$1" chain="$2" t pos last rc=0 arc=0
+    shift 2
+    for t in "$@"; do
+        while :; do
+            pos=$(jump_positions "$bin" "$chain" "$t"); arc=$?
+            if [ "$arc" -eq 2 ]; then
+                # цепочка живёт в другом backend: снимает владелец цепочки,
+                # для off/uninstall это не ошибка
+                log "JUMP-FOREIGN-BACKEND $chain -> $t ($bin): снимает владелец backend"
+                break
+            fi
+            if [ "$arc" -ne 0 ]; then
+                log "JUMP-READ-FAIL $chain -> $t ($bin): цепочка не прочитана"
+                rc=1; break
+            fi
+            pos=$(printf '%s' "$pos" | tr '\n' ' ')
+            pos="${pos% }"
+            [ -n "$pos" ] || break
+            last=$(printf '%s' "$pos" | awk '{print $NF}')
+            xt "$bin" -D "$chain" "$last" 2>>"$LOG_FILE" || {
+                log "JUMP-DEL-FAIL $chain -> $t"; rc=1; break; }
+        done
+    done
+    return "$rc"
+}
+
+# Прямые прыжки в FORWARD не нужны: в docker-режиме единственный путь —
+# FORWARD -> DOCKER-USER -> RKN_EXTRA_DOCKER, в fallback — FORWARD -> RKN_EXTRA_DOCKER.
+# В docker-режиме убираем и наш диспетчер из FORWARD: иначе пакет проходит наш
+# контур дважды (лишние LOG/REJECT-срабатывания и «второй» jump).
+remove_direct_forward_jumps() { # $1=bin [$2=docker]
+    remove_targets "$1" FORWARD "$IN_CHAIN" "$OUT_CHAIN" || return 1
+    if [ "${2:-}" = "docker" ]; then
+        remove_targets "$1" FORWARD "$DOCKER_CHAIN" || return 1
+    fi
+    return 0
+}
+
+# Все доступные фронтенды семейства: выбранный первым, затем второй.
+# Простой перебор, без создания параллельной DOCKER-USER.
+_ipt_bins_family() { # 4|6
+    local fam="$1" sel other b
+    if [ "$fam" = "6" ]; then
+        sel="$IPT6"
+        [ "$sel" = "ip6tables-legacy" ] && other=ip6tables || other=ip6tables-legacy
+    else
+        sel="$IPT4"
+        [ "$sel" = "iptables-legacy" ] && other=iptables || other=iptables-legacy
+    fi
+    for b in "$sel" "$other"; do
+        [ -n "$b" ] || continue
+        command -v "$b" >/dev/null 2>&1 && echo "$b"
+    done
+}
+
+all_ipt_bins() { _ipt_bins_family 4; _ipt_bins_family 6; }
+
+# Снимаем свои jump из ВСЕХ доступных фронтендов: старые правила в другом
+# backend иначе остаются живыми, хотя off/uninstall сообщает об успехе.
+remove_all_jumps() {
+    local rc=0 b
+    for b in $(_ipt_bins_family 4); do
+        remove_targets "$b" INPUT "$IN_CHAIN" || rc=1
+        remove_targets "$b" OUTPUT "$OUT_CHAIN" || rc=1
+        remove_targets "$b" FORWARD "$DOCKER_CHAIN" "$IN_CHAIN" "$OUT_CHAIN" || rc=1
+        remove_targets "$b" DOCKER-USER "$DOCKER_CHAIN" || rc=1
+    done
+    for b in $(_ipt_bins_family 6); do
+        remove_targets "$b" INPUT "$IN_CHAIN" || rc=1
+        remove_targets "$b" OUTPUT "$OUT_CHAIN" || rc=1
+        remove_targets "$b" FORWARD "$DOCKER_CHAIN" "$IN_CHAIN" "$OUT_CHAIN" || rc=1
+        remove_targets "$b" DOCKER-USER "$DOCKER_CHAIN" || rc=1
+    done
+    return "$rc"
+}
+
+verify_clean() {
+    local rc=0 b c t p arc=0
+    for b in $(all_ipt_bins); do
+        for c in INPUT OUTPUT FORWARD DOCKER-USER; do
+            for t in "$IN_CHAIN" "$OUT_CHAIN" "$DOCKER_CHAIN"; do
+                p=$(jump_positions "$b" "$c" "$t"); arc=$?
+                if [ "$arc" -eq 2 ]; then
+                    # цепочка чужого backend: снимает владелец, не наш FAIL
+                    log "CLEAN-SKIP $b $c ($t): цепочка принадлежит другому backend"
+                    continue
+                fi
+                if [ "$arc" -ne 0 ]; then
+                    echo "FAIL: cannot read $b $c ($t)" >&2
+                    rc=1
+                    continue
+                fi
+                if [ -n "$p" ]; then
+                    echo "FAIL: stale jump $b $c -> $t" >&2
+                    rc=1
+                fi
+            done
+        done
+    done
+    return "$rc"
+}
+
+# Stale jump из прежнего iptables-контура при нативном nft: ищем во всех
+# фронтендах, но ничего не удаляем (DOCKER-USER при unsupported не трогаем).
+stale_docker_jumps() {
+    local b c t p
+    for b in $(all_ipt_bins); do
+        for c in FORWARD DOCKER-USER; do
+            for t in "$DOCKER_CHAIN" "$IN_CHAIN" "$OUT_CHAIN"; do
+                p=$(jump_positions "$b" "$c" "$t") || continue
+                if [ -n "$p" ]; then
+                    echo "$b $c $t"; return 0
+                fi
+            done
+        done
+    done
+    return 1
+}
+
+apply_topology() { # [$1=--no-build] вызывающий уже собрал цепочки
+    local rc=0 skip_build=0
+    [ "${1:-}" = "--no-build" ] && skip_build=1
+    if ! detect_backend; then
+        log "TOPOLOGY-FAIL: backend $BACKEND_ERROR"
+        return 1
+    fi
+    if [ "$skip_build" -eq 0 ]; then
+        build_chains || rc=1
+    fi
+
+    if [ "$BACKEND_LAYER" = "unsupported" ]; then
+        # Host-only: DOCKER-USER/FORWARD не ведём, но прежние наши jump'ы
+        # (fallback → unsupported) обязаны исчезнуть, иначе stale_jump навсегда.
+        remove_all_jumps || rc=1
+        ensure_jump "$IPT4" INPUT "$IN_CHAIN" || rc=1
+        ensure_jump "$IPT4" OUTPUT "$OUT_CHAIN" || rc=1
+        if have6 && command -v "$IPT6" >/dev/null 2>&1; then
+            ensure_jump "$IPT6" INPUT "$IN_CHAIN" || rc=1
+            ensure_jump "$IPT6" OUTPUT "$OUT_CHAIN" || rc=1
+        fi
+        return "$rc"
+    fi
+
+    ensure_jump "$IPT4" INPUT "$IN_CHAIN" || rc=1
+    ensure_jump "$IPT4" OUTPUT "$OUT_CHAIN" || rc=1
+    if [ "$MODE4" = "docker" ]; then
+        ensure_jump_present "$IPT4" FORWARD DOCKER-USER || rc=1
+        ensure_jump "$IPT4" DOCKER-USER "$DOCKER_CHAIN" || rc=1
+    else
+        ensure_jump "$IPT4" FORWARD "$DOCKER_CHAIN" || rc=1
+    fi
+    remove_direct_forward_jumps "$IPT4" "$MODE4" || rc=1
+
+    if have6 && command -v "$IPT6" >/dev/null 2>&1; then
+        ensure_jump "$IPT6" INPUT "$IN_CHAIN" || rc=1
+        ensure_jump "$IPT6" OUTPUT "$OUT_CHAIN" || rc=1
+        if [ "$MODE6" = "docker" ]; then
+            ensure_jump_present "$IPT6" FORWARD DOCKER-USER || rc=1
+            ensure_jump "$IPT6" DOCKER-USER "$DOCKER_CHAIN" || rc=1
+        else
+            ensure_jump "$IPT6" FORWARD "$DOCKER_CHAIN" || rc=1
+        fi
+        remove_direct_forward_jumps "$IPT6" "$MODE6" || rc=1
+    fi
+    return "$rc"
+}
+
+# --- strict verify -----------------------------------------------------------
+# health: ok | health: failed | health: idle. FAIL: missing iptables/ip6tables jump, empty set.
+verify_chain_exact() { # bin fam chain
+    local bin="$1" fam="$2" chain="$3" expected actual arc
+    expected=$(chain_expected "$fam" "$chain")
+    actual=$(chain_actual "$bin" "$chain"); arc=$?
+    if [ "$arc" -eq 2 ]; then
+        echo "FAIL: chain $chain cannot be read ($bin): xtables -S failed" >&2
+        return 1
+    fi
+    if [ "$arc" -ne 0 ]; then
+        echo "FAIL: chain $chain missing ($bin)" >&2
+        return 1
+    fi
+    if [ "$actual" != "$expected" ]; then
+        echo "FAIL: chain $chain rules differ from expected ($bin)" >&2
+        diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
+verify_family_rules() { # fam bin
+    local fam="$1" bin="$2" rc=0
+    verify_chain_exact "$bin" "$fam" "$IN_CHAIN" || rc=1
+    verify_chain_exact "$bin" "$fam" "$OUT_CHAIN" || rc=1
+    if [ "$BACKEND_LAYER" != "unsupported" ]; then
+        verify_chain_exact "$bin" "$fam" "$DOCKER_CHAIN" || rc=1
+    fi
+    return "$rc"
+}
+
+# Чтение позиций jump'а. Отказ `-S` — это FAIL проверки, а не «правил нет»:
+# иначе lock-ошибка превращалась в «jump отсутствует» и (в ensure) во второй jump.
+# Позиции jump'а для verify. rc: 0 — прочитано (цепочки нет = пусто),
+# 2 — цепочка чужого backend, 3 — отказ чтения.
+_jump_read() { # bin chain target label -> позиции через пробел
+    local p rc=0
+    p=$(jump_positions "$1" "$2" "$3"); rc=$?
+    case "$rc" in
+        0) ;;
+        2) return 2 ;;
+        *) echo "FAIL: $4 jump cannot be read (xtables -S failed)" >&2
+           return 3 ;;
+    esac
+    p=$(printf '%s' "$p" | tr '\n' ' ')
+    printf '%s' "${p% }"
+    return 0
+}
+
+# Наш jump: ровно одно вхождение и оно первое.
+_jump_is_one() { # bin chain target label
+    local p rc
+    p=$(_jump_read "$1" "$2" "$3" "$4"); rc=$?
+    [ "$rc" -eq 3 ] && return 1
+    if [ "$rc" -eq 2 ]; then
+        echo "FAIL: $4 chain belongs to another backend ($1), jump не виден" >&2
+        return 1
+    fi
+    case "$p" in
+        "")  echo "FAIL: $4 jump missing (expected exactly 1)" >&2; return 1 ;;
+        1)   return 0 ;;
+        *" "*) echo "FAIL: duplicate $4 jumps at $p (expected exactly 1)" >&2; return 1 ;;
+        *)   echo "FAIL: $4 jump positions: $p (expected 1)" >&2; return 1 ;;
+    esac
+}
+
+# Jump во внешнюю цепочку (FORWARD -> DOCKER-USER принадлежит Docker): он должен
+# присутствовать и быть один; позицию задаёт Docker, наша её не переставляет.
+_jump_present_once() { # bin chain target label
+    local p rc
+    p=$(_jump_read "$1" "$2" "$3" "$4"); rc=$?
+    [ "$rc" -eq 3 ] && return 1
+    if [ "$rc" -eq 2 ]; then
+        echo "FAIL: $4 chain belongs to another backend ($1), jump не виден" >&2
+        return 1
+    fi
+    case "$p" in
+        "")  echo "FAIL: $4 jump missing (docker-owned jump must be present)" >&2; return 1 ;;
+        *" "*) echo "FAIL: duplicate $4 jumps at $p (expected exactly 1)" >&2; return 1 ;;
+        *)   return 0 ;;
+    esac
+}
+
+_jump_is_none() { # bin chain target label
+    local p rc
+    p=$(_jump_read "$1" "$2" "$3" "$4"); rc=$?
+    [ "$rc" -eq 3 ] && return 1
+    # Цепочка другого backend: в этом backend'е jump'а нет — требование выполнено.
+    [ "$rc" -eq 2 ] && return 0
+    if [ -n "$p" ]; then
+        echo "FAIL: $4 jump must be absent (found at $p)" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Второй реальный backend семейства (не тот же файл) или пусто.
+_other_family_bin() { # $1=fam $2=selected
+    local fam="$1" sel="$2" first second cand
+    if [ "$fam" = "6" ]; then first=ip6tables; second=ip6tables-legacy
+    else first=iptables; second=iptables-legacy; fi
+    if [ "$sel" = "$first" ]; then cand="$second"; else cand="$first"; fi
+    command -v "$cand" >/dev/null 2>&1 || return 0
+    [ "$(_real_bin "$cand")" = "$(_real_bin "$sel")" ] && return 0
+    printf '%s' "$cand"
+}
+
+# Jump в выбранном backend'е есть; если он же виден во втором реальном
+# backend'е — это dual_backend_jump: сигнал для оператора, не FAIL (пакеты идут
+# через выбранный backend).
+_note_dual_backend() { # $1=bin $2=fam $3=chain $4=target
+    local bin="$1" fam="$2" chain="$3" target="$4" other p
+    other=$(_other_family_bin "$fam" "$bin")
+    [ -n "$other" ] || return 0
+    p=$(jump_positions "$other" "$chain" "$target") || return 0
+    [ -n "$p" ] || return 0
+    log "WARN dual_backend_jump $other $chain -> $target (позиции: $(printf '%s' "$p" | tr '\n' ','))"
+    echo "WARN: dual_backend_jump $other $chain -> $target" >&2
+    return 0
+}
+
+verify_topology() { # bin fam
+    local bin="$1" fam="$2" rc=0 mode t
+    _jump_is_one "$bin" INPUT "$IN_CHAIN" "$bin INPUT -> $IN_CHAIN" || rc=1
+    _jump_is_one "$bin" OUTPUT "$OUT_CHAIN" "$bin OUTPUT -> $OUT_CHAIN" || rc=1
+
+    if [ "$BACKEND_LAYER" = "unsupported" ]; then
+        return "$rc"
+    fi
+
+    if [ "$fam" = "6" ]; then mode="$MODE6"; else mode="$MODE4"; fi
+    if [ "$mode" = "docker" ]; then
+        _jump_present_once "$bin" FORWARD DOCKER-USER "$bin FORWARD -> DOCKER-USER" || rc=1
+        _jump_is_one "$bin" DOCKER-USER "$DOCKER_CHAIN" "$bin DOCKER-USER -> $DOCKER_CHAIN" || rc=1
+        _jump_is_none "$bin" FORWARD "$DOCKER_CHAIN" "$bin FORWARD -> $DOCKER_CHAIN" || rc=1
+        _note_dual_backend "$bin" "$fam" DOCKER-USER "$DOCKER_CHAIN"
+    else
+        _jump_is_one "$bin" FORWARD "$DOCKER_CHAIN" "$bin FORWARD -> $DOCKER_CHAIN" || rc=1
+        _jump_is_none "$bin" FORWARD DOCKER-USER "$bin FORWARD -> DOCKER-USER" || rc=1
+        _note_dual_backend "$bin" "$fam" FORWARD "$DOCKER_CHAIN"
+    fi
+    for t in "$IN_CHAIN" "$OUT_CHAIN"; do
+        _jump_is_none "$bin" FORWARD "$t" "$bin FORWARD -> $t" || rc=1
+    done
+    return "$rc"
+}
+
+# Живые проверки правил и топологии (только чтение). Всё содержимое — в stdout/stderr,
+# чтобы cmd_verify мог показать его только после последней попытки.
+_verify_live_rules() { # $1=in6 $2=out6
+    local in6="$1" out6="$2" rc=0
+    verify_family_rules 4 "$IPT4" || rc=1
+    if have6 && command -v "$IPT6" >/dev/null 2>&1 && [ "$in6" -gt 0 ] && [ "$out6" -gt 0 ]; then
+        verify_family_rules 6 "$IPT6" || rc=1
+    fi
+    verify_topology "$IPT4" 4 || rc=1
+    if have6 && command -v "$IPT6" >/dev/null 2>&1 && [ "$in6" -gt 0 ] && [ "$out6" -gt 0 ]; then
+        verify_topology "$IPT6" 6 || rc=1
+    fi
+    return "$rc"
+}
+
+cmd_verify() {
+    local fail=0 st bi bo idle in4 in6 out4 out6 vout attempt delay
+    st=$(get_state)
+    bi=$(flag_val block_in); bo=$(flag_val block_out)
+    idle=0
+    [ "$bi" = "off" ] && [ "$bo" = "off" ] && idle=1
+
+    if ! detect_backend; then
+        echo "FAIL: backend_$BACKEND_ERROR" >&2
+        return 1
+    fi
+
+    if [ "$st" = "off" ]; then
+        if [ "$BACKEND_LAYER" = "unsupported" ] && stale_docker_jumps >/dev/null 2>&1; then
+            echo "FAIL: docker_nft_backend_stale_jump" >&2
+            return 1
+        fi
+        verify_clean || return 1
+        echo "OK: state=off, RKN jumps are clean"
+        return 0
+    fi
+    if [ "$st" != "on" ]; then
+        echo "FAIL: state=$st (expected on|off)" >&2
+        fail=1
+    fi
+
     in4=$(set_count "$IN_SET4"); in6=$(set_count "$IN_SET6")
     out4=$(set_count "$OUT_SET4"); out6=$(set_count "$OUT_SET6")
+    if [ "$in4" -le 0 ]; then echo "FAIL: $IN_SET4 is empty" >&2; fail=1; fi
+    if [ "$out4" -le 0 ]; then echo "FAIL: $OUT_SET4 is empty" >&2; fail=1; fi
+    # IPv6 на хосте есть, а v6-наборы пусты: НЕ блокируем v4 и не валим on —
+    # v4-контур применяется и работает. Но и «здоровым» это не считается:
+    # явный WARN, last_error с причиной и health: failed в status.
+    if have6 && { [ "$in6" -le 0 ] || [ "$out6" -le 0 ]; }; then
+        echo "WARN: v6 sets are empty while IPv6 is present (have6): v6 traffic is not filtered" >&2
+        set_last_error "v6 sets empty, lists update required (IPv6 present, v6 traffic is not filtered)"
+    fi
+
+    # Допуск на пересборку: контур применяет цепочки атомарно, но чужой reconcile
+    # (другой экземпляр, ensure-таймер) может идти прямо сейчас. Расхождение
+    # перепроверяем до 3 раз с паузой 1 с (RKN_VERIFY_DELAY=0 отключает паузу),
+    # и только потом отдаём FAIL с конкретной цепочкой и расхождением строк.
+    delay="${RKN_VERIFY_DELAY:-1}"
+    attempt=1
+    while :; do
+        if vout=$(_verify_live_rules "$in6" "$out6" 2>&1); then
+            # WARN (например, dual_backend_jump) не скрываем и при успехе.
+            if [ -n "$vout" ]; then
+                printf '%s\n' "$vout" | grep '^WARN' >&2 || true
+            fi
+            break
+        fi
+        if [ "$attempt" -ge 3 ]; then
+            printf '%s\n' "$vout" >&2
+            fail=1
+            break
+        fi
+        log "VERIFY-RETRY $attempt/3: цепочки пересобираются, повтор сравнения через ${delay}s"
+        case "$delay" in
+            ''|*[!0-9]*) sleep 1 ;;
+            *) [ "$delay" -eq 0 ] || sleep "$delay" ;;
+        esac
+        attempt=$((attempt+1))
+    done
+
+    if ipset list -n 2>/dev/null | grep -q '^rkn_allow'; then
+        echo "FAIL: stale rkn_allow* ipset sets" >&2; fail=1
+    fi
+    for b in $(all_ipt_bins); do
+        if xt "$b" -S 2>/dev/null | grep -q 'rkn_allow'; then
+            echo "FAIL: stale rkn_allow* rules in $b" >&2
+            fail=1
+        fi
+    done
+
+    if [ "$BACKEND_LAYER" = "unsupported" ]; then
+        if stale_docker_jumps >/dev/null 2>&1; then
+            echo "FAIL: docker_nft_backend_stale_jump" >&2
+            fail=1
+        fi
+        if [ "${RKN_DOCKER_ENFORCEMENT:-auto}" != "disabled" ]; then
+            echo "FAIL: docker_nft_backend_unsupported (set RKN_DOCKER_ENFORCEMENT=disabled for host-only)" >&2
+            fail=1
+        else
+            echo "WARN: docker_nft_backend_unsupported, host-only mode allowed by config" >&2
+        fi
+    fi
+
+    if [ "$fail" -eq 0 ]; then
+        if [ "$idle" -eq 1 ]; then
+            echo "OK: RKN block idle (block_in/block_out off, topology intact)"
+        else
+            echo "OK: RKN block active (in4=$in4 out4=$out4)"
+        fi
+        return 0
+    fi
+    return 1
+}
+# --- status ------------------------------------------------------------------
+cmd_status() {
+    local st bi bo in4 in6 out4 out6 fw lists tele denf mode ustatus health
+    load_config 2>/dev/null || true
+    st=$(get_state)
+    bi=$(flag_val block_in); bo=$(flag_val block_out)
+    in4=$(set_count "$IN_SET4"); in6=$(set_count "$IN_SET6")
+    out4=$(set_count "$OUT_SET4"); out6=$(set_count "$OUT_SET6")
+
+    detect_backend >/dev/null 2>&1 || true
+
+    if [ "$st" = "off" ]; then
+        fw=idle
+    elif [ "$bi" = "off" ] && [ "$bo" = "off" ]; then
+        if cmd_verify >/dev/null 2>&1; then fw=idle; else fw=failed; fi
+    else
+        if cmd_verify >/dev/null 2>&1; then fw=ok; else fw=failed; fi
+    fi
+
+    if [ "$in4" -le 0 ] || [ "$out4" -le 0 ]; then
+        lists=missing
+    elif have6 && { [ "$in6" -le 0 ] || [ "$out6" -le 0 ]; }; then
+        # IPv6 есть на хосте, а v6-наборы пусты: v4 работает, v6 — нет.
+        lists=degraded
+    else
+        lists=ok
+    fi
+
+    if ! log_flag log_in && ! log_flag log_out; then
+        tele=unknown
+    elif [ ! -f "$CONF_DIR/nets.map" ] || [ ! -f "$CONF_DIR/last_update" ]; then
+        tele=degraded
+    else
+        local ts now
+        ts=$(date -u -d "$(cat "$CONF_DIR/last_update" 2>/dev/null)" +%s 2>/dev/null || echo 0)
+        now=$(date -u +%s 2>/dev/null || echo 0)
+        if [ "$ts" -gt 0 ] && [ $((now - ts)) -le $((7 * 86400)) ]; then tele=ok; else tele=degraded; fi
+    fi
+
+    if [ "${RKN_DOCKER_ENFORCEMENT:-auto}" = "disabled" ]; then
+        denf=disabled
+    elif [ "$BACKEND_LAYER" = "unsupported" ]; then
+        denf=unsupported
+    elif [ "$BACKEND_LAYER" = "iptables" ]; then
+        if [ "$MODE4" = "docker" ]; then
+            [ -n "$(jump_positions "$IPT4" DOCKER-USER "$DOCKER_CHAIN" 2>/dev/null)" ] && denf=ok || denf=unknown
+        else
+            [ -n "$(jump_positions "$IPT4" FORWARD "$DOCKER_CHAIN" 2>/dev/null)" ] && denf=ok || denf=unknown
+        fi
+    elif [ "$BACKEND_LAYER" = "absent" ]; then
+        denf=ok
+    else
+        denf=unknown
+    fi
+    mode=$(mode_combined)
+
+    ustatus=$(cat "$UPDATE_STATUS_FILE" 2>/dev/null || echo ok)
+    case "$ustatus" in ok|partial|failed) ;; *) ustatus=ok ;; esac
+
+    if [ "$st" = "off" ]; then
+        # После неудачного on/set state может остаться off, но health обязан
+        # показывать провал, а не «idle» (будто контур выключили вручную).
+        if [ -n "$(cat "$LAST_ERROR_FILE" 2>/dev/null || true)" ]; then
+            health=failed
+        else
+            health=idle
+        fi
+    elif [ "$bi" = "off" ] && [ "$bo" = "off" ]; then
+        if [ "$fw" = "idle" ]; then health=idle; else health=failed; fi
+    elif [ "$fw" = "ok" ] && [ "$lists" = "ok" ] \
+            && [ "$denf" != "unsupported" ] && [ "$denf" != "unknown" ]; then
+        health=ok
+    else
+        health=failed
+    fi
+
+    # Панель парсит anchored `^health:`; порядок строк нужен только для
+    # читаемости вывода (компонентные `*_health` не перехватывают общий health).
     echo "rkn_extra_block: $st"
+    echo "  state: $st"
+    echo "  health: $health"
+    echo "  firewall_health: $fw"
+    echo "  lists_health: $lists"
+    [ "$lists" = "degraded" ] && \
+        echo "  lists_reason: v6 sets empty (IPv6 present, v6 traffic is not filtered)"
+    if [ -s "$CONF_DIR/cold_start_partial" ]; then
+        echo "  cold_start: partial (families: $(tr '\n' ',' < "$CONF_DIR/cold_start_partial" | sed 's/,$//'))"
+    else
+        echo "  cold_start: ok"
+    fi
+    echo "  telemetry_health: $tele"
+    echo "  docker_layer: $BACKEND_LAYER"
+    echo "  docker_enforcement: $denf"
+    echo "  mode: $mode"
+    echo "  update_status: $ustatus"
+    echo "  telemetry_epoch: v5"
     echo "  входящие (РКН, DROP NEW):  v4=$in4 сетей  v6=$in6 сетей"
     echo "  исходящие (VK/Max, REJECT): v4=$out4 сетей  v6=$out6 сетей"
     flags_line | sed 's/^/  /'
     echo "  last_update: $(cat "$CONF_DIR/last_update" 2>/dev/null || echo '—')"
-    if iptables -C INPUT -j "$IN_CHAIN" 2>/dev/null; then echo "  правила: iptables INPUT/OUTPUT/FORWARD — вешаются"; else echo "  правила: СНЯТЫ (блокировка неактивна)"; fi
-    have6 && ip6tables -C INPUT -j "$IN_CHAIN" 2>/dev/null && echo "  правила v6: вешаются"
-    if [ "$st" = "on" ]; then
-        if cmd_verify >/dev/null 2>&1; then echo "  health: ok"; else echo "  health: failed"; fi
+    if xt "$IPT4" -C INPUT -j "$IN_CHAIN" 2>/dev/null; then
+        echo "  правила: iptables INPUT/OUTPUT/FORWARD — вешаются"
     else
-        echo "  health: off"
+        echo "  правила: СНЯТЫ (блокировка неактивна)"
     fi
+    have6 && xt "$IPT6" -C INPUT -j "$IN_CHAIN" 2>/dev/null && echo "  правила v6: вешаются"
     echo "  boot_restore: $(boot_restore_state)"
     if unit_has_install; then echo "  unit: ok"; else echo "  unit: legacy"; fi
+
+    if [ "$BACKEND_LAYER" = "unsupported" ]; then
+        if stale_docker_jumps >/dev/null 2>&1; then
+            echo "  warning: docker_nft_backend_stale_jump"
+        fi
+        if [ "${RKN_DOCKER_ENFORCEMENT:-auto}" = "disabled" ]; then
+            echo "  warning: docker_enforcement_disabled (host-only, docker traffic is not blocked)"
+        else
+            echo "  warning: docker_nft_backend_unsupported (docker traffic is not enforced)"
+        fi
+    fi
+    if [ -s "$LAST_ERROR_FILE" ]; then
+        echo "  last_error: $(head -n1 "$LAST_ERROR_FILE" 2>/dev/null)"
+    fi
+    if [ -f "$ENSURE_STATUS_FILE" ]; then
+        echo "  ensure: $(head -n1 "$ENSURE_STATUS_FILE" 2>/dev/null)"
+    fi
+    return 0
 }
 
 # enabled = systemd will run `boot` after a reboot. Older installs shipped a
@@ -560,123 +1975,422 @@ unit_has_install() {
 cmd_status_short() {
     echo "  in4=$(set_count "$IN_SET4") in6=$(set_count "$IN_SET6") out4=$(set_count "$OUT_SET4") out6=$(set_count "$OUT_SET6")"
 }
-
-cmd_boot() {
+# --- update (download + atomic swap + cache manifest) ------------------------
+# Разделено с cmd_update, чтобы on/boot не вызывали update рекурсивно.
+download_and_swap_lists() {
     load_config
     ensure_deps
-    if ! cmd_update; then
-        log "BOOT-FAIL: lists empty, rules not applied"
-        exit 1
-    fi
-    if [ "$(get_state)" = "on" ]; then
-        if ! build_chains; then
-            log "BOOT-FAIL: iptables chains could not be rebuilt"
-            exit 1
-        fi
-        if ! apply_jumps; then
-            log "BOOT-FAIL: iptables jumps could not be restored"
-            exit 1
-        fi
-        if ! cmd_verify; then
-            log "BOOT-FAIL: verification failed"
-            exit 1
-        fi
-        log "BOOT: восстановлено состояние ON"
-    else
-        log "BOOT: состояние OFF, только наборы обновлены"
-    fi
-}
+    mkdir -p "$CONF_DIR" 2>/dev/null || true
+    local failed=0 partial=0
+    UPDATE_PARTIAL=0
+    RKN_UPDATE_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    export RKN_UPDATE_TS
 
-# Re-attach jumps and verify only when the contour is supposed to be on.
-ensure_live_if_on() {
-    if [ "$(get_state)" = "on" ]; then
-        if ! apply_jumps; then
-            log "LIVE-FAIL: iptables jumps could not be restored"
-            return 1
-        fi
-        if ! cmd_verify; then
-            log "LIVE-FAIL: verification failed"
-            return 1
-        fi
+    swap_list "$URL_IN4" "$IN_SET4" inet || failed=1
+    swap_list "$URL_OUT4" "$OUT_SET4" inet || failed=1
+    if have6; then
+        [ -n "${URL_IN6:-}" ] && { swap_list "$URL_IN6" "$IN_SET6" inet6 || partial=1; }
+        [ -n "${URL_OUT6:-}" ] && { swap_list "$URL_OUT6" "$OUT_SET6" inet6 || partial=1; }
+    else
+        log "SKIP $IN_SET6/$OUT_SET6: на хосте нет IPv6"
     fi
+    if ! build_map "$URL_MAP" "$CONF_DIR/nets.map"; then
+        partial=1
+    fi
+
+    if [ "$failed" -ne 0 ]; then
+        echo failed > "$UPDATE_STATUS_FILE" 2>/dev/null || true
+        log "UPDATE-FAIL: обязательный список не обновлён, last_update не меняется"
+        echo "ERROR: C24Be lists were not updated (old sets kept). Check the server's access to raw.githubusercontent.com." >&2
+        return 1
+    fi
+    if [ "$partial" -ne 0 ]; then
+        UPDATE_PARTIAL=1
+        echo partial > "$UPDATE_STATUS_FILE" 2>/dev/null || true
+        log "UPDATE-WARN: часть списков/карта не обновлены, last_update не меняется"
+        # v4 мог обновиться: on/boot могут продолжить, update вернёт nonzero.
+        return 0
+    fi
+    if ! cache_write; then
+        echo failed > "$UPDATE_STATUS_FILE" 2>/dev/null || true
+        log "UPDATE-FAIL: не удалось записать manifest/кэш"
+        return 1
+    fi
+    echo "$RKN_UPDATE_TS" > "$CONF_DIR/last_update"
+    echo ok > "$UPDATE_STATUS_FILE" 2>/dev/null || true
+    log "UPDATE-OK"
     return 0
 }
 
+cmd_update() {
+    local rc=0
+    download_and_swap_lists || rc=$?
+    if [ "${UPDATE_PARTIAL:-0}" = "1" ]; then rc=1; fi
+    if [ "$(get_state)" = "on" ] && [ "$rc" -eq 0 ]; then
+        if ! apply_topology; then
+            echo failed > "$UPDATE_STATUS_FILE" 2>/dev/null || true
+            set_last_error "update: topology"
+            log "UPDATE-FAIL: topology after update"
+            return 1
+        fi
+        if ! cmd_verify; then
+            echo failed > "$UPDATE_STATUS_FILE" 2>/dev/null || true
+            set_last_error "update: verify"
+            log "UPDATE-FAIL: verify after update"
+            return 1
+        fi
+    fi
+    return "$rc"
+}
+
+# --- boot --------------------------------------------------------------------
+cmd_boot() {
+    load_config
+    ensure_deps_restore
+    local st rrc=0
+    st=$(get_state)
+    restore_cache || rrc=$?
+
+    if [ "$st" = "off" ]; then
+        if ! remove_all_jumps; then
+            log "BOOT-FAIL: jumps could not be removed (state off)"
+            return 1
+        fi
+        if ! verify_clean; then
+            log "BOOT-FAIL: jumps remain (state off)"
+            return 1
+        fi
+        # state=off достигнут; сеть — только после этого, ошибка update не валит boot
+        download_and_swap_lists >/dev/null 2>&1 || log "BOOT: update failed, state off kept"
+        [ "${UPDATE_PARTIAL:-0}" = "1" ] && log "BOOT: update partial, state off kept"
+        log "BOOT: OFF (rules off)"
+        return 0
+    fi
+
+    if [ "$rrc" -ne 0 ] || [ "$(set_count "$IN_SET4")" -le 0 ] || [ "$(set_count "$OUT_SET4")" -le 0 ]; then
+        log "BOOT: кэш отсутствует/неполный — пробую скачать списки"
+        if ! download_and_swap_lists; then
+            set_last_error "boot: lists unavailable"
+            log "BOOT-FAIL: firewall cannot be raised"
+            return 1
+        fi
+        [ "${UPDATE_PARTIAL:-0}" = "1" ] && log "BOOT-WARN: update partial (v6/map), продолжаю на v4"
+    fi
+
+    if ! apply_topology; then
+        set_last_error "boot: topology"
+        log "BOOT-FAIL: topology"
+        return 1
+    fi
+    if ! cmd_verify; then
+        set_last_error "boot: verify"
+        log "BOOT-FAIL: verification failed"
+        return 1
+    fi
+
+    # Firewall уже поднят из кэша; только теперь сеть.
+    download_and_swap_lists || log "BOOT-WARN: update failed, firewall is up"
+    [ "${UPDATE_PARTIAL:-0}" = "1" ] && log "BOOT-WARN: update partial (v6/map), firewall is up"
+    if ! cmd_verify; then
+        set_last_error "boot: verify after update"
+        log "BOOT-FAIL: verification after update"
+        return 1
+    fi
+    log "BOOT: ON restored"
+    return 0
+}
+
+# --- baseline / lifecycle ----------------------------------------------------
+save_baseline() {
+    mkdir -p "$CONF_DIR" 2>/dev/null || true
+    local tmp="$BASELINE_FILE.tmp" spec chain target p bin
+    {
+        echo "BASELINE_BIN4=$IPT4"
+        echo "BASELINE_BIN6=$IPT6"
+        echo "BASELINE_LAYER=$BACKEND_LAYER"
+        echo "BASELINE_MODE4=$MODE4"
+        echo "BASELINE_MODE6=$MODE6"
+        echo "BASELINE_STATE=$(get_state)"
+        echo "BASELINE_BLOCK_IN=$(flag_val block_in)"
+        echo "BASELINE_BLOCK_OUT=$(flag_val block_out)"
+        echo "BASELINE_LOG_IN=$(flag_val log_in)"
+        echo "BASELINE_LOG_OUT=$(flag_val log_out)"
+        for spec in "INPUT:$IN_CHAIN" "OUTPUT:$OUT_CHAIN" "FORWARD:$DOCKER_CHAIN" \
+                    "FORWARD:$IN_CHAIN" "FORWARD:$OUT_CHAIN" "DOCKER-USER:$DOCKER_CHAIN"; do
+            chain="${spec%%:*}"; target="${spec#*:}"
+            for bin in "$IPT4" "$IPT6"; do
+                command -v "$bin" >/dev/null 2>&1 || continue
+                p=$(jump_positions "$bin" "$chain" "$target") || continue
+                p=$(printf '%s\n' "$p" | head -n1)
+                [ -n "$p" ] && echo "BASELINE_JUMP=$bin:$chain:$target:$p"
+            done
+        done
+    } > "$tmp" 2>/dev/null
+    mv -f "$tmp" "$BASELINE_FILE" 2>/dev/null
+}
+
+# Сходимся к записанному baseline. Если он несовместим с текущим backend —
+# возвращаем 1, вызывающий делает безопасный off (только без живых jumps).
+restore_baseline() {
+    [ -f "$BASELINE_FILE" ] || return 1
+    # shellcheck disable=SC1090
+    . "$BASELINE_FILE"
+    [ "${BASELINE_LAYER:-}" = "$BACKEND_LAYER" ] || return 1
+    command -v "${BASELINE_BIN4:-iptables}" >/dev/null 2>&1 || return 1
+    if [ "${BASELINE_MODE4:-forward}" = "docker" ] &&             ! xt "${BASELINE_BIN4:-iptables}" -S DOCKER-USER >/dev/null 2>&1; then
+        return 1
+    fi
+
+    remove_all_jumps || return 1
+    # Снять возможные прыжки и в том бинаре, которым снимали baseline.
+    local bb4="${BASELINE_BIN4:-$IPT4}" bb6="${BASELINE_BIN6:-$IPT6}"
+    remove_targets "$bb4" INPUT "$IN_CHAIN" 2>/dev/null || true
+    remove_targets "$bb4" OUTPUT "$OUT_CHAIN" 2>/dev/null || true
+    remove_targets "$bb4" FORWARD "$DOCKER_CHAIN" "$IN_CHAIN" "$OUT_CHAIN" 2>/dev/null || true
+    remove_targets "$bb4" DOCKER-USER "$DOCKER_CHAIN" 2>/dev/null || true
+    if command -v "$bb6" >/dev/null 2>&1; then
+        remove_targets "$bb6" INPUT "$IN_CHAIN" 2>/dev/null || true
+        remove_targets "$bb6" OUTPUT "$OUT_CHAIN" 2>/dev/null || true
+        remove_targets "$bb6" FORWARD "$DOCKER_CHAIN" "$IN_CHAIN" "$OUT_CHAIN" 2>/dev/null || true
+        remove_targets "$bb6" DOCKER-USER "$DOCKER_CHAIN" 2>/dev/null || true
+    fi
+
+    if ! grep '^BASELINE_JUMP=' "$BASELINE_FILE" | while IFS='=' read -r _ spec; do
+            IFS=':' read -r b c tg p <<< "$spec"
+            command -v "$b" >/dev/null 2>&1 || continue
+            xt "$b" -C "$c" -j "$tg" 2>/dev/null && continue
+            xt "$b" -I "$c" "$p" -j "$tg" 2>>"$LOG_FILE" || exit 1
+        done; then
+        return 1
+    fi
+
+    mkdir -p "$CONF_DIR" 2>/dev/null || true
+    echo "${BASELINE_BLOCK_IN:-on}" > "$CONF_DIR/block_in"
+    echo "${BASELINE_BLOCK_OUT:-on}" > "$CONF_DIR/block_out"
+    echo "${BASELINE_LOG_IN:-on}" > "$CONF_DIR/log_in"
+    echo "${BASELINE_LOG_OUT:-on}" > "$CONF_DIR/log_out"
+    set_state "${BASELINE_STATE:-off}"
+    return 0
+}
+
+fail_lifecycle() { # $1=message [$2=semantic|transient]
+    local msg="$1" kind="${2:-transient}" st was_on=0
+    st=$(get_state)
+    [ "$st" = "on" ] && was_on=1
+    log "FAIL: $msg ($kind)"
+    echo "ERROR: $msg" >&2
+    set_last_error "$msg"
+    # Перечитать фактическую топологию: docker мог перезапуститься между шагами.
+    detect_backend >/dev/null 2>&1 || true
+
+    if [ "$kind" = "transient" ] && [ "$was_on" -eq 1 ]; then
+        # Транзиентный сбой (lock, окно пересборки, rc restore) на уже включённом
+        # контуре: состояние и jump'ы не трогаем — снимать блокировку из-за
+        # гонки нельзя (это fail-open). health станет failed через verify.
+        log "STATE-KEPT: transient failure, state=on и jump'ы сохранены"
+        echo "rkn-extra-block: состояние on сохранено, ошибка записана (health: failed)" >&2
+        return 1
+    fi
+
+    # Дошли сюда: либо семантическая невозможность, либо включение с нуля.
+    if restore_baseline; then
+        log "BASELINE-RESTORED"
+        echo "rkn-extra-block: откат к baseline выполнен" >&2
+    elif remove_all_jumps && verify_clean >/dev/null 2>&1; then
+        set_state off
+        log "SAFE-OFF: baseline несовместим, jumps сняты, state=off"
+    else
+        log "SAFE-OFF-FAIL: jumps остались, state не меняю"
+    fi
+    return 1
+}
+
+cmd_on() {
+    load_config
+    ensure_deps
+    if ! detect_backend; then
+        set_last_error "backend_$BACKEND_ERROR"
+        echo "ERROR: firewall backend: $BACKEND_ERROR" >&2
+        return 1
+    fi
+    save_baseline
+
+    create_set "$IN_SET4" inet
+    create_set "$OUT_SET4" inet
+    if have6; then create_set "$IN_SET6" inet6; create_set "$OUT_SET6" inet6; fi
+
+    if [ "$(set_count "$IN_SET4")" -lt 1 ] || [ "$(set_count "$OUT_SET4")" -lt 1 ]; then
+        if ! download_and_swap_lists; then
+            fail_lifecycle "cannot enable: C24Be lists are empty; check server access to raw.githubusercontent.com" semantic
+            return 1
+        fi
+    fi
+
+    if ! apply_topology; then
+        fail_lifecycle "cannot enable: failed to rebuild firewall topology (see $LOG_FILE)"
+        return 1
+    fi
+    set_state on
+    if ! cmd_verify; then
+        fail_lifecycle "cannot enable: verification failed (lists or firewall rules are not active)"
+        return 1
+    fi
+    set_last_error ""
+    log "ON"
+    echo "rkn-extra-block: ON"
+    cmd_status_short
+    return 0
+}
+
+cmd_off() {
+    load_config
+    if ! detect_backend; then
+        echo "ERROR: firewall backend: $BACKEND_ERROR" >&2
+        set_last_error "off: backend_$BACKEND_ERROR"
+        return 1
+    fi
+    if ! remove_all_jumps; then
+        set_last_error "off: jumps could not be removed"
+        log "OFF-FAIL: some jumps could not be removed"
+        echo "ERROR: could not remove all RKN jumps" >&2
+        return 1
+    fi
+    if ! verify_clean; then
+        set_last_error "off: jumps remain"
+        log "OFF-FAIL: jumps are still present"
+        echo "ERROR: could not remove all RKN jumps" >&2
+        return 1
+    fi
+    set_state off
+    set_last_error ""
+    log "OFF"
+    echo "rkn-extra-block: OFF (наборы ipset сохранены, повторное включение мгновенное)"
+    return 0
+}
+# --- log / set flags ---------------------------------------------------------
 cmd_log() {
-    case "${1:-}" in
-        on)
-            mkdir -p "$CONF_DIR"
-            echo on > "$LOG_STATE_FILE"
-            echo on > "$CONF_DIR/log_in"
-            echo on > "$CONF_DIR/log_out"
-            if ! build_chains; then   # пересобрать цепочки с LOG-правилами (прыжки не трогаем)
-                set_state off
-                log "LOG-FAIL: chains could not be rebuilt"
+    local mode="${1:-status}"
+    load_config
+    case "$mode" in
+        on|off)
+            ensure_deps
+            if ! detect_backend; then
+                echo "ERROR: firewall backend: $BACKEND_ERROR" >&2
+                set_last_error "log: backend_$BACKEND_ERROR"
                 return 1
             fi
-            if ! ensure_live_if_on; then
-                set_state off
-                log "LOG-FAIL: logging change was not applied"
-                return 1
+            save_baseline
+            mkdir -p "$CONF_DIR" 2>/dev/null || true
+            if [ "$mode" = "on" ]; then
+                echo on > "$LOG_STATE_FILE"
+                echo on > "$CONF_DIR/log_in"
+                echo on > "$CONF_DIR/log_out"
+            else
+                echo off > "$LOG_STATE_FILE"
+                echo off > "$CONF_DIR/log_in"
+                echo off > "$CONF_DIR/log_out"
             fi
-            log "LOGGING ON"
-            echo "Журналирование ВКЛ — срабатывания: journalctl -k -g RKN_EXTRA (лимит 10/мин)"
-            ;;
-        off)
-            echo off > "$LOG_STATE_FILE"
-            mkdir -p "$CONF_DIR"
-            echo off > "$CONF_DIR/log_in"
-            echo off > "$CONF_DIR/log_out"
             if ! build_chains; then
-                set_state off
-                log "LOG-FAIL: chains could not be rebuilt"
+                fail_lifecycle "log: chains could not be rebuilt"
                 return 1
             fi
-            if ! ensure_live_if_on; then
-                set_state off
-                log "LOG-FAIL: logging change was not applied"
-                return 1
+            if [ "$(get_state)" = "on" ]; then
+                if ! apply_topology || ! cmd_verify >/dev/null 2>&1; then
+                    fail_lifecycle "log: logging change was not applied"
+                    return 1
+                fi
             fi
-            log "LOGGING OFF"
-            echo "Журналирование ВЫКЛ"
+            set_last_error ""
+            if [ "$mode" = "on" ]; then
+                log "LOGGING ON"
+                echo "Журналирование ВКЛ — срабатывания: journalctl -k -g RKN_EXTRA (лимит 10/мин)"
+            else
+                log "LOGGING OFF"
+                echo "Журналирование ВЫКЛ"
+            fi
             ;;
         status|*)
             echo "rkn_extra_block logging: log_in=$(flag_val log_in) log_out=$(flag_val log_out)"
             ;;
     esac
+    return 0
 }
 
 # Раздельные флаги направлений: rkn-extra-block set block_in=on log_out=off ...
-# Прыжки в INPUT/OUTPUT/FORWARD не трогаем — пересобираются только цепочки.
 cmd_set() {
     [ "$#" -ge 1 ] || die "set: укажите пары вида block_in=on (флаги: block_in block_out log_in log_out)"
+    load_config
+    ensure_deps
+    if ! detect_backend; then
+        echo "ERROR: firewall backend: $BACKEND_ERROR" >&2
+        set_last_error "set: backend_$BACKEND_ERROR"
+        return 1
+    fi
+    save_baseline
+
     local pair name val
     for pair in "$@"; do
         case "$pair" in
             block_in=on|block_in=off|block_out=on|block_out=off|log_in=on|log_in=off|log_out=on|log_out=off)
                 name="${pair%%=*}"; val="${pair#*=}"
-                mkdir -p "$CONF_DIR"
+                mkdir -p "$CONF_DIR" 2>/dev/null || true
                 echo "$val" > "$CONF_DIR/$name"
                 ;;
             *) die "set: неизвестная пара '$pair' (нужно block_in|block_out|log_in|log_out = on|off)" ;;
         esac
     done
     if ! build_chains; then
-        set_state off
-        log "SET-FAIL: flags were saved but chains could not be rebuilt"
+        fail_lifecycle "set: flags were saved but chains could not be rebuilt"
         return 1
     fi
-    if ! ensure_live_if_on; then
-        set_state off
-        log "SET-FAIL: flags were saved but rules are not active"
-        return 1
+    if [ "$(get_state)" = "on" ]; then
+        if ! apply_topology || ! cmd_verify >/dev/null 2>&1; then
+            fail_lifecycle "set: flags were saved but rules are not active"
+            return 1
+        fi
     fi
+    set_last_error ""
     log "SET: $*"
     flags_line
+    return 0
 }
 
-# Ретроспектива: найти в лог-файлах IP, входящие в текущие наборы rkn-extra-block.
-# Использование: rkn-extra-block scan [файл...]  (умолчание: access.log nginx + auth.log)
+# --- reconcile (rkn-extra-block-ensure.timer) --------------------------------
+# Без сети и без списков. Всегда rc=0; ошибка — в лог и status-файл.
+lock_try() {
+    exec 9>"$LOCK_FILE" 2>/dev/null || return 1
+    flock -n 9 || return 1
+}
+
+cmd_ensure_jumps() {
+    load_config
+    local msg=ok st
+    st=$(get_state)
+    if ! detect_backend; then
+        msg="backend_$BACKEND_ERROR"
+    elif [ "$st" = "on" ]; then
+        if [ "$(set_count "$IN_SET4")" -lt 1 ] || [ "$(set_count "$OUT_SET4")" -lt 1 ]; then
+            msg=lists_missing
+        elif ! build_chains; then
+            msg=chains_failed
+        elif ! apply_topology --no-build; then
+            msg=topology_failed
+        elif ! cmd_verify >/dev/null 2>&1; then
+            msg=verify_failed
+        fi
+    else
+        if ! remove_all_jumps; then
+            msg=clean_failed
+        elif ! verify_clean >/dev/null 2>&1; then
+            msg=dirty
+        fi
+    fi
+    printf '%s rc=0 %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$msg" > "$ENSURE_STATUS_FILE" 2>/dev/null || true
+    [ "$msg" = "ok" ] || log "ENSURE: $msg"
+    return 0
+}
+
+# --- retrospective scan ------------------------------------------------------
 cmd_scan() {
     command -v python3 &>/dev/null || die "нужен python3"
     local files=("$@")
@@ -742,20 +2456,21 @@ PYEOF
 }
 
 cmd_clearscans() {
-    : > /var/log/rkn-scans.json
-    mkdir -p "$CONF_DIR"
+    : > "$SCAN_LOG"
+    mkdir -p "$CONF_DIR" 2>/dev/null || true
     date -u +%Y-%m-%dT%H:%M:%SZ > "$CONF_DIR/scanlog.since"
     log "CLEAR: журнал сканирований обнулён, горизонт сбора перенесён на сейчас"
     echo "журнал сканирований обнулён (старое из kernel-журнала повторно подхвачено не будет)"
 }
-
-# --- boot-restore repair -----------------------------------------------------
-# Единый источник юнитов для repair — встроенные heredoc-копии. Причина: repair
-# должен чинить хост без сети и без остальных файлов репозитория (панель может
-# вызвать старую копию скрипта). Содержимое совпадает с
-# scripts/rknblock/rkn-extra-block.{service,timer}; менять их нужно вместе.
+# --- units -------------------------------------------------------------------
+# Единый источник юнитов: heredoc-копии совпадают с
+# scripts/rknblock/rkn-extra-block.{service,timer} и
+# rkn-extra-block-ensure.{service,timer}; менять их нужно вместе.
 write_units() {
-    mkdir -p /etc/systemd/system
+    local dir dropdir after
+    dir=$(dirname "$UNIT_SERVICE")
+    mkdir -p "$dir" 2>/dev/null || return 1
+
     cat > "$UNIT_SERVICE.tmp" <<'EOF'
 [Unit]
 Description=RKN extra block (C24Be lists): boot restore + daily list update
@@ -769,8 +2484,8 @@ ExecStart=/usr/local/sbin/rkn-extra-block boot
 [Install]
 WantedBy=multi-user.target
 EOF
-    mv -f "$UNIT_SERVICE.tmp" "$UNIT_SERVICE"
-    chmod 0644 "$UNIT_SERVICE"
+    mv -f "$UNIT_SERVICE.tmp" "$UNIT_SERVICE" || return 1
+    chmod 0644 "$UNIT_SERVICE" 2>/dev/null || true
 
     cat > "$UNIT_TIMER.tmp" <<'EOF'
 [Unit]
@@ -785,21 +2500,76 @@ Unit=rkn-extra-block.service
 [Install]
 WantedBy=timers.target
 EOF
-    mv -f "$UNIT_TIMER.tmp" "$UNIT_TIMER"
-    chmod 0644 "$UNIT_TIMER"
+    mv -f "$UNIT_TIMER.tmp" "$UNIT_TIMER" || return 1
+    chmod 0644 "$UNIT_TIMER" 2>/dev/null || true
+
+    cat > "$dir/rkn-extra-block-ensure.service.tmp" <<'EOF'
+[Unit]
+Description=RKN extra block jump reconcile (docker restarts)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rkn-extra-block ensure-jumps
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    mv -f "$dir/rkn-extra-block-ensure.service.tmp" "$dir/rkn-extra-block-ensure.service" || return 1
+    chmod 0644 "$dir/rkn-extra-block-ensure.service" 2>/dev/null || true
+
+    cat > "$dir/rkn-extra-block-ensure.timer.tmp" <<'EOF'
+[Unit]
+Description=Periodic RKN extra block jump reconcile
+
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=60
+AccuracySec=5s
+Unit=rkn-extra-block-ensure.service
+
+[Install]
+WantedBy=timers.target
+EOF
+    mv -f "$dir/rkn-extra-block-ensure.timer.tmp" "$dir/rkn-extra-block-ensure.timer" || return 1
+    chmod 0644 "$dir/rkn-extra-block-ensure.timer" 2>/dev/null || true
+
+    # Условный drop-in: After=docker.service / netfilter-persistent.service,
+    # только если юнит реально есть. Wants не добавляем, docker.service не трогаем.
+    dropdir="$dir/rkn-extra-block.service.d"
+    after=""
+    if systemctl cat docker.service >/dev/null 2>&1; then
+        after="${after}After=docker.service"$'\n'
+    fi
+    if systemctl cat netfilter-persistent.service >/dev/null 2>&1; then
+        after="${after}After=netfilter-persistent.service"$'\n'
+    fi
+    if [ -n "$after" ]; then
+        mkdir -p "$dropdir" 2>/dev/null || true
+        {
+            echo "[Unit]"
+            printf '%s' "$after"
+        } > "$dropdir/10-rkn-after.conf.tmp" 2>/dev/null && \
+            mv -f "$dropdir/10-rkn-after.conf.tmp" "$dropdir/10-rkn-after.conf" 2>/dev/null || true
+    else
+        rm -f "$dropdir/10-rkn-after.conf" 2>/dev/null || true
+    fi
+    return 0
 }
 
 # Идемпотентно: юниты -> daemon-reload -> enable timer/service -> живые правила.
-# Работает и от root, и через sudo (systemd всё равно запускает скрипт от root).
 cmd_repair() {
     [ "$(id -u)" -eq 0 ] || die "repair: нужен root (запустите через sudo)"
     command -v systemctl >/dev/null 2>&1 || die "repair: systemctl не найден"
 
-    write_units
+    write_units || die "repair: не удалось записать юниты"
     systemctl daemon-reload || die "repair: systemctl daemon-reload failed"
     systemctl enable rkn-extra-block.timer || die "repair: could not enable rkn-extra-block.timer"
     systemctl enable --now rkn-extra-block.timer || die "repair: could not start rkn-extra-block.timer"
     systemctl enable rkn-extra-block.service || die "repair: could not enable rkn-extra-block.service"
+    systemctl enable rkn-extra-block-ensure.timer || die "repair: could not enable rkn-extra-block-ensure.timer"
+    systemctl enable --now rkn-extra-block-ensure.timer || die "repair: could not start rkn-extra-block-ensure.timer"
+    systemctl enable rkn-extra-block-ensure.service || die "repair: could not enable rkn-extra-block-ensure.service"
 
     local en
     en=$(systemctl is-enabled rkn-extra-block.service 2>/dev/null || true)
@@ -809,47 +2579,115 @@ cmd_repair() {
 
     if [ "$(get_state)" = "on" ]; then
         # cmd_on переиспользует уже загруженные наборы (update только если пусты)
-        # и заканчивается verify; при провале state сбрасывается в off.
-        cmd_on
+        # и заканчивается verify; при провале state сбрасывается в off/baseline.
+        if ! cmd_on; then
+            cmd_status
+            return 1
+        fi
         cmd_status
     else
         log "REPAIR: состояние off, только автозапуск и юниты"
         echo "rkn-extra-block: boot restore repaired (state off, rules stay off)"
         cmd_status
     fi
+    return 0
 }
 
-# Полное удаление контура: прыжки, цепочки, наборы, юниты, скрипты, конфиги, логи.
-# Вызывается панелью при удалении приложения; может запускаться из копии в /tmp
-# (сам себя установленный скрипт при этом тоже удалит — inode останется у процесса).
+# --- uninstall ---------------------------------------------------------------
+# Полное удаление контура. Сначала архив вне удаляемых деревьев + проверка
+# tar tzf/sha256, затем teardown; рабочие каталоги не rm -rf, а .old-*.
 cmd_uninstall() {
-    remove_jumps
-    # Цепочки (возможно с правилами, ссылающимися на наборы — сначала flush)
-    for ch in "$IN_CHAIN" "$OUT_CHAIN"; do
-        iptables -F "$ch" 2>/dev/null && iptables -X "$ch" 2>/dev/null
-        if have6; then
-            ip6tables -F "$ch" 2>/dev/null && ip6tables -X "$ch" 2>/dev/null
+    [ "$(id -u)" -eq 0 ] || die "uninstall: нужен root (запустите через sudo)"
+    load_config
+    detect_backend >/dev/null 2>&1 || true
+
+    local stamp dir archive rel=() p ch s
+    stamp=$(date +%Y%m%d-%H%M%S)
+    dir="$BACKUP_ROOT/rkn-uninstall-$stamp"
+    archive="$dir/source.tgz"
+    if ! mkdir -p "$dir" 2>/dev/null; then
+        echo "ERROR: cannot create backup dir $dir" >&2
+        return 1
+    fi
+
+    for p in "$CONF_DIR" "$DATA_DIR" "$SCAN_LOG" \
+             "$SBIN_DIR/rkn-extra-block" "$SBIN_DIR/rkn-agent-collect" \
+             "$UNIT_SERVICE" "$UNIT_TIMER" \
+             "$(dirname "$UNIT_SERVICE")/rkn-extra-block-ensure.service" \
+             "$(dirname "$UNIT_SERVICE")/rkn-extra-block-ensure.timer" \
+             "$(dirname "$UNIT_SERVICE")/rkn-extra-block.service.d"; do
+        [ -e "$p" ] && rel+=("${p#/}")
+    done
+    if [ "${#rel[@]}" -gt 0 ]; then
+        if ! tar czf "$archive" -C / "${rel[@]}" 2>>"$LOG_FILE"; then
+            echo "ERROR: backup tar failed; nothing removed" >&2
+            return 1
         fi
+    else
+        tar czf "$archive" --files-from /dev/null 2>>"$LOG_FILE" || return 1
+    fi
+    if ! tar tzf "$archive" >/dev/null 2>&1; then
+        echo "ERROR: backup archive is not readable; nothing removed" >&2
+        return 1
+    fi
+    sha256sum "$archive" > "$archive.sha256" 2>/dev/null || {
+        echo "ERROR: cannot write archive sha256; nothing removed" >&2; return 1; }
+
+    # Диагностическая копия живого состояния — остаётся при любом исходе.
+    {
+        command -v iptables-save >/dev/null 2>&1 && iptables-save
+        command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save
+        command -v ipset >/dev/null 2>&1 && ipset save
+    } > "$dir/diagnostic.txt" 2>/dev/null || true
+
+    # jumps -> dispatcher -> IN/OUT
+    if ! remove_all_jumps; then
+        log "UNINSTALL-FAIL: jumps could not be removed"
+        echo "ERROR: uninstall stopped: jumps remain (backup: $archive)" >&2
+        return 1
+    fi
+    for ch in "$DOCKER_CHAIN" "$IN_CHAIN" "$OUT_CHAIN"; do
+        for b in $(all_ipt_bins); do
+            xt "$b" -F "$ch" 2>/dev/null || true
+            xt "$b" -X "$ch" 2>/dev/null || true
+        done
     done
-    # Юниты: выключить и убрать
+
+    # units
     systemctl disable --now rkn-extra-block.timer rkn-agent.timer \
-        rkn-extra-block.service rkn-agent.service 2>/dev/null
-    rm -f /etc/systemd/system/rkn-extra-block.timer \
-          /etc/systemd/system/rkn-extra-block.service \
-          /etc/systemd/system/rkn-agent.timer \
-          /etc/systemd/system/rkn-agent.service
-    systemctl daemon-reload 2>/dev/null
-    # Наборы ipset
-    for s in "$IN_SET4" "$IN_SET6" "$OUT_SET4" "$OUT_SET6"; do
-        ipset destroy "$s" 2>/dev/null
+        rkn-extra-block.service rkn-agent.service \
+        rkn-extra-block-ensure.timer rkn-extra-block-ensure.service 2>/dev/null || true
+    rm -f "$UNIT_TIMER" "$UNIT_SERVICE" \
+          "$(dirname "$UNIT_SERVICE")/rkn-extra-block-ensure.timer" \
+          "$(dirname "$UNIT_SERVICE")/rkn-extra-block-ensure.service" \
+          "$(dirname "$UNIT_SERVICE")/rkn-extra-block.service.d/10-rkn-after.conf" 2>/dev/null || true
+    systemctl daemon-reload 2>/dev/null || true
+    rm -f "$ENSURE_STATUS_FILE" 2>/dev/null || true
+    rmdir "$(dirname "$UNIT_SERVICE")/rkn-extra-block.service.d" 2>/dev/null || true
+
+    # ipset
+    for s in $SET_NAMES; do ipset destroy "$s" 2>/dev/null || true; done
+
+    if ! verify_clean; then
+        log "UNINSTALL-FAIL: RKN jumps are still present"
+        echo "ERROR: uninstall stopped after teardown (backup: $archive)" >&2
+        return 1
+    fi
+
+    # Успех: активные скрипты/конфиги — в .old-*, не rm -rf.
+    for p in "$CONF_DIR" "$DATA_DIR"; do
+        [ -e "$p" ] && mv "$p" "$p.old-$stamp" 2>/dev/null || true
     done
-    # Скрипты, конфиги, логи
-    rm -f /usr/local/sbin/rkn-extra-block /usr/local/sbin/rkn-agent-collect
-    rm -rf "$CONF_DIR"
-    rm -f /run/rkn-extra-block.lock
-    log "UNINSTALL-OK: контур rkn-extra-block полностью удалён"
-    rm -f "$LOG_FILE" /var/log/rkn-scans.json
-    echo "rkn-extra-block удалён: правила, наборы, юниты, скрипты, конфиги и логи сняты"
+    for p in "$SBIN_DIR/rkn-extra-block" "$SBIN_DIR/rkn-agent-collect"; do
+        [ -e "$p" ] && mv "$p" "$p.old-$stamp" 2>/dev/null || true
+    done
+    [ -f "$LOG_FILE" ] && mv "$LOG_FILE" "$LOG_FILE.old-$stamp" 2>/dev/null || true
+    [ -f "$SCAN_LOG" ] && mv "$SCAN_LOG" "$SCAN_LOG.old-$stamp" 2>/dev/null || true
+    rm -f "$LOCK_FILE" 2>/dev/null || true
+
+    echo "rkn-extra-block удалён: правила, наборы, юниты, скрипты и конфиги сняты"
+    echo "бэкап: $archive (проверка: tar tzf $archive; sha256sum -c $archive.sha256)"
+    return 0
 }
 
 case "${1:-}" in
@@ -859,11 +2697,13 @@ case "${1:-}" in
     verify)  ensure_deps; cmd_verify ;;
     update)  lock; ensure_deps; cmd_update || exit $?; cmd_status_short ;;
     boot)    lock; cmd_boot ;;
+    ensure-jumps) lock_try || exit 0; cmd_ensure_jumps ;;
+    write-units) lock; write_units ;;
     repair|ensure-boot) lock; cmd_repair ;;
     log)     lock; ensure_deps; shift; cmd_log "${1:-status}" ;;
     scan)    shift; cmd_scan "$@" ;;
     set)     lock; ensure_deps; shift; cmd_set "$@" ;;
     clearscans) lock; cmd_clearscans ;;
     uninstall) lock; ensure_deps; cmd_uninstall ;;
-    *) echo "Использование: rkn-extra-block {on|off|status|verify|update|boot|repair|set флаг=on|off...|log on|off|status|scan [файлы...]|clearscans|uninstall}" >&2; exit 2 ;;
+    *) echo "Использование: rkn-extra-block {on|off|status|verify|update|boot|ensure-jumps|repair|set флаг=on|off...|log on|off|status|scan [файлы...]|clearscans|uninstall}" >&2; exit 2 ;;
 esac

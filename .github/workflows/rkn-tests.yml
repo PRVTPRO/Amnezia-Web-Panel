@@ -1,0 +1,239 @@
+name: RKN plugin tests
+
+# CI только для плагина RKN Block (rkn-extra-block).
+# Секретов нет, сеть нужна только apt/pip (публичные зеркала).
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches:
+      - 'fix/**'
+      - 'feat/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rkn-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONPATH: .
+
+jobs:
+  unit:
+    name: unit / ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    # Пустая строка = «без контейнера», job идёт прямо на runner.
+    container: ${{ matrix.container }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ubuntu-22.04 py3.11
+            os: ubuntu-22.04
+            container: ''
+            python: '3.11'
+            suite: full
+          - label: ubuntu-24.04 py3.13
+            os: ubuntu-24.04
+            container: ''
+            python: '3.13'
+            suite: full
+          - label: debian:11 (container, py3.9)
+            os: ubuntu-latest
+            container: debian:11
+            slug: debian-11
+            suite: scripts
+          - label: debian:12 (container, py3.11)
+            os: ubuntu-latest
+            container: debian:12
+            slug: debian-12
+            suite: scripts
+    steps:
+      # apt идёт раньше checkout: в debian:11/12 нет git, а actions/checkout
+      # берёт его из PATH контейнера (node раннер подкладывает сам).
+      # zstd нужен actions/cache в контейнере.
+      - name: Install system packages (container)
+        if: matrix.container != ''
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            python3 python3-venv iptables ipset iproute2 curl bash ca-certificates git zstd
+
+      - uses: actions/checkout@v4
+
+      - name: Set up Python (runner)
+        if: matrix.container == ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: No OS packages needed (runner)
+        if: matrix.container == ''
+        run: |
+          # Пять файлов unit-набора подменяют iptables/ipset/системные утилиты
+          # заглушками в PATH, поэтому пакеты здесь не ставятся: apt-get update
+          # на каждом плече матрицы ничего не доказывал бы. Реальные пакеты
+          # проверяет джоб netns.
+          echo "unit: зависимостей ОС нет — тесты работают на заглушках"
+          bash --version | head -1
+
+      # В контейнерах setup-python не используем: Debian 12+ помечен как
+      # externally-managed (PEP 668), поэтому ставим pytest в venv.
+      - name: Cache pip (container)
+        if: matrix.container != ''
+        uses: actions/cache@v4
+        with:
+          path: .pip-cache
+          key: pip-${{ matrix.slug }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Install test dependencies (runner)
+        if: matrix.container == ''
+        run: |
+          python -m pip install --upgrade pip
+          # pytest + рантайм панели: test_rkn_panel_integration импортирует app.py,
+          # а test_rkn_boot_restore — fastapi и managers.ssh_manager.
+          python -m pip install pytest -r requirements.txt
+
+      - name: Install test dependencies (container venv)
+        if: matrix.container != ''
+        env:
+          PIP_CACHE_DIR: ${{ github.workspace }}/.pip-cache
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install pytest
+
+      - name: Run RKN tests (full suite on runner)
+        if: matrix.suite == 'full'
+        run: |
+          python -m pytest \
+            tests/test_rkn_firewall_core.py \
+            tests/test_rkn_boot_restore.py \
+            tests/test_rknblock_verification.py \
+            tests/test_rkn_panel_integration.py \
+            tests/test_rkn_installer_matrix.py \
+            -q -rs
+
+      # В контейнерах Debian гоняем только тесты, которым нужны bash/iptables/
+      # apt-заглушки: app.py тянет fastapi+paramiko+pydantic (Debian 11 = py3.9,
+      # pip там не соберёт зафиксированный requirements.txt). Логика панели
+      # проверяется на двух ubuntu-раннерах выше, поэтому здесь нет пропусков
+      # и нет «зелени вхолостую».
+      - name: Run RKN tests (script suite in container)
+        if: matrix.suite == 'scripts'
+        run: |
+          .venv/bin/python -m pytest \
+            tests/test_rkn_firewall_core.py \
+            tests/test_rkn_installer_matrix.py \
+            tests/test_rknblock_verification.py \
+            -q -rs
+
+  netns:
+    name: netns / ubuntu-22.04 (root, реальные пакеты)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      # ping и flock тоже нужны: тест проверяет их наличие в PATH до запуска.
+      - name: Install network tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            iptables ipset iproute2 iputils-ping util-linux python3
+          iptables -V || true
+          ip -V || true
+
+      - name: Install pytest
+        run: python3 -m pip install pytest
+
+      - name: Run netns traffic tests as root
+        run: |
+          set -o pipefail
+          sudo -E env "PATH=$PATH" PYTHONPATH=. python3 -m pytest \
+            tests/test_rkn_netns_traffic.py -q -rs | tee netns.log
+
+      # Тест сам скипается без root/netns, но целиком пропущенный набор —
+      # это зелёный джоб, который ничего не доказал. Пропуск без прав —
+      # предупреждение, пропуск из-за нехватки утилит — ошибка.
+      - name: Netns run was not vacuous
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys
+          log = pathlib.Path('netns.log').read_text(encoding='utf-8', errors='replace')
+          passed = int((re.search(r'(\d+) passed', log) or [0, 0])[1])
+          skipped = int((re.search(r'(\d+) skipped', log) or [0, 0])[1])
+          print(f'passed={passed} skipped={skipped}')
+          if passed == 0 and skipped == 0:
+              sys.exit('netns: pytest не запустил ни одной проверки')
+          if skipped and 'в PATH нет утилит' in log:
+              sys.exit('netns: окружение неполное — не установлены утилиты из NETNS_TOOLS')
+          summary = os.environ.get('GITHUB_STEP_SUMMARY')
+          if passed:
+              if summary:
+                  with open(summary, 'a', encoding='utf-8') as fh:
+                      fh.write(f'netns: passed={passed}, skipped={skipped}\n')
+          else:
+              print('::warning::netns-набор пропущен целиком (нет root/netns в окружении)')
+              if summary:
+                  with open(summary, 'a', encoding='utf-8') as fh:
+                      fh.write('netns: ⚠️ набор пропущен целиком, поведение правил в ядре не проверено\n')
+          PY
+
+  syntax:
+    name: syntax / bash -n, py_compile, CRLF
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: bash -n for plugin scripts
+        run: |
+          shopt -s nullglob
+          files=(scripts/rknblock/*.sh)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::scripts/rknblock/*.sh не найден"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            bash -n "$f"
+            echo "ok $f"
+          done
+
+      - name: Python sources compile
+        run: python -m compileall -q app.py managers tests
+
+      - name: No CRLF in .sh/.service/.timer
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+
+          # grep -l $'\r' на Windows/git-bash молча не находит CR (grep в текстовом
+          # режиме срезает CR), поэтому проверяем байты, а не строки.
+          root = pathlib.Path('scripts/rknblock')
+          if not (root / 'rkn-extra-block.sh').exists():
+              sys.exit('scripts/rknblock/rkn-extra-block.sh не найден — нечего проверять')
+          suffixes = {'.sh', '.service', '.timer'}
+          files = [p for p in sorted(root.iterdir()) if p.suffix in suffixes and p.is_file()]
+          bad = [str(p) for p in files if b'\r' in p.read_bytes()]
+          if bad:
+              print('::error::CR LF в файлах Linux-плагина: ' + ', '.join(bad))
+              sys.exit(1)
+          print('CRLF не найден: %d файлов .sh/.service/.timer проверено' % len(files))
+          PY

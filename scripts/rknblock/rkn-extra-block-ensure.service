@@ -1,0 +1,10 @@
+[Unit]
+Description=RKN extra block jump reconcile (docker restarts)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rkn-extra-block ensure-jumps
+
+[Install]
+WantedBy=multi-user.target
