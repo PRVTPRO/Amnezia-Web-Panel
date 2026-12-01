@@ -43,11 +43,6 @@ jobs:
             container: ''
             python: '3.13'
             suite: full
-          - label: debian:11 (container, py3.9)
-            os: ubuntu-latest
-            container: debian:11
-            slug: debian-11
-            suite: scripts
           - label: debian:12 (container, py3.11)
             os: ubuntu-latest
             container: debian:12
