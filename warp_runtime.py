@@ -36,6 +36,10 @@ def _register_lock(uid):
 
 # awg_legacy is rejected by the warp contour (srv_warp_protocol_unsupported).
 WARP_AWG_BASES = ('awg', 'awg2', 'awg3')
+# Everything the contour may link. An AmneziaWG instance runs warp0 inside
+# its container; an Xray instance carries the tunnel as an outbound of its
+# core (issue #398, v1).
+WARP_CONSUMER_BASES = WARP_AWG_BASES + ('xray',)
 
 # wgcf is pinned. The sha256 map stays empty until PoC-0 records the hashes of
 # the exact release binaries; sha256 verification is mandatory before release
@@ -54,8 +58,31 @@ def _protocol_base(protocol):
     return str(protocol or '').split('__', 1)[0]
 
 
+def _is_xray(protocol):
+    return _protocol_base(protocol) == 'xray'
+
+
 def _warp_dir(protocol):
     return WARP_DIR_TMPL % protocol
+
+
+def _xray_link(uid, protocol, egress_ip):
+    """The link record of an Xray instance, confirmed the moment it is
+    written: the live core carried a request right before."""
+    return {
+        'active': True,
+        # Names are resolved inside the tunnel, by the core's own stack:
+        # nothing of the host's resolver is in the path.
+        'dns_via_warp': True,
+        'applied_at': ws.now_ts(),
+        'stale': None,
+        'server_uid': ws._norm_uid(uid),
+        'entry_uid': ws._norm_uid(uid),
+        'protocol': protocol,
+        'dataplane_ok': True,
+        'dataplane_ok_at': ws.now_ts(),
+        'egress_ip': egress_ip,
+    }
 
 
 class WarpRuntime:
@@ -67,9 +94,12 @@ class WarpRuntime:
 
     # Protocol bases the warp contour may manage (awg_legacy is excluded).
     awg_protocols = WARP_AWG_BASES
+    # Bases that may be linked to WARP: AmneziaWG instances and Xray.
+    consumer_protocols = WARP_CONSUMER_BASES
 
     def __init__(self, load_data, save_data, data_lock, get_ssh,
-                 awg_manager_factory, state_store, job_end=None):
+                 awg_manager_factory, state_store, job_end=None,
+                 xray_manager_factory=None):
         self.load_data = load_data
         self.save_data = save_data
         self.data_lock = data_lock
@@ -77,6 +107,7 @@ class WarpRuntime:
         self.awg_manager_factory = awg_manager_factory
         self.state_store = state_store
         self.job_end = job_end
+        self.xray_manager_factory = xray_manager_factory
 
     # ----- helpers ----------------------------------------------------------
 
@@ -103,6 +134,34 @@ class WarpRuntime:
         # get_ssh() blocks on ensure_connected; never call it on the loop.
         ssh = await asyncio.to_thread(self.get_ssh, server)
         return self.awg_manager_factory(ssh)
+
+    def _consumer_protocols(self, server):
+        """Every instance of this server the contour may link."""
+        return [proto for proto in (server.get('protocols') or {})
+                if _protocol_base(proto) in self.consumer_protocols]
+
+    async def _manager(self, server, protocol):
+        """The manager of one instance a job works on: a single AmneziaWG
+        manager serves every AmneziaWG instance, an Xray manager serves one."""
+        if _is_xray(protocol):
+            if self.xray_manager_factory is None:
+                raise ws.SrvWarpError('srv_warp_protocol_unsupported', 409)
+            ssh = await asyncio.to_thread(self.get_ssh, server)
+            return self.xray_manager_factory(ssh, protocol)
+        return await self._awg(server)
+
+    def _dir(self, manager, protocol):
+        """Where an instance keeps account.toml and warp0.conf. For Xray
+        that is its own config directory, which a protocol backup leaves out."""
+        if _is_xray(protocol):
+            return manager.warp_dir()
+        return _warp_dir(protocol)
+
+    @staticmethod
+    def _require_awg(protocol):
+        """Refuse a job that only makes sense for an AmneziaWG instance."""
+        if _protocol_base(protocol) not in WARP_AWG_BASES:
+            raise ws.SrvWarpError('srv_warp_protocol_unsupported', 409)
 
     async def _mutate_data(self, mutate):
         """Reload under DATA_LOCK after SSH and persist only what changed.
@@ -206,7 +265,7 @@ class WarpRuntime:
     def _targets(self, server, protocol=None):
         known = server.get('protocols') or {}
         if protocol:
-            if _protocol_base(protocol) not in self.awg_protocols:
+            if _protocol_base(protocol) not in self.consumer_protocols:
                 raise ws.SrvWarpError('srv_warp_protocol_unsupported', 409)
             if protocol not in known:
                 # The instance was deleted after the request was queued (or
@@ -214,7 +273,7 @@ class WarpRuntime:
                 # a silent no-op that still reported success.
                 raise ws.SrvWarpError('srv_warp_no_targets', 409)
             return [protocol]
-        return self._awg_protocols(server)
+        return self._consumer_protocols(server)
 
     @staticmethod
     def _config_path(manager, protocol):
@@ -246,6 +305,13 @@ class WarpRuntime:
         if callable(check):
             try:
                 return bool(check(protocol))
+            except TypeError:
+                # An Xray manager serves one instance: its check takes no
+                # protocol. (One raised inside the check ends as False below.)
+                try:
+                    return bool(check())
+                except Exception:
+                    return False
             except Exception:
                 return False
         # A failed snapshot must not silently turn install into a no-op.
@@ -394,7 +460,7 @@ class WarpRuntime:
         never becomes part of the docker exec command line.
         """
         container = manager._container_name(protocol)
-        target = '%s/warp0.conf' % _warp_dir(protocol)
+        target = '%s/warp0.conf' % self._dir(manager, protocol)
         payload = str(text or '').rstrip('\n')
         script = (
             "docker exec -i %s sh -c 'cat > %s && chmod 600 %s'"
@@ -410,7 +476,7 @@ class WarpRuntime:
         part of a docker exec command line (those are logged by name).
         """
         container = manager._container_name(protocol)
-        target = '%s/account.toml' % _warp_dir(protocol)
+        target = '%s/account.toml' % self._dir(manager, protocol)
         payload = str(text or '').rstrip('\n')
         script = (
             "docker exec -i %s sh -c 'cat > %s && chmod 600 %s'"
@@ -425,7 +491,7 @@ class WarpRuntime:
         The file name (not its content) is the only thing that reaches the
         command line; the payload comes back over the SSH channel.
         """
-        path = '%s/%s' % (_warp_dir(protocol), name)
+        path = '%s/%s' % (self._dir(manager, protocol), name)
         out, _err, code = self._sh(manager, protocol, 'cat %s' % path)
         if code != 0 or not (out or '').strip():
             return ''
@@ -500,21 +566,21 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         return None
 
     def _source_target(self, source_server, source_protocol=None):
-        """AWG instance of the source server that supplies the profile."""
+        """Instance of the source server that supplies the profile."""
         known = source_server.get('protocols') or {}
         if source_protocol:
-            if _protocol_base(source_protocol) not in self.awg_protocols:
+            if _protocol_base(source_protocol) not in self.consumer_protocols:
                 raise ws.SrvWarpError('srv_warp_protocol_unsupported', 409)
             if source_protocol not in known:
                 raise ws.SrvWarpError('srv_warp_source_no_targets', 409)
             return source_protocol
-        candidates = self._awg_protocols(source_server)
+        candidates = self._consumer_protocols(source_server)
         if not candidates:
             raise ws.SrvWarpError('srv_warp_source_no_targets', 409)
         return candidates[0]
 
     def _conf_present(self, manager, protocol):
-        warp_dir = _warp_dir(protocol)
+        warp_dir = self._dir(manager, protocol)
         _out, _err, cred_code = self._sh(
             manager, protocol, 'test -f %s/account.toml' % warp_dir)
         _out, _err, conf_code = self._sh(
@@ -523,7 +589,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
     def _has_profile(self, manager, protocol):
         """True when the instance already holds both WARP credential files."""
-        warp_dir = _warp_dir(protocol)
+        warp_dir = self._dir(manager, protocol)
         _out, _err, code = self._sh(
             manager, protocol,
             'test -s %s/account.toml && test -s %s/warp0.conf'
@@ -563,23 +629,26 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             'protocol': None,
         }
         try:
-            manager = await self._awg(source)
+            # One manager per instance: a single AmneziaWG manager serves
+            # every AmneziaWG instance, an Xray manager serves one.
+            managers = {proto: await self._manager(source, proto)
+                        for proto in protocols}
             running = []
             for proto in protocols:
                 if await asyncio.to_thread(
-                        self._container_running, manager, proto):
+                        self._container_running, managers[proto], proto):
                     running.append(proto)
             if not running:
                 row['status'] = 'no_instance'
                 return row
             for proto in running:
                 if await asyncio.to_thread(
-                        self._has_profile, manager, proto):
+                        self._has_profile, managers[proto], proto):
                     row.update(status='ready', protocol=proto)
                     return row
             proto = running[0]
             reachable = await asyncio.to_thread(
-                self._registration_api_reachable, manager, proto)
+                self._registration_api_reachable, managers[proto], proto)
             if reachable is True:
                 row.update(status='can_register', protocol=proto)
             elif reachable is False:
@@ -611,7 +680,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 continue
             if not ws._norm_uid(source.get('uid') or ''):
                 continue
-            protocols = self._awg_protocols(source)
+            protocols = self._consumer_protocols(source)
             if not protocols:
                 continue
             candidates.append((source, protocols))
@@ -672,7 +741,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         uid = ws._norm_uid(uid)
         if not uid:
             raise ValueError('warp registration needs a server uid')
-        warp_dir = _warp_dir(protocol)
+        warp_dir = self._dir(manager, protocol)
         self._sh(manager, protocol,
                  'mkdir -p %s && chmod 700 %s' % (warp_dir, warp_dir))
 
@@ -764,17 +833,18 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 raise ws.SrvWarpError('srv_warp_identity_mismatch', 409)
             protocols = self._targets(server, protocol)
             if not protocols:
-                # WARP has no host-level binary: wgcf and warp0.conf live inside
-                # an AmneziaWG container. A host without an AWG instance (an
-                # exit-only node, for example) has nothing to install into, and
-                # reporting success there left the marketplace on "Install"
-                # with no explanation.
+                # WARP has no host-level binary: wgcf and the profile live
+                # inside an instance, an AmneziaWG container or the config
+                # directory an Xray container mounts. A host with neither (an
+                # exit-only node, for example) has nothing to install into,
+                # and reporting success there left the marketplace on
+                # "Install" with no explanation.
                 raise ws.SrvWarpError('srv_warp_no_targets', 409)
-            manager = await self._awg(server)
 
             done = []
             failures = []
             for proto in protocols:
+                manager = await self._manager(server, proto)
                 if not self._container_running(manager, proto):
                     logger.info("warp install: %s/%s container is not running",
                                 uid, proto)
@@ -792,12 +862,15 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                         self._register_and_write_conf, manager, proto, uid,
                         'install')
                     report('profile', 'preparing the sanitized WARP profile')
-                    # No restart on install: the running container keeps its
-                    # current dataplane until the operator links WARP.
-                    config_path = self._config_path(manager, proto)
-                    report('startsh', 'updating the container start script')
-                    await asyncio.to_thread(
-                        manager._write_start_script, proto, config_path, None)
+                    if not _is_xray(proto):
+                        # No restart on install: the running container keeps its
+                        # current dataplane until the operator links WARP.
+                        config_path = self._config_path(manager, proto)
+                        report('startsh', 'updating the container start script')
+                        await asyncio.to_thread(
+                            manager._write_start_script, proto, config_path, None)
+                    # An Xray instance has nothing else to set up here: the
+                    # tunnel is an outbound of its core, written at link time.
                 except ws.SrvWarpError as exc:
                     logger.warning("warp install failed for %s/%s: %s",
                                    uid, proto, exc.code)
@@ -841,7 +914,8 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
     def _profile_hash(self, manager, protocol):
         out, err, code = self._sh(
-            manager, protocol, 'sha256sum %s/warp0.conf' % _warp_dir(protocol))
+            manager, protocol, 'sha256sum %s/warp0.conf'
+            % self._dir(manager, protocol))
         parts = (out or '').split()
         if code != 0 or not parts:
             logger.warning("warp0.conf sha256 failed for %s: %s",
@@ -888,7 +962,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         """Persist both credential files on the target (0600, via heredoc)."""
         self._sh(manager, protocol,
                  'mkdir -p %s && chmod 700 %s'
-                 % (_warp_dir(protocol), _warp_dir(protocol)))
+                 % (self._dir(manager, protocol), self._dir(manager, protocol)))
         try:
             _out, err, code = self._write_warp_creds(manager, protocol, account)
             if code != 0:
@@ -918,13 +992,34 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         never handshook must not stay behind: a later install would silently
         mark the instance registered on a dead account.
         """
-        warp_dir = _warp_dir(protocol)
+        warp_dir = self._dir(manager, protocol)
         _out, err, code = self._sh(
             manager, protocol,
             'rm -f %s/account.toml %s/warp0.conf' % (warp_dir, warp_dir))
         if code != 0:
             logger.warning("imported profile cleanup failed for %s: %s",
                            protocol, err)
+
+    def _profile_proof(self, manager, protocol):
+        """Whether the profile an instance was just given completes a
+        Cloudflare handshake: the time it did, or None when it did not.
+
+        An AmneziaWG instance raises warp0 for a moment and reads the
+        handshake counter. An Xray instance has no warp0: a throwaway core
+        with that one profile is asked to carry a request through it.
+        """
+        if not _is_xray(protocol):
+            return self._handshake_probe(manager, protocol)
+        try:
+            proof = manager.warp_prove_identity(manager.warp_outbound())
+        except Exception:
+            logger.exception("warp identity probe failed for %s", protocol)
+            return None
+        if not proof['ok']:
+            logger.warning("warp identity probe: no handshake on %s: %s",
+                           protocol, proof['detail'])
+            return None
+        return ws.now_ts()
 
     async def import_profile(self, server_id, uid, source_uid, protocol=None,
                              source_protocol=None, job_id=None,
@@ -971,7 +1066,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
             report('source', 'reading the WARP profile from the source server')
             try:
-                source_manager = await self._awg(source_server)
+                source_manager = await self._manager(source_server, source_proto)
             except Exception as exc:
                 logger.warning("warp import: source ssh failed: %s", exc)
                 raise ws.SrvWarpError('srv_warp_source_unreachable', 502)
@@ -988,9 +1083,9 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 logger.warning("warp import: source profile failed: %s", exc)
                 raise ws.SrvWarpError('srv_warp_source_unreachable', 502)
 
-            manager = await self._awg(server)
-            imported, failed = [], []
+            imported, failed, scripts = [], [], []
             for proto in protocols:
+                manager = await self._manager(server, proto)
                 if not self._container_running(manager, proto):
                     logger.info("warp import: %s/%s container is not running",
                                 target_uid, proto)
@@ -1004,7 +1099,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 report('handshake', 'verifying the WARP handshake on %s'
                        % proto)
                 stamp = await asyncio.to_thread(
-                    self._handshake_probe, manager, proto)
+                    self._profile_proof, manager, proto)
                 if stamp is None:
                     # Leave nothing the install path could adopt silently:
                     # without cleanup a later install would treat the dead
@@ -1024,6 +1119,8 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
                 self.state_store.mutate(mark)
                 imported.append(proto)
+                if not _is_xray(proto):
+                    scripts.append((manager, proto))
 
             if not imported:
                 if failed:
@@ -1033,11 +1130,14 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                                 % ', '.join(failed))
                 raise ws.SrvWarpError('srv_warp_no_targets', 409)
 
-            report('startsh', 'updating the container start script')
-            for proto in imported:
-                await asyncio.to_thread(
-                    manager._write_start_script, proto,
-                    self._config_path(manager, proto), None)
+            if scripts:
+                # An Xray instance has no start script: its tunnel is an
+                # outbound of the core, written when it is linked.
+                report('startsh', 'updating the container start script')
+                for manager, proto in scripts:
+                    await asyncio.to_thread(
+                        manager._write_start_script, proto,
+                        self._config_path(manager, proto), None)
 
             def remember(current):
                 _idx, current_server = self._server(current, None, target_uid)
@@ -1090,10 +1190,9 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 stored = ((self.state_store.load().get('servers') or {})
                           .get(str(uid)) or {}).get('protocols') or {}
                 for proto in stored:
-                    if (_protocol_base(proto) in self.awg_protocols
+                    if (_protocol_base(proto) in self.consumer_protocols
                             and proto not in protocols):
                         protocols.append(proto)
-            manager = await self._awg(server) if protocols else None
 
             state = self.state_store.load()
             active = {
@@ -1103,18 +1202,32 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
             # A live link must be dropped from state before the warp-less
             # start.sh is rendered, otherwise it would re-add the warp block.
-            if any(active.values()):
+            # An Xray link goes the other way round, configuration first (see
+            # _clear_link), and is dropped with the rest of the record below.
+            amnezia = [proto for proto in protocols if not _is_xray(proto)]
+            if any(active.get(proto) for proto in amnezia):
                 self.state_store.mutate(
                     lambda current: self._clear_link_fields(
-                        current, uid, protocols))
+                        current, uid, amnezia))
 
             for proto in protocols:
                 # One missing container must not abort the state cleanup below:
                 # the record is what keeps the card stuck, not the container.
                 try:
-                    warp_dir = _warp_dir(proto)
+                    manager = await self._manager(server, proto)
+                    if _is_xray(proto):
+                        # The endpoint refuses this while an instance is
+                        # linked; a link that appeared after that check is
+                        # still taken back here.
+                        if active.get(proto):
+                            await asyncio.to_thread(manager.warp_unbind)
+                        # The identity is a host directory: removing it needs
+                        # no running container, unlike the AmneziaWG cleanup.
+                        await asyncio.to_thread(manager.warp_forget_identity)
+                        continue
                     await asyncio.to_thread(
-                        self._sh, manager, proto, 'rm -rf %s' % warp_dir)
+                        self._sh, manager, proto,
+                        'rm -rf %s' % self._dir(manager, proto))
                     await asyncio.to_thread(
                         self._sh, manager, proto,
                         'rm -f %s' % ws.marker_path(proto))
@@ -1134,12 +1247,13 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                     rec = ws.proto_record(state, uid, proto)
                     rec['warp']['registered'] = False
                     rec['warp']['conf_hash'] = None
+                    rec['warp']['needs_rebind'] = False
                     rec['warp_link'] = None
                     rec['client_mtu_warp'] = None
                     rec['warp_egress_regen'] = {}
 
             self.state_store.mutate(clear)
-            await self._recount_installed(uid, self._awg_protocols(server))
+            await self._recount_installed(uid, self._consumer_protocols(server))
         except ws.SrvWarpError as exc:
             logger.warning("warp uninstall rejected for %s: %s", uid, exc.code)
         except Exception:
@@ -1166,16 +1280,58 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             targets = []
             for proto in protocols:
                 rec = ws.proto_record(state, uid, proto)
-                if rec['warp'].get('registered') or ws.warp_link(rec):
+                if (rec['warp'].get('registered') or ws.warp_link(rec)
+                        # An instance cut off by a tunnel it has no identity
+                        # for is repaired by being bound again.
+                        or (_is_xray(proto) and rec['warp'].get('needs_rebind'))):
                     targets.append(proto)
+
+            repaired, failed, confirmed = [], {}, set()
+            amnezia = []
+
+            def note_xray(current, proto, error):
+                rec = ws.proto_record(current, uid, proto)
+                rec['warp']['repair_state'] = {
+                    'state': 'error' if error else 'ok',
+                    'last_error': error,
+                    'queue_reason': None,
+                }
+                if error and ws.warp_link(rec):
+                    # An active link whose repair failed is not carrying
+                    # traffic as far as the panel could tell.
+                    ws.mark_warp_links_stale(
+                        current, uid, [proto], ws.STALE_DATAPLANE_DOWN)
+
+            for proto in targets:
+                if not _is_xray(proto):
+                    amnezia.append(proto)
+                    continue
+                # The same idea as below, identity, configuration, proof,
+                # with none of the AmneziaWG machinery; it records its own
+                # outcome, and one instance cannot cancel the rest either.
+                try:
+                    await self._repair_xray(server, uid, proto)
+                except ws.SrvWarpError as exc:
+                    logger.warning("warp repair failed for %s/%s: %s",
+                                   uid, proto, exc.code)
+                    failed[proto] = exc.code
+                except Exception:
+                    logger.exception("warp repair failed for %s/%s", uid, proto)
+                    failed[proto] = 'srv_warp_repair_failed'
+                self.state_store.mutate(
+                    lambda current, proto=proto: note_xray(
+                        current, proto, failed.get(proto)))
+                if proto in failed:
+                    continue
+                confirmed.add(proto)
+                repaired.append(proto)
+            targets = amnezia
             manager = await self._awg(server) if targets else None
 
             # Repair order from the TZ: (1) creds, (2) start.sh, (3) restart.
-            repaired = []
-            failed = {}
             # Подтверждённые датаплейном линки: только им можно выставлять
             # dataplane_ok (успех без активного линка проверки не делал).
-            confirmed = set()
+            # confirmed holds them, Xray instances included.
             # Активные линки, у которых проба dataplane закончилась провалом.
             dataplane_down = set()
             for proto in targets:
@@ -1269,6 +1425,9 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             idx, server = self._server(data, server_id, uid)
             if idx is None:
                 raise ws.SrvWarpError('srv_warp_identity_mismatch', 409)
+            if _is_xray(protocol):
+                await self._link_xray(server, uid, protocol)
+                return
             manager = await self._awg(server)
 
             raw_mtu = await asyncio.to_thread(
@@ -1427,6 +1586,147 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             logger.exception("warp link rollback failed for %s/%s",
                              uid, protocol)
 
+    # ----- Xray consumer (issue #398, v1) -------------------------------------
+    #
+    # An Xray instance has no warp0 and no start script to render: its core
+    # egresses through a WireGuard outbound built from the instance's own
+    # identity. One identity per consumer, so nothing is copied from a
+    # neighbour. The identity is proved before the live configuration
+    # changes, because a dead one would cut the instance off until undone;
+    # and the live core is asked to carry a request before the link counts.
+
+    async def _xray_ready(self, server, uid, protocol, source):
+        """The manager of a running Xray instance that holds an identity."""
+        manager = await self._manager(server, protocol)
+        if not await asyncio.to_thread(
+                self._container_running, manager, protocol):
+            raise ws.SrvWarpError('srv_warp_link_failed', 502,
+                                  message='the container is not running')
+        if not await asyncio.to_thread(self._conf_present, manager, protocol):
+            await asyncio.to_thread(self._ensure_wgcf, manager, protocol)
+            await asyncio.to_thread(
+                self._register_and_write_conf, manager, protocol, uid, source)
+        return manager
+
+    async def _bind_xray(self, manager, protocol, bound, stale):
+        """Put the live core on the identity on disk and prove it carries
+        traffic. ``bound`` and ``stale`` are what ``warp_stale`` said."""
+        if not bound or stale:
+            outbound = await asyncio.to_thread(manager.warp_outbound)
+            proof = await asyncio.to_thread(manager.warp_prove_identity, outbound)
+            if not proof['ok']:
+                raise ws.SrvWarpError(
+                    'srv_warp_handshake_failed', 502,
+                    message='the WARP profile did not come up: %s'
+                            % proof['detail'])
+            await asyncio.to_thread(manager.warp_bind)
+        probe = await asyncio.to_thread(manager.warp_probe)
+        if not probe['ok']:
+            raise ws.SrvWarpError(
+                'srv_warp_link_failed', 502,
+                message='the tunnel carries no traffic: %s' % probe['detail'])
+        return probe
+
+    async def _link_xray(self, server, uid, protocol):
+        state = self.state_store.load()
+        if ws.warp_link(ws.proto_record(state, uid, protocol)):
+            raise ws.SrvWarpError('srv_warp_xor_conflict', 409)
+        # Everything that can fail goes through the same undo, a stopped
+        # container or an exhausted registration quota included: the reason
+        # ends up on the card instead of in the log alone.
+        try:
+            manager = await self._xray_ready(server, uid, protocol, 'link')
+            bound, stale = await asyncio.to_thread(manager.warp_stale)
+            probe = await self._bind_xray(manager, protocol, bound, stale)
+        except ws.SrvWarpError as exc:
+            await self._undo_xray_link(server, uid, protocol, exc.code)
+            raise
+        except Exception as exc:
+            logger.exception("warp link failed for %s/%s", uid, protocol)
+            await self._undo_xray_link(server, uid, protocol,
+                                       'srv_warp_link_failed')
+            raise ws.SrvWarpError('srv_warp_link_failed', 502,
+                                  message=str(exc)[:200]) from exc
+
+        def mark(state):
+            rec = ws.proto_record(state, uid, protocol)
+            rec['warp'].update(
+                registered=True, needs_rebind=False, quarantine=False,
+                repair_state={'state': 'ok', 'last_error': None,
+                              'queue_reason': None})
+            rec['warp_link'] = _xray_link(uid, protocol, probe['ip'])
+
+        self.state_store.mutate(mark)
+
+    async def _undo_xray_link(self, server, uid, protocol, error_code):
+        """Take back an Xray link that did not hold: the live configuration
+        goes back to direct egress first, then the record."""
+        manager = await self._manager(server, protocol)
+        direct = True
+        try:
+            await asyncio.to_thread(manager.warp_unbind)
+        except Exception:
+            # Nothing to hide: the configuration still carries the tunnel,
+            # so the instance stays cut off and the card has to say so.
+            logger.exception("warp link rollback failed for %s/%s", uid, protocol)
+            direct = False
+
+        def clear(state):
+            rec = ws.proto_record(state, uid, protocol)
+            rec['warp_link'] = None
+            rec['warp']['needs_rebind'] = not direct
+            rec['warp']['repair_state'] = {
+                'state': 'error',
+                # The instance being cut off outranks why the link failed.
+                'last_error': 'srv_warp_needs_rebind' if not direct else error_code,
+                'queue_reason': None,
+            }
+
+        try:
+            self.state_store.mutate(clear)
+        except Exception:
+            logger.exception("warp link rollback state failed for %s/%s",
+                             uid, protocol)
+
+    async def _repair_xray(self, server, uid, protocol):
+        """Make an Xray instance's tunnel, its configuration and its record
+        agree again: a new identity if the old one is gone, the outbound
+        rewritten if the configuration lost or changed it, and the live
+        core asked to carry a request."""
+        state = self.state_store.load()
+        rec = ws.proto_record(state, uid, protocol)
+        linked = bool(ws.warp_link(rec))
+        # One look at the live configuration decides whether there is a
+        # tunnel to bring back at all: a registered instance that is not
+        # linked asks nothing of its identity until it is, and must not
+        # cost a registration.
+        bound, stale = await asyncio.to_thread(
+            (await self._manager(server, protocol)).warp_stale)
+        if not (linked or bound):
+            if rec['warp'].get('needs_rebind'):
+                def settled(current):
+                    ws.proto_record(current, uid, protocol)['warp']['needs_rebind'] = False
+                self.state_store.mutate(settled)
+            return
+        manager = await self._xray_ready(server, uid, protocol, 'repair')
+        probe = await self._bind_xray(manager, protocol, bound, stale)
+
+        def mark(state):
+            rec = ws.proto_record(state, uid, protocol)
+            rec['warp']['registered'] = True
+            rec['warp']['needs_rebind'] = False
+            link = rec.get('warp_link')
+            if not (link and link.get('active')):
+                # The core was egressing through the tunnel with no record of
+                # it: a link interrupted after the configuration changed, or
+                # a restored backup. Now that the tunnel is proven, the
+                # record says so too.
+                link = rec['warp_link'] = _xray_link(uid, protocol, '')
+            link.update(dataplane_ok=True, dataplane_ok_at=ws.now_ts(),
+                        stale=None, egress_ip=probe['ip'])
+
+        self.state_store.mutate(mark)
+
     async def unlink(self, server_id, uid, protocol, job_id=None):
         await self._clear_link(server_id, uid, protocol, job_id=job_id)
 
@@ -1440,6 +1740,23 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             idx, server = self._server(data, server_id, uid)
             if idx is None:
                 raise ws.SrvWarpError('srv_warp_identity_mismatch', 409)
+            if _is_xray(protocol):
+                # Direct egress first, the record after: the other way round
+                # would show an instance as unlinked while its core still
+                # sends everything through the tunnel.
+                manager = await self._manager(server, protocol)
+                try:
+                    await asyncio.to_thread(manager.warp_unbind)
+                except Exception as exc:
+                    raise ws.SrvWarpError('srv_warp_unlink_failed', 409) from exc
+
+                def forget(state):
+                    rec = ws.proto_record(state, uid, protocol)
+                    rec['warp_link'] = None
+                    rec['warp']['needs_rebind'] = False
+
+                self.state_store.mutate(forget)
+                return
             manager = await self._awg(server)
 
             def clear(state):
@@ -1467,6 +1784,9 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
     async def switch_egress(self, server_id, uid, protocol, job_id=None):
         try:
+            # The job moves AmneziaWG routing; an Xray instance has none of
+            # it, its tunnel is an outbound of the core.
+            self._require_awg(protocol)
             data = self.load_data()
             idx, server = self._server(data, server_id, uid)
             if idx is None:
@@ -1497,6 +1817,9 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
     async def set_dns(self, server_id, uid, protocol, dns_on=False, job_id=None):
         try:
+            # For an Xray instance there is nothing to choose: names are
+            # resolved inside the tunnel by the core itself.
+            self._require_awg(protocol)
             data = self.load_data()
             idx, server = self._server(data, server_id, uid)
             if idx is None:
@@ -1530,6 +1853,9 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         all three are dropped before the config is rebuilt from scratch.
         """
         try:
+            # It rewrites client configs for an AmneziaWG budget; an Xray
+            # instance has no client MTU to move.
+            self._require_awg(protocol)
             data = self.load_data()
             idx, server = self._server(data, server_id, uid)
             if idx is None:
