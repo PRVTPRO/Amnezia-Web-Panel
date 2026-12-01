@@ -59,6 +59,10 @@ SRV_WARP_KEYS = {
     'srv_warp_err_budget',
     'srv_warp_err_install_failed',
     'srv_warp_err_repair_failed',
+    # Xray egress through WARP (#398): a restored instance with a tunnel and
+    # no identity, and the address Cloudflare saw.
+    'srv_warp_err_needs_rebind',
+    'srv_warp_instance_egress',
     'srv_warp_no_awg',
     'srv_warp_stage_start',
     'srv_warp_stage_download',
@@ -348,12 +352,51 @@ class WarpInstanceExitTemplateTests(unittest.TestCase):
         self.assertIn('openWarpInstanceModal(\'${proto}\')', self.page)
 
     def test_cloud_button_uses_the_warp_protocol_set(self):
-        # WARP registry only supports awg/awg2/awg3; AWG_PROTOCOLS also lists
-        # awg_legacy, where /warp/link would answer 409.
+        # WARP registry only supports awg/awg2/awg3 and xray; AWG_PROTOCOLS
+        # also lists awg_legacy, where /warp/link would answer 409.
         start = self.page.index('const warpExitBtn =')
         block = self.page[start:self.page.index(';', start) + 1]
-        self.assertIn("['awg', 'awg2', 'awg3'].includes(protoBase(proto))", block)
+        self.assertIn("['awg', 'awg2', 'awg3', 'xray'].includes(protoBase(proto))", block)
         self.assertNotIn('AWG_PROTOCOLS', block)
+
+    def test_xray_instances_are_warp_targets_everywhere(self):
+        # The card's protocol list, the marketplace gate and the import target
+        # list must agree with the backend's WARP_CONSUMER_BASES.
+        self.assertIn(
+            "if proto.split('__')[0] in ['awg', 'awg2', 'awg3', 'xray'] and info.get('installed')",
+            self.page)
+        start = self.page.index('function warpHasTargetInstance()')
+        block = self.page[start:self.page.index('\n    }\n', start)]
+        self.assertIn("['awg', 'awg2', 'awg3', 'xray'].includes(protoBase(proto))", block)
+        start = self.page.index('// Target instances on this server')
+        block = self.page[start:self.page.index('targetSel.disabled', start)]
+        self.assertIn("['awg', 'awg2', 'awg3', 'xray'].includes(protoBase(proto))", block)
+        # No list of WARP targets may have been left AmneziaWG-only.
+        self.assertNotIn("['awg', 'awg2', 'awg3'].includes(", self.page)
+
+    def test_modal_lists_egress_ip_instead_of_client_mtu_for_xray(self):
+        # An Xray instance has no client MTU budget; the address Cloudflare
+        # saw is what tells the user the tunnel is really in use.
+        start = self.page.index('function renderWarpInstanceModal()')
+        block = self.page[start:self.page.index('function openWarpInstanceModal', start)]
+        for token in (
+            "const isXray = protoBase(proto) === 'xray';",
+            "if (isXray) {",
+            "[_('srv_warp_instance_egress'), inst.egress_ip ? escapeHtml(inst.egress_ip) : '—']",
+            "if (!isXray) rows.push([_('srv_warp_instance_quarantine'), yesNo(inst.quarantine)]);",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, block)
+
+    def test_needs_rebind_instance_offers_unlink_on_the_card(self):
+        # A restored instance carries a tunnel it has no identity for: it is
+        # not linked, so the Unlink button used to stay disabled while the
+        # only way out was to take the dead tunnel out of the configuration.
+        start = self.page.index('function syncWarpLinkButtons()')
+        block = self.page[start:self.page.index('\n    }\n', start)]
+        self.assertIn('const needsRebind = !!(instance && instance.needs_rebind);', block)
+        self.assertIn('if (unlinkBtn) unlinkBtn.disabled = warpBusy || !proto || !(linked || needsRebind);', block)
+        self.assertIn("srv_warp_needs_rebind: 'srv_warp_err_needs_rebind'", self.page)
 
     def test_cloud_button_state_is_refreshed_on_every_render(self):
         self.assertIn('function applyWarpInstanceButtons()', self.page)

@@ -2844,7 +2844,7 @@
                 <select id="warp-protocol-select" class="input" style="flex:1; min-width:140px;"
                     onchange="syncWarpLinkButtons()">
                     {%- for proto, info in (server.get('protocols') or {}).items()
-                        if proto.split('__')[0] in ['awg', 'awg2', 'awg3'] and info.get('installed') %}
+                        if proto.split('__')[0] in ['awg', 'awg2', 'awg3', 'xray'] and info.get('installed') %}
                     <option value="{{ proto }}">{{ info.get('display_name') or proto }}</option>
                     {%- endfor %}
                 </select>
@@ -6812,9 +6812,9 @@
                     const exitBtn = AWG_PROTOCOLS.includes(protoBase(proto))
                         ? `<button class="btn btn-secondary btn-sm exit-link-btn" onclick="openExitLinkModal('${proto}')" title="${_('exit_link_title')}">🚪${info.exit_link ? ' ' + escapeHtml(info.exit_link.exit_name || '') + smartRouteMark(info.exit_link) : ''}</button>`
                         : '';
-                    // WARP supports awg/awg2/awg3 only (not awg_legacy), and the
+                    // WARP supports awg/awg2/awg3 and xray (not awg_legacy), and the
                     // button is revealed once /warp/status reports the plugin.
-                    const warpExitBtn = ['awg', 'awg2', 'awg3'].includes(protoBase(proto))
+                    const warpExitBtn = ['awg', 'awg2', 'awg3', 'xray'].includes(protoBase(proto))
                         ? `<button class="btn btn-secondary btn-sm warp-exit-btn hidden" data-warp-proto="${escapeHtml(proto)}" onclick="openWarpInstanceModal('${proto}')" title="${_('srv_warp_instance_btn_title')}">☁️</button>`
                         : '';
                     const ep = PUBLIC_ENDPOINTS[proto];
@@ -11481,6 +11481,8 @@
         // without these entries the card would show a generic message.
         srv_warp_install_failed: 'srv_warp_err_install_failed',
         srv_warp_repair_failed: 'srv_warp_err_repair_failed',
+        // A restored backup carries the tunnel without the identity it needs.
+        srv_warp_needs_rebind: 'srv_warp_err_needs_rebind',
     };
 
     function warpAggregate() {
@@ -11497,12 +11499,13 @@
         return agg === 'installed' || agg === 'degraded';
     }
 
-    // WARP has no host-level binary: wgcf and warp0.conf live inside an
-    // AmneziaWG container. A host without such an instance (an exit-only node)
-    // cannot take WARP at all, so the marketplace says so instead of offering
-    // an install the backend would refuse.
+    // WARP has no host-level binary: wgcf and the identity live inside an
+    // AmneziaWG container or beside an Xray configuration. A host without such
+    // an instance (an exit-only node) cannot take WARP at all, so the
+    // marketplace says so instead of offering an install the backend would
+    // refuse.
     function warpHasTargetInstance() {
-        const isTarget = proto => ['awg', 'awg2', 'awg3'].includes(protoBase(proto));
+        const isTarget = proto => ['awg', 'awg2', 'awg3', 'xray'].includes(protoBase(proto));
         const known = Array.isArray(SERVER_PROTOCOL_KEYS) ? SERVER_PROTOCOL_KEYS : [];
         if (known.some(isTarget)) return true;
         // The status poll may report an instance the page snapshot predates.
@@ -11535,7 +11538,7 @@
         return instances.find(item => item && item.protocol === proto) || null;
     }
 
-    // ===== Per-instance WARP exit: cloud button on every AWG instance =====
+    // ===== Per-instance WARP exit: cloud button on every AmneziaWG and Xray instance =====
     // The button lives in the protocol control row, which /check rebuilds from
     // scratch, so its visibility and label are refreshed from warpStatus here
     // instead of being baked into the row markup.
@@ -11615,15 +11618,26 @@
         if (!detailsEl) return;
         const yesNo = value => escapeHtml(_(value ? 'srv_warp_instance_yes' : 'srv_warp_instance_no'));
         const stateLabel = escapeHtml(_(stateKey));
+        const isXray = protoBase(proto) === 'xray';
         const rows = [
             [_('srv_warp_instance_proto'), escapeHtml(proto)],
             [_('srv_warp_instance_state_label'), stateLabel],
-            [_('srv_warp_instance_mtu'), inst.client_mtu ? escapeHtml(String(inst.client_mtu)) : '—'],
+        ];
+        // An Xray instance has no client MTU budget; what its user can check
+        // is the address Cloudflare saw the tunnel come from.
+        if (isXray) {
+            rows.push([_('srv_warp_instance_egress'), inst.egress_ip ? escapeHtml(inst.egress_ip) : '—']);
+        } else {
+            rows.push([_('srv_warp_instance_mtu'), inst.client_mtu ? escapeHtml(String(inst.client_mtu)) : '—']);
+        }
+        rows.push(
             [_('srv_warp_instance_dns'), yesNo(inst.dns_via_warp)],
             [_('srv_warp_instance_registered'), yesNo(inst.registered)],
-            [_('srv_warp_instance_quarantine'), yesNo(inst.quarantine)],
-            [_('srv_warp_instance_stale'), yesNo(inst.state_stale)],
-        ];
+        );
+        // Quarantine is how an AmneziaWG instance is parked after failed
+        // handshakes; an Xray outbound is simply not bound until it is proven.
+        if (!isXray) rows.push([_('srv_warp_instance_quarantine'), yesNo(inst.quarantine)]);
+        rows.push([_('srv_warp_instance_stale'), yesNo(inst.state_stale)]);
         const table = rows.map(([label, value]) =>
             `<div class="protocol-info-item"><span class="protocol-info-label">${escapeHtml(label)}</span><span class="protocol-info-value">${value}</span></div>`
         ).join('');
@@ -11678,8 +11692,12 @@
         const proto = warpSelectedProtocol();
         const instance = warpInstanceFor(proto);
         const linked = !!(instance && instance.link_active);
+        // An instance whose configuration still carries a tunnel it has no
+        // identity for is cut off and not linked: linking binds it again,
+        // unlinking takes the dead tunnel out.
+        const needsRebind = !!(instance && instance.needs_rebind);
         if (linkBtn) linkBtn.disabled = warpBusy || !warpIsInstalled() || !proto || linked;
-        if (unlinkBtn) unlinkBtn.disabled = warpBusy || !proto || !linked;
+        if (unlinkBtn) unlinkBtn.disabled = warpBusy || !proto || !(linked || needsRebind);
     }
 
     function renderWarpCard() {
@@ -11976,11 +11994,12 @@
         // Source instances of the selected source server.
         fillWarpImportSourceProtocols();
 
-        // Target instances on this server: every registered AWG instance.
+        // Target instances on this server: every registered AmneziaWG and
+        // Xray instance.
         if (targetSel) {
             const known = Array.isArray(SERVER_PROTOCOL_KEYS) ? SERVER_PROTOCOL_KEYS : [];
             const targets = known.filter(proto =>
-                ['awg', 'awg2', 'awg3'].includes(protoBase(proto)));
+                ['awg', 'awg2', 'awg3', 'xray'].includes(protoBase(proto)));
             targetSel.innerHTML = targets.map(proto =>
                 `<option value="${escapeHtml(proto)}">${escapeHtml(proto)}</option>`
             ).join('');
@@ -12046,7 +12065,7 @@
         renderWarpCard();
         let started = false;
         try {
-            // Host-level install: no protocol means every registered AWG
+            // Host-level install: no protocol means every registered
             // instance; Update passes one explicitly.
             const body = protocol ? {protocol} : {};
             const res = await warpPostWithTos('install', body);
