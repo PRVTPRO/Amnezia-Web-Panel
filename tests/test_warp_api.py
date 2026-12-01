@@ -424,9 +424,10 @@ class WarpApiTests(unittest.TestCase):
 
     # ----- POST guards -----------------------------------------------------
 
-    def test_install_with_non_awg_protocol_is_409(self):
+    def test_install_with_unsupported_protocol_is_409(self):
+        # wireguard is a real protocol the WARP consumer set does not include.
         response = self.post('install', {'server_uid': 'srv-uid',
-                                         'protocol': 'xray', 'accept_tos': True})
+                                         'protocol': 'wireguard', 'accept_tos': True})
         self.assertEqual(response.status_code, 409, response.text)
         self.assertEqual(response.json()['code'],
                          'srv_warp_protocol_unsupported')
