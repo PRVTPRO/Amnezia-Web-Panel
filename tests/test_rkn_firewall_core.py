@@ -611,15 +611,19 @@ class Sandbox:
         self._write_iptables('ip6tables', 'ipt6.json')
         self._write_ipset()
         self._write_restore(RESTORE_NAMES)
-        # На Linux-раннере в PATH есть настоящий iptables-legacy/ip6tables-legacy,
-        # и он просачивался в песочницу: detect_backend видел «второй backend» и
-        # честно возвращал mismatch. Кладём поверх свои заглушки с ПУСТЫМ
-        # состоянием: legacy-цепочки не видны, поведение совпадает с хостом без
-        # legacy. Тесты, которым нужен legacy-backend, вызывают add_legacy() и
-        # перезаписывают их настоящими заглушками со своим состоянием.
-        if os.name == 'posix':
-            self._write_iptables('iptables-legacy', 'ipt4l.json')
-            self._write_iptables('ip6tables-legacy', 'ipt6l.json')
+        # На Linux-раннере настоящие iptables/iptables-legacy лежат в /usr/sbin
+        # и /sbin. Песочница подменяет их заглушками, но detect_backend видит и
+        # системные бинари, если они остались в PATH. Поэтому системные sbin-
+        # каталоги из PATH песочницы исключаем: нужные утилиты (tar, sha256sum,
+        # flock) живут в /usr/bin, а таблицы — только наши заглушки.
+        path_parts = [str(self.bin)]
+        for part in os.environ.get('PATH', '').split(os.pathsep):
+            if not part:
+                continue
+            if os.name == 'posix' and part.rstrip('/') in ('/usr/sbin', '/sbin', '/usr/local/sbin'):
+                continue
+            path_parts.append(part)
+        self.env['PATH'] = os.pathsep.join(path_parts)
 
     def _write_bytes(self, path, text):
         path.write_bytes(text.replace('\r\n', '\n').encode('utf-8'))
