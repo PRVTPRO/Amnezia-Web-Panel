@@ -48,11 +48,13 @@ jobs:
             container: debian:12
             slug: debian-12
             suite: scripts
+            deps: true
           - label: debian:13 (container, py3.13)
             os: ubuntu-latest
             container: debian:13
             slug: debian-13
             suite: scripts
+            deps: false
     steps:
       # apt идёт раньше checkout: в debian:11/12 нет git, а actions/checkout
       # берёт его из PATH контейнера (node раннер подкладывает сам).
@@ -112,7 +114,13 @@ jobs:
         run: |
           python3 -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install pytest
+          if [ "${{ matrix.deps }}" = "true" ]; then
+            # boot_restore импортирует app.py: нужны fastapi/starlette/pydantic
+            # и остальные зависимости панели.
+            .venv/bin/python -m pip install pytest -r requirements.txt
+          else
+            .venv/bin/python -m pip install pytest
+          fi
 
       - name: Run RKN tests (panel level on runner)
         if: matrix.suite == 'full'
@@ -136,11 +144,12 @@ jobs:
         run: |
           # Контейнер без iptables/ipset/nft: песочница подменяет их заглушками,
           # и системные бинари не просачиваются в detect_backend.
-          .venv/bin/python -m pytest \
-            tests/test_rkn_firewall_core.py \
-            tests/test_rkn_boot_restore.py \
-            tests/test_rkn_installer_matrix.py \
-            -q -rs
+          files="tests/test_rkn_firewall_core.py tests/test_rkn_installer_matrix.py"
+          if [ "${{ matrix.deps }}" = "true" ]; then
+            # boot_restore импортирует app.py — только там, где стоят зависимости
+            files="$files tests/test_rkn_boot_restore.py"
+          fi
+          .venv/bin/python -m pytest $files -q -rs
 
   netns:
     name: netns / ubuntu-22.04 (root, реальные пакеты)
