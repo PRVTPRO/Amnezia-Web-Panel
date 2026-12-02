@@ -10,6 +10,7 @@
 """
 import json
 import os
+import pathlib
 import re
 import shutil
 import signal
@@ -2694,6 +2695,73 @@ class ColdStartTransactionTests(SandboxCase):
         self.assertEqual(mutations, [])
         status = self.sb.driver('cmd_status', env=env)
         self.assertIn('cold_start: ok', status.stdout)
+
+
+class LogUnlimitedTests(SandboxCase):
+    """2A: LOG-правила без --limit, чтобы флуд сканов не резался молча."""
+
+    def test_log_rules_have_no_rate_limit(self):
+        proc = self.sb.run_code('chain_rules 4 "$IN_CHAIN"')
+        out = proc.stdout
+        self.assertNotIn('-m limit', out,
+                         'LOG-правило всё ещё с rate-limit: флуд сканов теряется')
+        self.assertIn('--log-prefix "RKN_EXTRA_IN "', out)
+
+    def test_out_log_rule_has_no_rate_limit(self):
+        proc = self.sb.run_code('chain_rules 4 "$OUT_CHAIN"')
+        self.assertNotIn('-m limit', proc.stdout)
+        self.assertIn('--log-prefix "RKN_EXTRA_OUT "', proc.stdout)
+
+
+class ScanAgentReasonTests(unittest.TestCase):
+    """3A: агент пишет причину, а не тишину."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='rkn-agent-'))
+        self.conf = self.tmp / 'conf'
+        self.conf.mkdir()
+        (self.conf / 'log_in').write_text('off', encoding='utf-8')
+        (self.conf / 'log_out').write_text('off', encoding='utf-8')
+        self.out = self.tmp / 'scans.json'
+        self.bin = self.tmp / 'bin'
+        self.bin.mkdir(exist_ok=True)
+        (self.bin / 'flock').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        (self.bin / 'flock').chmod(0o755)
+        self.env = dict(os.environ, CONF_DIR=str(self.conf),
+                        OUT_FILE=str(self.out),
+                        RKN_AGENT_LOCK_FILE=str(self.tmp / 'agent.lock'),
+                        PATH=str(self.bin) + os.pathsep + os.environ.get('PATH', ''))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _write_agent(self):
+        body = (pathlib.Path(__file__).resolve().parents[1] / 'scripts'
+                / 'rknblock' / 'rkn-agent.sh').read_bytes()
+        body = body.replace(b'\r\n', b'\n').decode('utf-8')
+        body = body.replace('LOCK_FILE="/run/rkn-agent.lock"',
+                            'LOCK_FILE="${RKN_AGENT_LOCK_FILE:-/run/rkn-agent.lock}"')
+        path = self.tmp / 'agent.sh'
+        path.write_text(body, encoding='utf-8')
+        path.chmod(0o755)
+        return str(path)
+
+    def test_reason_written_when_logging_disabled(self):
+        proc = subprocess.run([BASH, self._write_agent()], capture_output=True,
+                              text=True, timeout=60, env=self.env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        text = self.out.read_text(encoding='utf-8') if self.out.exists() else ''
+        self.assertIn('logging_disabled:both_flags_off', text, "причина в файле: %s" % text)
+        self.assertIn('"dir":"sys"', text)
+
+    def test_no_false_reason_when_logging_on(self):
+        (self.conf / 'log_in').write_text('on', encoding='utf-8')
+        (self.conf / 'log_out').write_text('off', encoding='utf-8')
+        # без journalctl в PATH причина «канал сломан» честная, но «logging_disabled» нет
+        env = dict(self.env, PATH=str(self.bin) + os.pathsep + os.environ.get('PATH', ''))
+        proc = subprocess.run([BASH, self._write_agent()], capture_output=True,
+                              text=True, timeout=60, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        text = self.out.read_text(encoding='utf-8') if self.out.exists() else ''
+        self.assertNotIn('logging_disabled', text)
 
 
 class LockBusyStderrTests(SandboxCase):

@@ -1078,7 +1078,7 @@ chain_rules() { # $1=fam(4|6) $2=chain
         "$IN_CHAIN")
             if [ "$fam" = "6" ]; then set="$IN_SET6"; prefix="RKN_EXTRA_IN6"; else set="$IN_SET4"; prefix="RKN_EXTRA_IN"; fi
             if log_flag log_in; then
-                echo "-A $chain -m set --match-set $set src -m conntrack --ctstate NEW -m limit --limit 10/min -j LOG --log-prefix \"$prefix \""
+                echo "-A $chain -m set --match-set $set src -m conntrack --ctstate NEW -j LOG --log-prefix \"$prefix \""
             fi
             if block_flag block_in; then
                 echo "-A $chain -m set --match-set $set src -m conntrack --ctstate NEW -j DROP"
@@ -1087,7 +1087,7 @@ chain_rules() { # $1=fam(4|6) $2=chain
         "$OUT_CHAIN")
             if [ "$fam" = "6" ]; then set="$OUT_SET6"; prefix="RKN_EXTRA_OUT6"; else set="$OUT_SET4"; prefix="RKN_EXTRA_OUT"; fi
             if log_flag log_out; then
-                echo "-A $chain -m set --match-set $set dst -m limit --limit 10/min -j LOG --log-prefix \"$prefix \""
+                echo "-A $chain -m set --match-set $set dst -j LOG --log-prefix \"$prefix \""
             fi
             if block_flag block_out; then
                 echo "-A $chain -p tcp -m set --match-set $set dst -j REJECT --reject-with tcp-reset"
