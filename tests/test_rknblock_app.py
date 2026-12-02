@@ -209,7 +209,8 @@ class SudoExecutionTests(SshCase):
                 self.assertNotIn('curl', normal)
                 install_cmd = panel_app._rkn_install_script('preflight')
                 self.assertIn('base64 -d | tar xzf', install_cmd)
-                self.assertIn('install-rkn-extra.sh preflight', install_cmd)
+                self.assertRegex(install_cmd,
+                                 r'install-rkn-extra\.sh"? preflight')
                 self.assertNotIn('raw.githubusercontent', install_cmd)
                 self.assertEqual(panel_app.RKN_INSTALL_CMD,
                                  str(Path(__file__).resolve().parents[1] / 'scripts' / 'rknblock' / 'install-rkn-extra.sh'))
