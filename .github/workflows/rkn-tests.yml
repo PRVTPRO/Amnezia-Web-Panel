@@ -62,7 +62,11 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            python3 python3-venv iptables ipset iproute2 curl bash ca-certificates git zstd
+            python3 python3-venv bash coreutils tar curl ca-certificates git zstd
+          # iptables/ipset/nft намеренно НЕ ставим: песочница подменяет их
+          # заглушками, а реальные бинари в PATH ломают detect_backend
+          # (он видит настоящий legacy и честно возвращает mismatch).
+          # Живые правила проверяет отдельный джоб netns.
 
       - uses: actions/checkout@v4
 
@@ -110,15 +114,16 @@ jobs:
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/python -m pip install pytest
 
-      - name: Run RKN tests (full suite on runner)
+      - name: Run RKN tests (panel level on runner)
         if: matrix.suite == 'full'
         run: |
+          # На ubuntu-раннере в PATH есть настоящие iptables/iptables-legacy,
+          # поэтому песочные тесты (firewall_core, boot_restore) здесь не гоняем:
+          # они идут в чистых контейнерах. Здесь — панельный слой, которому нужны
+          # реальные зависимости (fastapi/paramiko) и текст app.py.
           python -m pytest \
-            tests/test_rkn_firewall_core.py \
-            tests/test_rkn_boot_restore.py \
-            tests/test_rknblock_verification.py \
             tests/test_rkn_panel_integration.py \
-            tests/test_rkn_installer_matrix.py \
+            tests/test_rknblock_verification.py \
             -q -rs
 
       # В контейнерах Debian гоняем только тесты, которым нужны bash/iptables/
@@ -129,11 +134,11 @@ jobs:
       - name: Run RKN tests (script suite in container)
         if: matrix.suite == 'scripts'
         run: |
-          # test_rknblock_verification импортирует app.py и требует fastapi,
-          # которого нет в контейнере без зависимостей панели. Этот файл
-          # проверяется на ubuntu-раннерах, здесь — только скриптовая логика.
+          # Контейнер без iptables/ipset/nft: песочница подменяет их заглушками,
+          # и системные бинари не просачиваются в detect_backend.
           .venv/bin/python -m pytest \
             tests/test_rkn_firewall_core.py \
+            tests/test_rkn_boot_restore.py \
             tests/test_rkn_installer_matrix.py \
             -q -rs
 
