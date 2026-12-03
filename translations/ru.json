@@ -1495,6 +1495,7 @@
   "copy_instance_log": "Журнал",
   "copy_instance_connections": "Скопировано привязок: {n}",
   "copy_instance_disk_low": "Копия: свободно {free} МБ на цели, для образа нужно ~{need} МБ",
+  "copy_instance_endpoint_conflict": "Порт {port} уже проброшен на цели правилом NAT; пользователи могут не получить доступ к копии — освободите порт или выберите другой",
   "last_seen": "Последняя активность",
   "xray_fingerprint_title": "Xray: отпечаток клиента",
   "xray_fingerprint_label": "uTLS-отпечаток",

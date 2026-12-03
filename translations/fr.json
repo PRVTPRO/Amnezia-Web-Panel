@@ -1495,6 +1495,7 @@
   "copy_instance_log": "Journal",
   "copy_instance_connections": "Liaisons utilisateur copiées : {n}",
   "copy_instance_disk_low": "Copie : {free} Mo libres sur la cible, l’image nécessite ~{need} Mo",
+  "copy_instance_endpoint_conflict": "Le port {port} est déjà redirigé sur la cible par une règle NAT existante ; les utilisateurs pourraient ne pas atteindre la copie — libérez le port ou choisissez-en un autre",
   "last_seen": "Dernière activité",
   "xray_fingerprint_title": "Empreinte Xray",
   "xray_fingerprint_label": "Empreinte uTLS",

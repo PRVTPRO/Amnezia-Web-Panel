@@ -1495,6 +1495,7 @@
   "copy_instance_log": "ژورنال",
   "copy_instance_connections": "پیوندهای کاربر کپی‌شده: {n}",
   "copy_instance_disk_low": "کپی: {free} مگابایت فضای آزاد روی مقصد، تصویر به حدود {need} مگابایت نیاز دارد",
+  "copy_instance_endpoint_conflict": "پورت {port} روی مقصد توسط یک قانون NAT موجود هدایت می‌شود؛ کاربران ممکن نتوانند به نسخه وصل شوند—پورت را آزاد کنید یا پورت دیگری انتخاب کنید",
   "last_seen": "آخرین فعالیت",
   "xray_fingerprint_title": "اثر انگشت Xray",
   "xray_fingerprint_label": "اثر انگشت uTLS",

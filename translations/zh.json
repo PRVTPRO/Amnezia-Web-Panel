@@ -1495,6 +1495,7 @@
   "copy_instance_log": "日志",
   "copy_instance_connections": "已复制用户绑定：{n}",
   "copy_instance_disk_low": "复制：目标剩余 {free} MB，镜像约需 {need} MB",
+  "copy_instance_endpoint_conflict": "目标上已有 NAT 规则占用端口 {port}；用户可能无法连接到副本——请释放该端口或选择其他端口",
   "last_seen": "最近活动",
   "xray_fingerprint_title": "Xray 指纹",
   "xray_fingerprint_label": "uTLS 指纹",

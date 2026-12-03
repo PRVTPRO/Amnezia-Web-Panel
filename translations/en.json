@@ -1495,6 +1495,7 @@
   "copy_instance_log": "Journal",
   "copy_instance_connections": "{n} user bindings copied",
   "copy_instance_disk_low": "Copy: {free} MB free on the target, the image needs ~{need} MB",
+  "copy_instance_endpoint_conflict": "Port {port} is already forwarded on the target by an existing NAT rule; users may not reach the copy — free the port or choose another one",
   "last_seen": "Last activity",
   "xray_fingerprint_title": "Xray fingerprint",
   "xray_fingerprint_label": "uTLS fingerprint",
