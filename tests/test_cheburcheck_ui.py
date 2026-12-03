@@ -18,9 +18,9 @@ STYLE = (ROOT / 'static' / 'css' / 'style.css').read_text(encoding='utf-8')
 def _seed(tmp, settings, servers=None):
     import app
     servers = servers or [
-        {'name': 'FINN', 'host': '95.81.126.149', 'ssh_port': 54645, 'uid': 'u1',
+        {'name': 'host-a', 'host': '192.0.2.11', 'ssh_port': 2222, 'uid': 'u1',
          'protocols': {'awg': {'public_host': 'vpn.example.com'}}},
-        {'name': 'EURO', 'host': '46.30.41.17', 'ssh_port': 1803, 'uid': 'u2',
+        {'name': 'host-b', 'host': '192.0.2.12', 'ssh_port': 2222, 'uid': 'u2',
          'protocols': {'xray': {}}},
     ]
     df = Path(tmp) / 'data.json'

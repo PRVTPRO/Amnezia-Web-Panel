@@ -1,0 +1,1502 @@
+[
+  {
+    "asn": 200350,
+    "holder": "YandexCloud",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 54,
+    "addresses": 248064,
+    "score": 140,
+    "text": "YandexCloud "
+  },
+  {
+    "asn": 34665,
+    "holder": "PINDC-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 172,
+    "addresses": 81152,
+    "score": 140,
+    "text": "PINDC-AS "
+  },
+  {
+    "asn": 208677,
+    "holder": "CLOUDRU-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 103,
+    "addresses": 68608,
+    "score": 140,
+    "text": "CLOUDRU-AS "
+  },
+  {
+    "asn": 48282,
+    "holder": "VDSINA-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 181,
+    "addresses": 46336,
+    "score": 140,
+    "text": "VDSINA-AS "
+  },
+  {
+    "asn": 47723,
+    "holder": "Softline_DC",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 45,
+    "addresses": 27136,
+    "score": 140,
+    "text": "Softline_DC "
+  },
+  {
+    "asn": 211183,
+    "holder": "AdminVPS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 101,
+    "addresses": 25856,
+    "score": 140,
+    "text": "AdminVPS "
+  },
+  {
+    "asn": 48209,
+    "holder": "LANCRONIX-AS",
+    "desc": "Moscow, Russia; http://www.lancronix.ru",
+    "country": "RU",
+    "prefixes": 15,
+    "addresses": 22528,
+    "score": 140,
+    "text": "LANCRONIX-AS Moscow, Russia; http://www.lancronix.ru"
+  },
+  {
+    "asn": 206805,
+    "holder": "T1CLOUD-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 40,
+    "addresses": 21504,
+    "score": 140,
+    "text": "T1CLOUD-AS "
+  },
+  {
+    "asn": 25532,
+    "holder": "MASTERHOST-AS",
+    "desc": "Moscow, Russia",
+    "country": "RU",
+    "prefixes": 35,
+    "addresses": 19712,
+    "score": 140,
+    "text": "MASTERHOST-AS Moscow, Russia"
+  },
+  {
+    "asn": 208349,
+    "holder": "O2CLOUDRU",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 17,
+    "addresses": 5888,
+    "score": 140,
+    "text": "O2CLOUDRU "
+  },
+  {
+    "asn": 48399,
+    "holder": "AS-LINXDATACENTER",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 13,
+    "addresses": 5376,
+    "score": 140,
+    "text": "AS-LINXDATACENTER "
+  },
+  {
+    "asn": 211642,
+    "holder": "AdminVPS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 7,
+    "addresses": 1792,
+    "score": 140,
+    "text": "AdminVPS "
+  },
+  {
+    "asn": 51789,
+    "holder": "TimewebCloud",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 768,
+    "score": 140,
+    "text": "TimewebCloud "
+  },
+  {
+    "asn": 208502,
+    "holder": "DSC-AS",
+    "desc": "JSC \"Data Storage Center\"; +------------------------------------------------------+; | Uplinks |; +---------------------",
+    "country": "RU",
+    "prefixes": 2,
+    "addresses": 512,
+    "score": 140,
+    "text": "DSC-AS JSC \"Data Storage Center\"; +------------------------------------------------------+; | Uplinks |; +------------------------------------------------------+; +------------------------------------------------------+"
+  },
+  {
+    "asn": 47528,
+    "holder": "RU-PITER-IX-VKZ",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 256,
+    "score": 140,
+    "text": "RU-PITER-IX-VKZ "
+  },
+  {
+    "asn": 211114,
+    "holder": "asDataCenter",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 256,
+    "score": 140,
+    "text": "asDataCenter "
+  },
+  {
+    "asn": 49505,
+    "holder": "SELECTEL",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 675,
+    "addresses": 577280,
+    "score": 80,
+    "text": "SELECTEL "
+  },
+  {
+    "asn": 50340,
+    "holder": "SELECTEL-MSK",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 567,
+    "addresses": 445952,
+    "score": 80,
+    "text": "SELECTEL-MSK "
+  },
+  {
+    "asn": 9123,
+    "holder": "TimeWeb-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 939,
+    "addresses": 240384,
+    "score": 80,
+    "text": "TimeWeb-AS "
+  },
+  {
+    "asn": 198610,
+    "holder": "BEGET-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 532,
+    "addresses": 233216,
+    "score": 80,
+    "text": "BEGET-AS "
+  },
+  {
+    "asn": 13238,
+    "holder": "YANDEX",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 30,
+    "addresses": 196608,
+    "score": 80,
+    "text": "YANDEX "
+  },
+  {
+    "asn": 47764,
+    "holder": "VK-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 101,
+    "addresses": 152320,
+    "score": 80,
+    "text": "VK-AS "
+  },
+  {
+    "asn": 197695,
+    "holder": "AS-REGRU",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 478,
+    "addresses": 130048,
+    "score": 80,
+    "text": "AS-REGRU "
+  },
+  {
+    "asn": 210644,
+    "holder": "AEZA-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 300,
+    "addresses": 91648,
+    "score": 80,
+    "text": "AEZA-AS "
+  },
+  {
+    "asn": 31257,
+    "holder": "ORIONNET-KRK",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 63,
+    "addresses": 83456,
+    "score": 80,
+    "text": "ORIONNET-KRK "
+  },
+  {
+    "asn": 47541,
+    "holder": "VKONTAKTE-SPB-AS",
+    "desc": "http://vk.com",
+    "country": "RU",
+    "prefixes": 21,
+    "addresses": 80384,
+    "score": 80,
+    "text": "VKONTAKTE-SPB-AS http://vk.com"
+  },
+  {
+    "asn": 31163,
+    "holder": "MF-KAVKAZ-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 246,
+    "addresses": 74496,
+    "score": 80,
+    "text": "MF-KAVKAZ-AS "
+  },
+  {
+    "asn": 48096,
+    "holder": "ITGRAD",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 124,
+    "addresses": 41728,
+    "score": 80,
+    "text": "ITGRAD "
+  },
+  {
+    "asn": 48287,
+    "holder": "RU-CENTER",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 40,
+    "addresses": 39168,
+    "score": 80,
+    "text": "RU-CENTER "
+  },
+  {
+    "asn": 48781,
+    "holder": "AVK-COM-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 8,
+    "addresses": 37376,
+    "score": 80,
+    "text": "AVK-COM-AS "
+  },
+  {
+    "asn": 39494,
+    "holder": "RU-CENTER-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 28,
+    "addresses": 22016,
+    "score": 80,
+    "text": "RU-CENTER-AS "
+  },
+  {
+    "asn": 44112,
+    "holder": "SWEB-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 36,
+    "addresses": 21504,
+    "score": 80,
+    "text": "SWEB-AS "
+  },
+  {
+    "asn": 41535,
+    "holder": "RUSONYX-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 16,
+    "addresses": 20224,
+    "score": 80,
+    "text": "RUSONYX-AS "
+  },
+  {
+    "asn": 50427,
+    "holder": "ORIONNET-ABK",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 26,
+    "addresses": 13568,
+    "score": 80,
+    "text": "ORIONNET-ABK "
+  },
+  {
+    "asn": 216246,
+    "holder": "RU-AEZA-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 50,
+    "addresses": 12800,
+    "score": 80,
+    "text": "RU-AEZA-AS "
+  },
+  {
+    "asn": 44534,
+    "holder": "yandex-office",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 21,
+    "addresses": 12800,
+    "score": 80,
+    "text": "yandex-office "
+  },
+  {
+    "asn": 49403,
+    "holder": "AVK-WELLCOM-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 22,
+    "addresses": 11264,
+    "score": 80,
+    "text": "AVK-WELLCOM-AS "
+  },
+  {
+    "asn": 61976,
+    "holder": "SELECTEL-NSK",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 10,
+    "addresses": 10496,
+    "score": 80,
+    "text": "SELECTEL-NSK "
+  },
+  {
+    "asn": 205952,
+    "holder": "RUSONYX-AERO",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 17,
+    "addresses": 8960,
+    "score": 80,
+    "text": "RUSONYX-AERO "
+  },
+  {
+    "asn": 48541,
+    "holder": "NVKZ-STREAM-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 6,
+    "addresses": 8704,
+    "score": 80,
+    "text": "NVKZ-STREAM-AS "
+  },
+  {
+    "asn": 57010,
+    "holder": "CLODO-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 8,
+    "addresses": 5120,
+    "score": 80,
+    "text": "CLODO-AS "
+  },
+  {
+    "asn": 50022,
+    "holder": "ORIONNET-MNSK",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 4608,
+    "score": 80,
+    "text": "ORIONNET-MNSK "
+  },
+  {
+    "asn": 43720,
+    "holder": "TVK-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 6,
+    "addresses": 4352,
+    "score": 80,
+    "text": "TVK-AS "
+  },
+  {
+    "asn": 28709,
+    "holder": "VKONTAKTE-REGIONAL-CDN",
+    "desc": "Regional CDN http://vk.com",
+    "country": "RU",
+    "prefixes": 14,
+    "addresses": 3584,
+    "score": 80,
+    "text": "VKONTAKTE-REGIONAL-CDN Regional CDN http://vk.com"
+  },
+  {
+    "asn": 47654,
+    "holder": "VKS-internet",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 12,
+    "addresses": 3072,
+    "score": 80,
+    "text": "VKS-internet "
+  },
+  {
+    "asn": 208221,
+    "holder": "ORIONNET-BRK",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 8,
+    "addresses": 3072,
+    "score": 80,
+    "text": "ORIONNET-BRK "
+  },
+  {
+    "asn": 62459,
+    "holder": "DUBROVKA-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 7,
+    "addresses": 2560,
+    "score": 80,
+    "text": "DUBROVKA-AS "
+  },
+  {
+    "asn": 50712,
+    "holder": "KAVKAZNET",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 2560,
+    "score": 80,
+    "text": "KAVKAZNET "
+  },
+  {
+    "asn": 204137,
+    "holder": "ORIONNET-IRK",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 2,
+    "addresses": 2304,
+    "score": 80,
+    "text": "ORIONNET-IRK "
+  },
+  {
+    "asn": 47542,
+    "holder": "VKONTAKTE-MSK-CDN-AS",
+    "desc": "Moscow CDN http://vk.com",
+    "country": "RU",
+    "prefixes": 7,
+    "addresses": 2048,
+    "score": 80,
+    "text": "VKONTAKTE-MSK-CDN-AS Moscow CDN http://vk.com"
+  },
+  {
+    "asn": 35165,
+    "holder": "ASWEBMAX",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 2048,
+    "score": 80,
+    "text": "ASWEBMAX "
+  },
+  {
+    "asn": 60034,
+    "holder": "SOFTLINE-INTG",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 4,
+    "addresses": 1024,
+    "score": 80,
+    "text": "SOFTLINE-INTG "
+  },
+  {
+    "asn": 62331,
+    "holder": "TVK-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 4,
+    "addresses": 1024,
+    "score": 80,
+    "text": "TVK-AS "
+  },
+  {
+    "asn": 60863,
+    "holder": "VK-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 1024,
+    "score": 80,
+    "text": "VK-AS "
+  },
+  {
+    "asn": 213506,
+    "holder": "VKUSVILL-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 768,
+    "score": 80,
+    "text": "VKUSVILL-AS "
+  },
+  {
+    "asn": 207581,
+    "holder": "VKONTAKTE-SPBKM-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 2,
+    "addresses": 512,
+    "score": 80,
+    "text": "VKONTAKTE-SPBKM-AS "
+  },
+  {
+    "asn": 212883,
+    "holder": "ORION",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 2,
+    "addresses": 512,
+    "score": 80,
+    "text": "ORION "
+  },
+  {
+    "asn": 213533,
+    "holder": "BEGET-REGION",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 2,
+    "addresses": 512,
+    "score": 80,
+    "text": "BEGET-REGION "
+  },
+  {
+    "asn": 56336,
+    "holder": "VKN",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 512,
+    "score": 80,
+    "text": "VKN "
+  },
+  {
+    "asn": 56649,
+    "holder": "ASPETROVKA",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 512,
+    "score": 80,
+    "text": "ASPETROVKA "
+  },
+  {
+    "asn": 198639,
+    "holder": "ASSOZVEZDIEORIONA",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 512,
+    "score": 80,
+    "text": "ASSOZVEZDIEORIONA "
+  },
+  {
+    "asn": 29043,
+    "holder": "VKE-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 256,
+    "score": 80,
+    "text": "VKE-AS "
+  },
+  {
+    "asn": 39561,
+    "holder": "AS-REGRU",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 256,
+    "score": 80,
+    "text": "AS-REGRU "
+  },
+  {
+    "asn": 57637,
+    "holder": "GOVKHABARK",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 256,
+    "score": 80,
+    "text": "GOVKHABARK "
+  },
+  {
+    "asn": 60980,
+    "holder": "ORIONNET-ZLGK",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 256,
+    "score": 80,
+    "text": "ORIONNET-ZLGK "
+  },
+  {
+    "asn": 62243,
+    "holder": "VKONTAKTE-SPBZN-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 256,
+    "score": 80,
+    "text": "VKONTAKTE-SPBZN-AS "
+  },
+  {
+    "asn": 200619,
+    "holder": "VKT-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 256,
+    "score": 80,
+    "text": "VKT-AS "
+  },
+  {
+    "asn": 203699,
+    "holder": "Chernogolovka-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 256,
+    "score": 80,
+    "text": "Chernogolovka-AS "
+  },
+  {
+    "asn": 210725,
+    "holder": "GLAVKINO-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 256,
+    "score": 80,
+    "text": "GLAVKINO-AS "
+  },
+  {
+    "asn": 28890,
+    "holder": "INSYS-AS",
+    "desc": "INSYS ISP; INSYS Ekaterinburg,N-Tagil,Pervouralsk,Asbest,V-Pyshma,Sredneuralsk; ----------------------------------------",
+    "country": "RU",
+    "prefixes": 26,
+    "addresses": 88320,
+    "score": 60,
+    "text": "INSYS-AS INSYS ISP; INSYS Ekaterinburg,N-Tagil,Pervouralsk,Asbest,V-Pyshma,Sredneuralsk; -------------------------------------------------------------; EKATERINBURG UPLINKS; -------------------------------------------------------------; --------------------------------------------------------------; INTERNET EXCHANGE; --------------------------------------------------------------; ---------------------------------------------------------; DIRECT PROVIDER EXCHANGE; ---------------------------------------------------------; ---------------------------------------------------------; Customers; ---------------------------------------------------------; +-------------------------------------------------------; | FOR MORE INFO OF BGP; | CONNECTIONS IN EKATERINBURG; | CONTACT NOC; | 911@profintel.ru; +-------------------------------------------------------"
+  },
+  {
+    "asn": 42132,
+    "holder": "Radionet-AS",
+    "desc": "==Vodocomfort==; ==Montaj_Kontakt==; ==SITY_M_Development=; == LLC Telekonika ==; ==TELEKONIKA-IX-AS==",
+    "country": "RU",
+    "prefixes": 107,
+    "addresses": 68608,
+    "score": 60,
+    "text": "Radionet-AS ==Vodocomfort==; ==Montaj_Kontakt==; ==SITY_M_Development=; == LLC Telekonika ==; ==TELEKONIKA-IX-AS=="
+  },
+  {
+    "asn": 41745,
+    "holder": "FORTIS-AS",
+    "desc": "Hosting services",
+    "country": "RU",
+    "prefixes": 254,
+    "addresses": 65024,
+    "score": 60,
+    "text": "FORTIS-AS Hosting services"
+  },
+  {
+    "asn": 34879,
+    "holder": "CCT-AS",
+    "desc": "NGENIX",
+    "country": "RU",
+    "prefixes": 102,
+    "addresses": 29440,
+    "score": 60,
+    "text": "CCT-AS NGENIX"
+  },
+  {
+    "asn": 56694,
+    "holder": "SmartApe",
+    "desc": "--------/W-IX/--------",
+    "country": "RU",
+    "prefixes": 28,
+    "addresses": 21760,
+    "score": 60,
+    "text": "SmartApe --------/W-IX/--------"
+  },
+  {
+    "asn": 59504,
+    "holder": "vpsville-AS",
+    "desc": "Hosting vpsville.ru",
+    "country": "RU",
+    "prefixes": 51,
+    "addresses": 14848,
+    "score": 60,
+    "text": "vpsville-AS Hosting vpsville.ru"
+  },
+  {
+    "asn": 31483,
+    "holder": "ERTELECOM-DC-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 22,
+    "addresses": 13568,
+    "score": 60,
+    "text": "ERTELECOM-DC-AS "
+  },
+  {
+    "asn": 56864,
+    "holder": "WELLSERVER-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 14,
+    "addresses": 13312,
+    "score": 60,
+    "text": "WELLSERVER-AS "
+  },
+  {
+    "asn": 35278,
+    "holder": "SPRINTHOST",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 32,
+    "addresses": 12800,
+    "score": 60,
+    "text": "SPRINTHOST "
+  },
+  {
+    "asn": 216334,
+    "holder": "LandVPS-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 48,
+    "addresses": 12288,
+    "score": 60,
+    "text": "LandVPS-AS "
+  },
+  {
+    "asn": 39153,
+    "holder": "CO-TPTEL-AS1",
+    "desc": "==TELEKONIKA-IX-AS==",
+    "country": "RU",
+    "prefixes": 4,
+    "addresses": 11264,
+    "score": 60,
+    "text": "CO-TPTEL-AS1 ==TELEKONIKA-IX-AS=="
+  },
+  {
+    "asn": 41722,
+    "holder": "MIRAN-AS",
+    "desc": "Miran DC",
+    "country": "RU",
+    "prefixes": 42,
+    "addresses": 10752,
+    "score": 60,
+    "text": "MIRAN-AS Miran DC"
+  },
+  {
+    "asn": 8291,
+    "holder": "RSNET-AS",
+    "desc": "RSNET; Russian State Internet Network; Moscow; Upstream; Peering; Clients; MSK-IX",
+    "country": "RU",
+    "prefixes": 15,
+    "addresses": 10496,
+    "score": 60,
+    "text": "RSNET-AS RSNET; Russian State Internet Network; Moscow; Upstream; Peering; Clients; MSK-IX"
+  },
+  {
+    "asn": 12616,
+    "holder": "HOSTING-MSK",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 19,
+    "addresses": 8704,
+    "score": 60,
+    "text": "HOSTING-MSK "
+  },
+  {
+    "asn": 62082,
+    "holder": "HOSTLAND",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 22,
+    "addresses": 8448,
+    "score": 60,
+    "text": "HOSTLAND "
+  },
+  {
+    "asn": 197765,
+    "holder": "ITPARK_DC",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 19,
+    "addresses": 8192,
+    "score": 60,
+    "text": "ITPARK_DC "
+  },
+  {
+    "asn": 214721,
+    "holder": "PHOENIX-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 16,
+    "addresses": 8192,
+    "score": 60,
+    "text": "PHOENIX-AS "
+  },
+  {
+    "asn": 197204,
+    "holder": "Telemaks",
+    "desc": "--------------------- UPLINKS ---------------------------; -------------------- IPV6 UPLINKS -----------------------; --",
+    "country": "RU",
+    "prefixes": 12,
+    "addresses": 8192,
+    "score": 60,
+    "text": "Telemaks --------------------- UPLINKS ---------------------------; -------------------- IPV6 UPLINKS -----------------------; -------------------- SEA-IX -----------------------; -------------------- MSK-IX -----------------------; -------------------COMMUNITY DESCRIPTION------------------"
+  },
+  {
+    "asn": 51698,
+    "holder": "ACTIVEHOST-RU-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 17,
+    "addresses": 7168,
+    "score": 60,
+    "text": "ACTIVEHOST-RU-AS "
+  },
+  {
+    "asn": 197460,
+    "holder": "ZENCOM-AS",
+    "desc": "FORTEX; NAUKANET; ZENCOM-TELECOMNET; GOLITSYNO TELECOM; DREAMLINE; TRC Odincovo; LIFESTREAM; Piter-IX MSK; Piter-IX SPB",
+    "country": "RU",
+    "prefixes": 11,
+    "addresses": 6144,
+    "score": 60,
+    "text": "ZENCOM-AS FORTEX; NAUKANET; ZENCOM-TELECOMNET; GOLITSYNO TELECOM; DREAMLINE; TRC Odincovo; LIFESTREAM; Piter-IX MSK; Piter-IX SPB"
+  },
+  {
+    "asn": 212441,
+    "holder": "CLOUDASSETS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 21,
+    "addresses": 5376,
+    "score": 60,
+    "text": "CLOUDASSETS "
+  },
+  {
+    "asn": 216365,
+    "holder": "CLOUD_SOLUTIONS_2",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 14,
+    "addresses": 5376,
+    "score": 60,
+    "text": "CLOUD_SOLUTIONS_2 "
+  },
+  {
+    "asn": 210656,
+    "holder": "YACLOUDBMS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 9,
+    "addresses": 5376,
+    "score": 60,
+    "text": "YACLOUDBMS "
+  },
+  {
+    "asn": 209805,
+    "holder": "SBCLOUD",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 17,
+    "addresses": 5120,
+    "score": 60,
+    "text": "SBCLOUD "
+  },
+  {
+    "asn": 64439,
+    "holder": "RocketCloud",
+    "desc": "RocketCloud.ru",
+    "country": "RU",
+    "prefixes": 19,
+    "addresses": 4864,
+    "score": 60,
+    "text": "RocketCloud RocketCloud.ru"
+  },
+  {
+    "asn": 219506,
+    "holder": "TURTLEGUARD-CLOUD-AS",
+    "desc": "-----BEGIN TOKEN-----cf399d74dd84f233b1d4017f6f3f8ff406599088e6063010315f51ed90454962e1acf806a69fe63e401b6ec1cd9e563f735",
+    "country": "RU",
+    "prefixes": 18,
+    "addresses": 4608,
+    "score": 60,
+    "text": "TURTLEGUARD-CLOUD-AS -----BEGIN TOKEN-----cf399d74dd84f233b1d4017f6f3f8ff406599088e6063010315f51ed90454962e1acf806a69fe63e401b6ec1cd9e563f735b6207071d53284907d526fa3d9fca-----END TOKEN-----; -----BEGIN TOKEN-----ab8fdcfca631c2420f4c11cc84f4d70c7cf2906ddcee2b5dff5472a8dbb18e9531dadcc25d7e130c796f45899852b8345ad50f52f9135c8ed5894b9801586e1b-----END TOKEN-----"
+  },
+  {
+    "asn": 44812,
+    "holder": "IPSERVER-RU-NET",
+    "desc": "Fiord",
+    "country": "RU",
+    "prefixes": 15,
+    "addresses": 4608,
+    "score": 60,
+    "text": "IPSERVER-RU-NET Fiord"
+  },
+  {
+    "asn": 200487,
+    "holder": "OOOVPS-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 16,
+    "addresses": 4096,
+    "score": 60,
+    "text": "OOOVPS-AS "
+  },
+  {
+    "asn": 202423,
+    "holder": "MGNHost-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 16,
+    "addresses": 4096,
+    "score": 60,
+    "text": "MGNHost-AS "
+  },
+  {
+    "asn": 35295,
+    "holder": "PETERHOST-PITER",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 6,
+    "addresses": 4096,
+    "score": 60,
+    "text": "PETERHOST-PITER "
+  },
+  {
+    "asn": 49834,
+    "holder": "BESTHOSTING",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 5,
+    "addresses": 4096,
+    "score": 60,
+    "text": "BESTHOSTING "
+  },
+  {
+    "asn": 48848,
+    "holder": "RU-TELSERVT-MIX-AS",
+    "desc": "Telekom Servis T at Moscow, MMTS9",
+    "country": "RU",
+    "prefixes": 2,
+    "addresses": 4096,
+    "score": 60,
+    "text": "RU-TELSERVT-MIX-AS Telekom Servis T at Moscow, MMTS9"
+  },
+  {
+    "asn": 209207,
+    "holder": "DHOST-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 15,
+    "addresses": 3840,
+    "score": 60,
+    "text": "DHOST-AS "
+  },
+  {
+    "asn": 62261,
+    "holder": "MSK-IX-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 12,
+    "addresses": 3840,
+    "score": 60,
+    "text": "MSK-IX-AS "
+  },
+  {
+    "asn": 216368,
+    "holder": "PINVDS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 12,
+    "addresses": 3840,
+    "score": 60,
+    "text": "PINVDS "
+  },
+  {
+    "asn": 43297,
+    "holder": "VDS-TELECOM",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 14,
+    "addresses": 3584,
+    "score": 60,
+    "text": "VDS-TELECOM "
+  },
+  {
+    "asn": 34959,
+    "holder": "PROCLOUD",
+    "desc": "PROCLOUD MSK",
+    "country": "RU",
+    "prefixes": 5,
+    "addresses": 3584,
+    "score": 60,
+    "text": "PROCLOUD PROCLOUD MSK"
+  },
+  {
+    "asn": 43048,
+    "holder": "mitigator-cloud",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 7,
+    "addresses": 3328,
+    "score": 60,
+    "text": "mitigator-cloud "
+  },
+  {
+    "asn": 47989,
+    "holder": "MOSINFOCOM-AS",
+    "desc": "Mosinfocom Llc; ---; PEERING at MSK-IX, SPB-IX and direct links:; ---",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 3328,
+    "score": 60,
+    "text": "MOSINFOCOM-AS Mosinfocom Llc; ---; PEERING at MSK-IX, SPB-IX and direct links:; ---"
+  },
+  {
+    "asn": 202984,
+    "holder": "team-host",
+    "desc": "TEAM-HOST AS RU",
+    "country": "RU",
+    "prefixes": 12,
+    "addresses": 3072,
+    "score": 60,
+    "text": "team-host TEAM-HOST AS RU"
+  },
+  {
+    "asn": 214891,
+    "holder": "CLOUDRIX-RU",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 10,
+    "addresses": 2560,
+    "score": 60,
+    "text": "CLOUDRIX-RU "
+  },
+  {
+    "asn": 48430,
+    "holder": "FIRSTDC-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 4,
+    "addresses": 2560,
+    "score": 60,
+    "text": "FIRSTDC-AS "
+  },
+  {
+    "asn": 44094,
+    "holder": "WEBHOST1-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 9,
+    "addresses": 2304,
+    "score": 60,
+    "text": "WEBHOST1-AS "
+  },
+  {
+    "asn": 198769,
+    "holder": "LLC3DATADC",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 9,
+    "addresses": 2304,
+    "score": 60,
+    "text": "LLC3DATADC "
+  },
+  {
+    "asn": 25446,
+    "holder": "ERTH-CLOUD-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 6,
+    "addresses": 2304,
+    "score": 60,
+    "text": "ERTH-CLOUD-AS "
+  },
+  {
+    "asn": 204576,
+    "holder": "k12-servermall",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 6,
+    "addresses": 2304,
+    "score": 60,
+    "text": "k12-servermall "
+  },
+  {
+    "asn": 60162,
+    "holder": "CLOUDDC-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 4,
+    "addresses": 2304,
+    "score": 60,
+    "text": "CLOUDDC-AS "
+  },
+  {
+    "asn": 215037,
+    "holder": "DATARUCLOUD",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 4,
+    "addresses": 2304,
+    "score": 60,
+    "text": "DATARUCLOUD "
+  },
+  {
+    "asn": 48108,
+    "holder": "VIRTUALDC",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 7,
+    "addresses": 2048,
+    "score": 60,
+    "text": "VIRTUALDC "
+  },
+  {
+    "asn": 50166,
+    "holder": "RTCLOUD-AS",
+    "desc": "RUSSIA, Novosibirsk",
+    "country": "RU",
+    "prefixes": 4,
+    "addresses": 2048,
+    "score": 60,
+    "text": "RTCLOUD-AS RUSSIA, Novosibirsk"
+  },
+  {
+    "asn": 206767,
+    "holder": "TIONIX-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 2048,
+    "score": 60,
+    "text": "TIONIX-AS "
+  },
+  {
+    "asn": 49874,
+    "holder": "ERTH-DC",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 1,
+    "addresses": 2048,
+    "score": 60,
+    "text": "ERTH-DC "
+  },
+  {
+    "asn": 42151,
+    "holder": "P24-CLOUD",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 7,
+    "addresses": 1792,
+    "score": 60,
+    "text": "P24-CLOUD "
+  },
+  {
+    "asn": 211530,
+    "holder": "Cloudstack",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 7,
+    "addresses": 1792,
+    "score": 60,
+    "text": "Cloudstack "
+  },
+  {
+    "asn": 61111,
+    "holder": "RTCLOUD-2ND-AS",
+    "desc": "RUSSIA",
+    "country": "RU",
+    "prefixes": 6,
+    "addresses": 1792,
+    "score": 60,
+    "text": "RTCLOUD-2ND-AS RUSSIA"
+  },
+  {
+    "asn": 13302,
+    "holder": "LINKEY-CLOUD",
+    "desc": "St.-Petersburg, Russia",
+    "country": "RU",
+    "prefixes": 4,
+    "addresses": 1792,
+    "score": 60,
+    "text": "LINKEY-CLOUD St.-Petersburg, Russia"
+  },
+  {
+    "asn": 197165,
+    "holder": "HORIZONVPS-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 6,
+    "addresses": 1536,
+    "score": 60,
+    "text": "HORIZONVPS-AS "
+  },
+  {
+    "asn": 203493,
+    "holder": "YACOLO-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 5,
+    "addresses": 1536,
+    "score": 60,
+    "text": "YACOLO-AS "
+  },
+  {
+    "asn": 8484,
+    "holder": "NCLOUDTECH-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 1536,
+    "score": 60,
+    "text": "NCLOUDTECH-AS "
+  },
+  {
+    "asn": 61960,
+    "holder": "cloudlab-as",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 2,
+    "addresses": 1536,
+    "score": 60,
+    "text": "cloudlab-as "
+  },
+  {
+    "asn": 208777,
+    "holder": "RU-LANCLOUD-AS01",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 2,
+    "addresses": 1536,
+    "score": 60,
+    "text": "RU-LANCLOUD-AS01 "
+  },
+  {
+    "asn": 200563,
+    "holder": "SPRINTHOST",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 4,
+    "addresses": 1280,
+    "score": 60,
+    "text": "SPRINTHOST "
+  },
+  {
+    "asn": 202058,
+    "holder": "PTK-AS",
+    "desc": "+-------------------------------------------------------; | Upstream; +-------------------------------------------------",
+    "country": "RU",
+    "prefixes": 4,
+    "addresses": 1280,
+    "score": 60,
+    "text": "PTK-AS +-------------------------------------------------------; | Upstream; +-------------------------------------------------------; -- GetNet-PermiX --; -- GetNet-Main --; -- DomRu --; -- Impuls --"
+  },
+  {
+    "asn": 9032,
+    "holder": "LIDER-RF-DC",
+    "desc": "Moscow, Russia",
+    "country": "RU",
+    "prefixes": 2,
+    "addresses": 1280,
+    "score": 60,
+    "text": "LIDER-RF-DC Moscow, Russia"
+  },
+  {
+    "asn": 200389,
+    "holder": "IDB-DC",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 2,
+    "addresses": 1280,
+    "score": 60,
+    "text": "IDB-DC "
+  },
+  {
+    "asn": 49395,
+    "holder": "RTCLOUD-3RD-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 4,
+    "addresses": 1024,
+    "score": 60,
+    "text": "RTCLOUD-3RD-AS "
+  },
+  {
+    "asn": 50465,
+    "holder": "IQHost",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 4,
+    "addresses": 1024,
+    "score": 60,
+    "text": "IQHost "
+  },
+  {
+    "asn": 56923,
+    "holder": "VIRTUALFORT-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 4,
+    "addresses": 1024,
+    "score": 60,
+    "text": "VIRTUALFORT-AS "
+  },
+  {
+    "asn": 219305,
+    "holder": "elenahost",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 4,
+    "addresses": 1024,
+    "score": 60,
+    "text": "elenahost "
+  },
+  {
+    "asn": 34901,
+    "holder": "GDC-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 1024,
+    "score": 60,
+    "text": "GDC-AS "
+  },
+  {
+    "asn": 58292,
+    "holder": "ASCLOUDTECHNOLOGY",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 1024,
+    "score": 60,
+    "text": "ASCLOUDTECHNOLOGY "
+  },
+  {
+    "asn": 57973,
+    "holder": "CLOUDGAMING-REGION-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 768,
+    "score": 60,
+    "text": "CLOUDGAMING-REGION-AS "
+  },
+  {
+    "asn": 62004,
+    "holder": "CLOUDPRO",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 768,
+    "score": 60,
+    "text": "CLOUDPRO "
+  },
+  {
+    "asn": 200401,
+    "holder": "BITRIX-1BX-HOST-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 768,
+    "score": 60,
+    "text": "BITRIX-1BX-HOST-AS "
+  },
+  {
+    "asn": 211830,
+    "holder": "FirstVPS-LTD",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 768,
+    "score": 60,
+    "text": "FirstVPS-LTD "
+  },
+  {
+    "asn": 213787,
+    "holder": "CLOUDRACK-AS",
+    "desc": "Internet Network Services; https://cloudrack.ru",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 768,
+    "score": 60,
+    "text": "CLOUDRACK-AS Internet Network Services; https://cloudrack.ru"
+  },
+  {
+    "asn": 215601,
+    "holder": "ALLHOSTINGS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 3,
+    "addresses": 768,
+    "score": 60,
+    "text": "ALLHOSTINGS "
+  },
+  {
+    "asn": 56437,
+    "holder": "ASVDC-NETWORK",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 2,
+    "addresses": 768,
+    "score": 60,
+    "text": "ASVDC-NETWORK "
+  },
+  {
+    "asn": 201499,
+    "holder": "SPRINTHOST",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 2,
+    "addresses": 768,
+    "score": 60,
+    "text": "SPRINTHOST "
+  },
+  {
+    "asn": 3284,
+    "holder": "ServiceCloud-AS",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 2,
+    "addresses": 512,
+    "score": 60,
+    "text": "ServiceCloud-AS "
+  },
+  {
+    "asn": 51666,
+    "holder": "AS-OKHOST-LLC",
+    "desc": "",
+    "country": "RU",
+    "prefixes": 2,
+    "addresses": 512,
+    "score": 60,
+    "text": "AS-OKHOST-LLC "
+  }
+]

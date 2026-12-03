@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic RKN extra block jump reconcile
+
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=60
+AccuracySec=5s
+Unit=rkn-extra-block-ensure.service
+
+[Install]
+WantedBy=timers.target

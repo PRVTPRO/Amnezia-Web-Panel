@@ -22,7 +22,9 @@ from unittest.mock import Mock, patch
 from fastapi.responses import JSONResponse
 from managers.ssh_manager import SSHManager
 
-FUNCTIONS = {'_rkn_ssh_run', '_rkn_run_cmd', '_rkn_record',
+FUNCTIONS = {'_rkn_ssh_run', '_rkn_ssh_capture', '_rkn_run_cmd',
+             '_rkn_run_with_upgrade', '_rkn_needs_upgrade',
+             '_rkn_record', '_rkn_mark_uninstall_error',
              '_rkn_server_index', '_rkn_store_record', '_rkn_drop_record',
              'api_rknblock_uninstall',
              'api_rknblock_enable', 'api_rknblock_update'}
@@ -47,7 +49,8 @@ def isolated_panel():
         'get_ssh': Mock(), 'load_data': Mock(), 'save_data': Mock(),
         '_check_admin': Mock(return_value=True),
         'RKN_FLAG_CACHE': {}, 'RKN_INSTALL_CMD': 'install-cmd',
-        'RKN_SCRIPT_URL': 'https://example.test/rkn.sh',
+        'RKN_UNINSTALL_PROBE': 'PROBE',
+        '_rkn_bundled_run_cmd': lambda sub: 'BUNDLED ' + sub,
         'BaseModel': BaseModelStub,
         'asyncio': __import__('asyncio'),
         'DATA_LOCK': __import__('asyncio').Lock(),
@@ -74,6 +77,8 @@ class SshCase(unittest.TestCase):
 
     def _run_sudo(self, cmd, timeout=60):
         self.ran.append((cmd, timeout))
+        if cmd == 'PROBE':
+            return ('', '', 0)
         if self.fail_next:
             return ('', 'boom', 1)
         return ('ok', '', 0)
@@ -85,12 +90,18 @@ class SshCase(unittest.TestCase):
 
 
 class RunCmdTests(SshCase):
-    def test_run_cmd_fetches_fresh_script_to_tmp(self):
-        cmd = self.panel['_rkn_run_cmd']('uninstall')
-        self.assertIn('curl -fsSL https://example.test/rkn.sh', cmd)
-        self.assertIn('mktemp -d /tmp/amnezia-rkn.', cmd)
-        self.assertIn('bash "$tmp_dir/rkn-extra-block-run.sh" uninstall', cmd)
-        self.assertIn('trap \'rm -rf -- "$tmp_dir"\' EXIT', cmd)
+    def test_run_cmd_uses_installed_copy_without_network(self):
+        for sub in ('uninstall', 'on', 'off', 'update',
+                    'set block_in=on block_out=off log_in=on log_out=off',
+                    'clearscans'):
+            with self.subTest(sub=sub):
+                cmd = self.panel['_rkn_run_cmd'](sub)
+                self.assertIn('/usr/local/sbin/rkn-extra-block', cmd)
+                self.assertIn('"$rkn_cmd" ' + sub + ';', cmd)
+                self.assertIn('RKN_SCRIPT_MISSING', cmd)
+                self.assertNotIn('curl', cmd)
+                self.assertNotIn('raw.githubusercontent', cmd)
+                self.assertLess(len(cmd), 2000)
 
 
 class SudoExecutionTests(SshCase):
@@ -190,23 +201,17 @@ class SudoExecutionTests(SshCase):
                 if username != 'root':
                     self.assertNotEqual(ssh.run_sudo_command(payload)[2], 0)
                 self.assertIsNone(asyncio.run(self.panel['_rkn_ssh_run'](self.server, payload, 5)))
-                # Execute the actual command builders with inert download and
-                # install doubles: no remote script or system path is touched.
-                tree = ast.parse((Path(__file__).resolve().parents[1] / 'app.py').read_text(encoding='utf-8'))
-                constants = [n for n in tree.body if isinstance(n, ast.Assign)
-                             and any(isinstance(t, ast.Name) and t.id == 'RKN_RAW_BASE' for t in n.targets)]
-                namespace = {}
-                exec(compile(ast.Module(body=constants, type_ignores=[]), '<rkn-constants>', 'exec'), namespace)
-                scripts = [self.panel['_rkn_run_cmd'](sub)
-                    for sub in ('uninstall', 'on', 'off', 'update', 'set block_in=on block_out=off log_in=on log_out=off')]
-                for script in scripts:
-                    self.assertEqual(ssh.run_sudo_script(script, timeout=5), ('script-root', '', 0))
-                # The install payload is the bundled phased installer, embedded
-                # as base64: it must never be executed locally by this test.
+                # Command builders are pure strings: the normal path targets the
+                # installed copy and the install path is a bundled tar payload.
                 import app as panel_app
+                normal = panel_app._rkn_run_cmd('on')
+                self.assertIn('/usr/local/sbin/rkn-extra-block', normal)
+                self.assertNotIn('curl', normal)
                 install_cmd = panel_app._rkn_install_script('preflight')
-                self.assertIn("bash \"$tmp_dir/install-rkn-extra.sh\" preflight", install_cmd)
-                self.assertIn("printf '%s' '", install_cmd)
+                self.assertIn('base64 -d | tar xzf', install_cmd)
+                self.assertRegex(install_cmd,
+                                 r'install-rkn-extra\.sh"? preflight')
+                self.assertNotIn('raw.githubusercontent', install_cmd)
                 self.assertEqual(panel_app.RKN_INSTALL_CMD,
                                  str(Path(__file__).resolve().parents[1] / 'scripts' / 'rknblock' / 'install-rkn-extra.sh'))
 
@@ -485,7 +490,8 @@ class UninstallTests(SshCase):
         result = self.call()
         self.assertEqual(result, {'status': 'success', 'installed': False})
         self.assertNotIn('rknblock', self.server)
-        self.assertIn('uninstall', self.ran[0][0])
+        self.assertEqual(self.ran[0][0], 'BUNDLED uninstall')
+        self.assertEqual(self.ran[1][0], 'PROBE')
         self.assertNotIn(0, self.panel['RKN_FLAG_CACHE'])
 
     def test_uninstall_failure_keeps_record(self):
@@ -494,6 +500,38 @@ class UninstallTests(SshCase):
         resp = self.call()
         self.assertEqual(resp.status_code, 500)
         self.assertIn('rknblock', self.server)
+
+    def test_uninstall_residue_keeps_record_and_last_error(self):
+        self.server['rknblock'] = {'installed': True, 'enabled': True}
+
+        def run(cmd, timeout=60):
+            self.ran.append((cmd, timeout))
+            if cmd == 'PROBE':
+                return ('LEFTOVER_PATH:/etc/rkn-extra-block', '', 1)
+            return ('ok', '', 0)
+
+        self.panel['get_ssh'].return_value.run_sudo_script = run
+        resp = self.call()
+        self.assertEqual(resp.status_code, 500)
+        self.assertIn('LEFTOVER_PATH', json.loads(resp.body)['error'])
+        self.assertTrue(self.server['rknblock']['installed'])
+        self.assertIn('LEFTOVER_PATH', self.server['rknblock']['last_error'])
+        self.assertIn(0, self.panel['RKN_FLAG_CACHE'])
+
+    def test_uninstall_probe_outage_keeps_record(self):
+        self.server['rknblock'] = {'installed': True, 'enabled': True}
+
+        def run(cmd, timeout=60):
+            self.ran.append((cmd, timeout))
+            if cmd == 'PROBE':
+                raise OSError('ssh down')
+            return ('ok', '', 0)
+
+        self.panel['get_ssh'].return_value.run_sudo_script = run
+        resp = self.call()
+        self.assertEqual(resp.status_code, 500)
+        self.assertTrue(self.server['rknblock']['installed'])
+        self.assertIn('probe failed', self.server['rknblock']['last_error'])
 
 
 class EnableTests(SshCase):
@@ -512,13 +550,13 @@ class EnableTests(SshCase):
         self.assertEqual(result, {'status': 'success', 'enabled': False})
         self.assertEqual(self.server['rknblock'],
                          {'installed': True, 'enabled': False, 'last_error': None})
-        self.assertIn(' off;', self.ran[0][0].split('rkn-extra-block-run.sh', 1)[1])
+        self.assertIn('"$rkn_cmd" off;', self.ran[0][0])
 
     def test_enable_runs_on(self):
         self.server['rknblock'] = {'installed': True, 'enabled': False}
         result = self.call(True)
         self.assertEqual(result, {'status': 'success', 'enabled': True})
-        self.assertIn(' on;', self.ran[0][0].split('rkn-extra-block-run.sh', 1)[1])
+        self.assertIn('"$rkn_cmd" on;', self.ran[0][0])
 
     def test_enable_failure_keeps_previous_record(self):
         self.server['rknblock'] = {'installed': True, 'enabled': True}
@@ -542,7 +580,7 @@ class UpdateTests(SshCase):
         self.server['rknblock'] = {'installed': True, 'enabled': True}
         result = self.call()
         self.assertEqual(result, {'status': 'success', 'updated': True})
-        self.assertIn(' update;', self.ran[0][0])
+        self.assertIn('"$rkn_cmd" update;', self.ran[0][0])
         self.assertEqual(self.ran[0][1], 300)
 
 
@@ -553,8 +591,8 @@ class ScansResponseTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[1] / 'app.py'
         tree = ast.parse(path.read_text(encoding='utf-8'))
         nodes = [n for n in tree.body
-                 if isinstance(n, (ast.AsyncFunctionDef, ast.FunctionDef)) and n.name in ('api_rkn_scans', '_rkn_server_index')]
-        assert len(nodes) == 2
+                 if isinstance(n, (ast.AsyncFunctionDef, ast.FunctionDef)) and n.name in ('api_rkn_scans', '_rkn_server_index', '_rkn_health_is_ok')]
+        assert len(nodes) == 3
         for node in nodes:
             node.decorator_list = []
         namespace = {
@@ -592,11 +630,32 @@ class ScansResponseTests(unittest.TestCase):
     def test_live_running_and_healthy_flags(self):
         result = self._run(
             {'flag_enabled': True, 'agent_state': 'on', 'sets_ok': True,
-             'health': 'ok', 'problems': [],
+             'health': 'ok', 'firewall_health': 'ok', 'lists_health': 'ok',
+             'problems': [],
              'sets': {'in4': 1151, 'in6': 21, 'out4': 204, 'out6': 3}},
             {'installed': True, 'enabled': True})
         self.assertTrue(result['running'])
         self.assertTrue(result['healthy'])
+
+    def test_idle_is_running_but_not_healthy(self):
+        result = self._run(
+            {'flag_enabled': True, 'agent_state': 'on', 'sets_ok': True,
+             'health': 'idle', 'firewall_health': 'idle', 'lists_health': 'ok',
+             'problems': ['health_idle'],
+             'sets': {'in4': 1151, 'in6': 21, 'out4': 204, 'out6': 3}},
+            {'installed': True, 'enabled': True})
+        self.assertTrue(result['running'])
+        self.assertFalse(result['healthy'])
+
+    def test_firewall_failed_is_not_healthy(self):
+        result = self._run(
+            {'flag_enabled': True, 'agent_state': 'on', 'sets_ok': True,
+             'health': 'ok', 'firewall_health': 'failed', 'lists_health': 'ok',
+             'problems': ['firewall_failed'],
+             'sets': {'in4': 1151, 'in6': 21, 'out4': 204, 'out6': 3}},
+            {'installed': True, 'enabled': True})
+        self.assertTrue(result['running'])
+        self.assertFalse(result['healthy'])
 
     def test_empty_sets_make_running_unhealthy(self):
         result = self._run(

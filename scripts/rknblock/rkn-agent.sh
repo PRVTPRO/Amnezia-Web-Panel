@@ -7,20 +7,48 @@
 
 set -u
 
-MAP_FILE="/etc/rkn-extra-block/nets.map"
-OUT_FILE="/var/log/rkn-scans.json"
-SINCE_FILE="/etc/rkn-extra-block/scanlog.since"
-MAX_LINES=5000
-LOCK_FILE="/run/rkn-agent.lock"
-
+CONF_DIR="${CONF_DIR:-/etc/rkn-extra-block}"
+MAP_FILE="${MAP_FILE:-$CONF_DIR/nets.map}"
+OUT_FILE="${OUT_FILE:-/var/log/rkn-scans.json}"
+SINCE_FILE="${SINCE_FILE:-$CONF_DIR/scanlog.since}"
+MAX_LINES="${RKN_AGENT_MAX_LINES:-5000}"
+LOCK_FILE="${RKN_AGENT_LOCK_FILE:-/run/rkn-agent.lock}"
+mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
 exec 9>"$LOCK_FILE" || exit 1
 flock -n 9 || exit 0
 
-[ -f "$MAP_FILE" ] || exit 0   # списки ещё не подгружались
 
 ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 since="-65 minutes"
 [ -f "$SINCE_FILE" ] && since="$(cat "$SINCE_FILE")"
+
+# 3A: тишина и «журнал молчит» — разные вещи. Если канал сломаен или
+# журналирование выключено насовсем, пишем причину в тот же JSONL: пустой
+# файл не должен выглядеть как «всё чисто».
+reason() {
+    printf '{"t":"%s","dir":"sys","note":"%s"}\n' "$ts" "$1" >> "$OUT_FILE" 2>/dev/null || true
+}
+
+# Проверки канала — ДО раннего выхода по отсутствию карты: «нечего писать»
+# и «канал сломан» различаются причиной, а не молчанием.
+# Флаги журналирования лежат в $CONF_DIR; по умолчанию on.
+_flag() { [ -f "$CONF_DIR/$1" ] && cat "$CONF_DIR/$1" || echo on; }
+if [ "$(_flag log_in)" = "off" ] && [ "$(_flag log_out)" = "off" ]; then
+    reason "logging_disabled:both_flags_off"
+    exit 0
+fi
+
+if ! command -v journalctl >/dev/null 2>&1; then
+    reason "journalctl_unavailable"
+    exit 0
+fi
+
+if ! journalctl -k --no-pager --since '-1 minute' >/dev/null 2>&1; then
+    reason "journal_kernel_unreadable"
+    exit 0
+fi
+
+[ -f "$MAP_FILE" ] || exit 0   # списки ещё не подгружались
 
 journalctl -k --no-pager --since "$since" 2>/dev/null | grep "RKN_EXTRA" | \
 MAP_FILE="$MAP_FILE" TS="$ts" awk '

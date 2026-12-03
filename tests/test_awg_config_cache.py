@@ -186,7 +186,7 @@ class ServerConfigCacheTests(unittest.TestCase):
     def test_silent_config_copy_failure_aborts_disable(self):
         """docker cp reports success but the peer stays in the container
         config: the table must NOT be flipped to enabled=false (the
-        EUROBYTE half-disabled-peer incident)."""
+        host-c half-disabled-peer incident)."""
         self.ssh.files[CLIENTS_TABLE] = self._table_with_peer_b(enabled=True)
         table_before = self.ssh.files[CLIENTS_TABLE]
         real = self.ssh.run_sudo_command

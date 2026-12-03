@@ -1177,7 +1177,7 @@ class AWGManager:
     def _host_ipv6_info(self):
         """Global addresses, default route and the system IPv6 switch.
 
-        Все пять host-проб идут одним SSH-вызовом: на MAMKAM каждая лишняя
+        Все пять host-проб идут одним SSH-вызовом: на host-b каждая лишняя
         команда стоила ~0.2-0.4 с, а /ip-status вызывается на каждой загрузке
         страницы и раз в минуту поллингом.
         """
@@ -2403,7 +2403,7 @@ docker --version
         # The trailing `echo` inside sh -c matters: when awg0.conf or
         # clientsTable has no trailing newline, `cat` leaves the cursor
         # mid-line and the next marker gets glued to the payload's last
-        # line (observed on FIRSTBYTE: all three containers' dumps merged
+        # line (observed on host-c: all three containers' dumps merged
         # into one section -> the awg2 card counted ~120 union peers).
         cmd = (
             'for c in ' + ' '.join(containers) + '; do '
@@ -2581,7 +2581,7 @@ docker --version
         """Один SSH-вызов на весь IPv6-статус всех запущенных инстансов.
 
         get_ip_status раньше тратил 2-4 команды на инстанс (disable_ipv6,
-        exit0.conf, конфиг, clientsTable): на MAMKAM это 30 команд и ~7.7 с
+        exit0.conf, конфиг, clientsTable): на host-b это 30 команд и ~7.7 с
         на каждой загрузке страницы и раз в минуту поллингом. Здесь всё это
         снимается одним композитным вызовом и кладётся в тот же ssh._awg_batch,
         который читают _get_server_config/_get_clients_table, поэтому
@@ -2606,7 +2606,7 @@ docker --version
         disable_marker = '@@DISABLE_' + uuid.uuid4().hex + '@@'
         exit_marker = '@@EXIT_' + uuid.uuid4().hex + '@@'
         container_marker = '@@CONTAINER_' + uuid.uuid4().hex + '@@'
-        # Всё по одному контейнеру снимается ОДНИМ `docker exec`: на MAMKAM
+        # Всё по одному контейнеру снимается ОДНИМ `docker exec`: на host-b
         # сам exec стоит ~0.25 с, и четыре отдельных exec на инстанс (28 на
         # сервер) съедали больше, чем экономили убранные SSH-круги.
         # `rc=$?` снимается сразу после команды, перевод строки добавляется
@@ -4365,7 +4365,7 @@ x_warp_up() {
                     # batch entry must contain ONE container's files. A mixed
                     # entry (config of container A + clientsTable of container
                     # B) once painted 68 of 71 awg2 peers as 'External' on
-                    # NATA: the table pubkeys must exist in the SAME entry's
+                    # host-a: the table pubkeys must exist in the SAME entry's
                     # config; otherwise drop the entry and read directly.
                     conf_text = batch.get('config') or ''
                     pubkeys = set(re.findall(

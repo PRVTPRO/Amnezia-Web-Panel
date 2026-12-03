@@ -429,6 +429,10 @@ fi
                     f'(this host has {module or "no amneziawg module"}); '
                     'the transit would come up on userspace amneziawg-go')
         self._configure_exit_container(port, net, params)
+        # The container config was rewritten behind the cached copy: drop it
+        # before reading the result, otherwise get_info() (and the record the
+        # caller persists) still reports the previous parameter set.
+        self._invalidate_config_cache(self.PROTOCOL)
         applied = 'syncconf'
         try:
             self._sync_server_config(self.PROTOCOL)
