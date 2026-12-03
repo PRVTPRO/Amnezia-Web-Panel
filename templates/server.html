@@ -10930,7 +10930,8 @@
         const proto = document.getElementById('connProtoSelect').value;
         currentConfigClientId = clientId;
         currentConfigClientName = connName;
-        const canEditCfg = ['awg', 'awg2', 'awg_legacy', 'wireguard'].includes(protoBase(proto));
+        const base = protoBase(proto);
+        const canEditCfg = AWG_PROTOCOLS.includes(base) || base === 'wireguard';
         document.getElementById('saveConnConfigBtn').style.display = canEditCfg ? '' : 'none';
         document.getElementById('configText').readOnly = !canEditCfg;
 
@@ -10968,7 +10969,9 @@
                 currentVpnLink = result.vpn_link || '';
                 currentConfigName = configDownloadStem(result, connName);
                 document.getElementById('configModalTitle').textContent = `${_('config')} — ${connName}`;
-                const cfgTa = document.getElementById('configText'); cfgTa.value = result.config; cfgTa.readOnly = false;
+                const cfgTa = document.getElementById('configText');
+                cfgTa.value = result.config;
+                cfgTa.readOnly = !canEditCfg;
                 document.getElementById('vpnLinkText').textContent = currentVpnLink;
                 switchConfigTab('conf');
                 openModal('configModal');
