@@ -145,6 +145,7 @@ class FakeHost:
         self.fail_host_rm = False
         self.client_id = CLIENT_ID    # what Cloudflare tells about the account
         self.api_status = 200         # the status it answers with
+        self.zeros_alive = False      # a tunnel that only zeros bring up
 
     # -- transport ------------------------------------------------------------
     def run_sudo_command(self, command, timeout=60):
@@ -258,7 +259,11 @@ class FakeHost:
         self.files[CLIENT_PATH] = '%s\n%s\n' % (DEVICE_ID, self.client_id)
         return 'device=%s\nclient_id=%s\n' % (DEVICE_ID, self.client_id), '', 0
 
-    def _trace(self, key):
+    def _trace(self, key, reserved=None):
+        if self.zeros_alive:
+            # Only a device that sends zeros gets a handshake here.
+            alive = list(reserved or []) == [0, 0, 0]
+            return 'fl=123f\nh=1.1.1.1\nip=%s\nts=1.0\nwarp=on\n' % EGRESS if alive else ''
         if key in self.alive:
             return 'fl=123f\nh=1.1.1.1\nip=%s\nts=1.0\nwarp=on\n' % EGRESS
         return ''
@@ -267,14 +272,19 @@ class FakeHost:
         if self.probe_trace is not None:
             trace = self.probe_trace
             return (trace, '', 0) if trace else ('', '', 28)
-        trace = self._trace(live_secret(json.loads(self.files.get(CONFIG_PATH) or '{}')))
+        config = json.loads(self.files.get(CONFIG_PATH) or '{}')
+        live = [item for item in config.get('outbounds') or [] if ws.is_warp_outbound(item)]
+        reserved = (live[0].get('settings') or {}).get('reserved') if live else None
+        trace = self._trace(live_secret(config), reserved)
         return (trace, '', 0) if trace else ('', '', 28)
 
     def _prove(self, payload):
         """What the proof script prints, between its marker lines: the trace
         through the tunnel, the facts about the container, the core's log."""
         config = json.loads(payload)
-        trace = self._trace(live_secret(config))
+        outbound = [item for item in config['outbounds'] if ws.is_warp_outbound(item)][0]
+        reserved = outbound['settings']['reserved']
+        trace = self._trace(outbound['settings']['secretKey'], reserved)
         log = ('Xray 26.11.9 started\n'
                '2026/12/03 19:51:02.094037 [Debug] Routine: handshake worker 16 - started\n'
                '2026/12/03 19:51:02.234090 [Debug] peer(bmXO...fgyo) - Sending handshake initiation\n'
@@ -288,6 +298,7 @@ class FakeHost:
                 'endpoint=162.159.192.1 162.159.193.1 \n'
                 'resolv=127.0.0.11 \n'
                 'direct=warp=off colo=ARN loc=SE \n'
+                'dial=162.159.192.1:2408 \n'
                 '__WARP_CORE__\n%s__WARP_END__\n'
                 % (trace, '0' if trace else '28', log)), '', 0
 
@@ -643,6 +654,15 @@ class XrayManagerWarpTests(unittest.TestCase):
     def lookups(self):
         return [c for c in self.host.commands if 'api.cloudflareclient.com' in c]
 
+    def test_sending_zeros_is_kept_with_the_identity(self):
+        self.with_identity()
+        self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
+        self.manager.warp_send_zeros()
+        self.assertEqual(self.manager.warp_outbound(), ZEROS_OUTBOUND)
+        self.assertNotIn(CLIENT_PATH, self.host.files)
+        # the next link asks Cloudflare again rather than trusting a stale file
+        self.assertEqual(self.manager.warp_client_id(), CLIENT_ID)
+        self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
 
     def test_stale_means_the_configuration_no_longer_matches_the_identity(self):
         self.assertFalse(self.manager.warp_bound())
@@ -725,20 +745,46 @@ class XrayManagerWarpTests(unittest.TestCase):
         self.assertEqual(self.host.script_timeouts, [8 * 7 + 30])
 
     def test_identity_proof_refusal_says_what_it_found(self):
+        # refused with the bytes of the registration and with zeros: both
+        # attempts are named, each with what the next step depends on
         self.host.alive.clear()
         proof = self.manager.warp_prove_identity(OUTBOUND, timeout=3)
         self.assertFalse(proof['ok'])
-        # what the next step depends on: what was sent, curl's exit, the
-        # endpoint, the core's log
-        self.assertTrue(proof['detail'].startswith(
+        self.assertEqual(len(self.host.scripts), 2)
+        first, _, second = proof['detail'].partition(' | reserved=')
+        self.assertTrue(first.startswith(
             'reserved=[1, 165, 214] curl=28 core=running endpoint=162.159.192.1 162.159.193.1'),
             proof['detail'])
-        self.assertIn('direct=warp=off', proof['detail'])
-        self.assertIn('Handshake did not complete after 5 seconds', proof['detail'])
+        self.assertIn('dial=162.159.192.1:2408', first)
+        self.assertIn('direct=warp=off', first)
+        self.assertIn('Handshake did not complete after 5 seconds', first)
+        self.assertTrue(second.startswith('[0, 0, 0] curl=28 core=running'), second)
+        sent = [json.loads([line for line in script.partition("<<'__WARP_PROBE_CONFIG__'\n")[2]
+                            .splitlines() if line.startswith('{')][0])['outbounds'][0]
+                for script in self.host.scripts]
+        self.assertEqual([item['settings']['reserved'] for item in sent],
+                         [[1, 165, 214], [0, 0, 0]])
         # the lines that say nothing, and the stamps before those that do
         self.assertNotIn('Routine:', proof['detail'])
         self.assertNotIn('2026/12/03', proof['detail'])
         self.assertNotIn(PRIVATE_KEY, proof['detail'])
+
+    def test_a_refused_identity_that_sends_zeros_already_gets_no_second_attempt(self):
+        self.host.alive.clear()
+        self.assertFalse(self.manager.warp_prove_identity(ZEROS_OUTBOUND, timeout=2)['ok'])
+        self.assertEqual(len(self.host.scripts), 1)
+
+    def test_zeros_carry_where_the_bytes_of_the_registration_do_not(self):
+        # A network that answers a device sending zeros, and not one sending
+        # the bytes of its registration: from then on the instance sends
+        # what carried.
+        self.host.zeros_alive = True
+        self.with_identity()
+        proof = self.manager.warp_prove_identity(OUTBOUND, timeout=2)
+        self.assertEqual((proof['ok'], proof['ip']), (True, EGRESS))
+        self.assertEqual(len(self.host.scripts), 2)
+        self.assertNotIn(CLIENT_PATH, self.host.files)
+        self.assertEqual(self.manager.warp_outbound(), ZEROS_OUTBOUND)
 
     def test_identity_proof_keeps_the_facts_whatever_the_core_logged(self):
         self.host.alive.add(PRIVATE_KEY)
@@ -755,6 +801,8 @@ class XrayManagerWarpTests(unittest.TestCase):
         self.host.script_failure = ('', 'sudo: a password is required', 1)
         proof = self.manager.warp_prove_identity(OUTBOUND)
         self.assertEqual((proof['ok'], proof['detail']), (False, 'sudo: a password is required'))
+        # nothing ran: a second attempt would run into the same thing
+        self.assertEqual(len(self.host.scripts), 1)
 
     def test_proof_output_is_split_by_its_markers(self):
         split = self.manager._proof_sections
@@ -1203,6 +1251,20 @@ class XrayRuntimeTests(unittest.TestCase):
         (written,) = self.host.writes
         self.assertEqual(written['outbounds'][0], ZEROS_OUTBOUND)
         self.assertTrue(self.record()['warp_link']['active'])
+
+    def test_a_link_on_a_network_that_only_answers_zeros_still_links(self):
+        self.with_identity()
+        self.host.zeros_alive = True
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual(len(self.host.scripts), 2)
+        (written,) = self.host.writes
+        self.assertEqual(written['outbounds'][0], ZEROS_OUTBOUND)
+        record = self.record()
+        self.assertTrue(ws.warp_link(record)['active'])
+        self.assertEqual(record['warp']['repair_state']['state'], 'ok')
+        # and the status agrees with the configuration from then on
+        manager = _manager(self.host, 'xray')
+        self.assertEqual(manager.warp_stale(), (True, False))
 
     def test_a_registered_instance_that_is_not_linked_asks_nothing(self):
         self.with_identity()

@@ -2032,6 +2032,15 @@ echo "client_id=$client"
             self._client_id = self._ask_client_id()
         return self._client_id
 
+    def warp_send_zeros(self):
+        """Keep the client id no longer: the device sends zeros, as one whose
+        client id was never known does. For an identity whose registration
+        bytes were refused while zeros carried a request."""
+        target = shlex.quote('%s/client_id' % self.warp_dir())
+        self.ssh.run_sudo_command(
+            'docker exec %s rm -f %s' % (shlex.quote(self.container_name), target))
+        self._client_id, self._client_id_asked = '', False
+
     def warp_outbound(self):
         """The core's WireGuard outbound for the identity kept here."""
         account, profile = self.warp_identity()
@@ -2174,6 +2183,7 @@ echo "core=$(kill -0 "$core" 2>/dev/null && echo running || echo dead)"
 echo "endpoint=$(nslookup __HOST__ 2>/dev/null | grep -E "^Address:" | grep -v ":53$" | sed -E "s/^Address:[[:space:]]*//" | tr "\\n" " ")"
 echo "resolv=$(grep -E "^nameserver" /etc/resolv.conf 2>/dev/null | tr "\\n" " ")"
 echo "direct=$(curl -s -m 5 __URL__ 2>/dev/null | grep -E "^(warp|colo|loc)=" | tr "\\n" " ")"
+echo "dial=$(grep -E "(dialing to|replace destination with) udp:" /tmp/.warp-probe.log 2>/dev/null | tail -n 1 | sed -E "s/.*udp://")"
 echo __WARP_CORE__
 tail -n __LINES__ /tmp/.warp-probe.log 2>/dev/null
 echo __WARP_END__
@@ -2206,10 +2216,30 @@ __WARP_PROBE_CONFIG__
         the same identity afterwards.
 
         ``detail`` is what a refusal has to go on: the bytes sent in the
-        reserved field, the address the endpoint resolved to, whether the
-        container reaches Cloudflare without the tunnel, and the end of the
-        core's own log.
+        reserved field, the address the core dialled, whether the container
+        reaches Cloudflare without the tunnel, and the end of the core's own
+        log.
+
+        An identity that sends the bytes of its registration gets one more
+        chance with zeros -- what a device whose client id is not known
+        sends, and what wgcf's own users always sent. Should zeros carry,
+        that is what the instance sends from then on.
         """
+        proof = self._prove(outbound, timeout)
+        reserved = ((outbound.get('settings') or {}).get('reserved') or [])
+        if proof['ok'] or not proof['ran'] or not any(reserved):
+            return proof
+        plain = copy.deepcopy(outbound)
+        plain['settings']['reserved'] = [0, 0, 0]
+        second = self._prove(plain, timeout)
+        if not second['ok']:
+            return {'ok': False, 'ip': '',
+                    'detail': '%s | %s' % (proof['detail'], second['detail'])}
+        self.warp_send_zeros()
+        return second
+
+    def _prove(self, outbound, timeout=None):
+        """One throwaway core, one request through its tunnel, the verdict."""
         tries = int(timeout or self.WARP_PROBE_TRIES)
         attempt = self.WARP_PROBE_ATTEMPT
         probe = {'log': {'loglevel': 'debug', 'access': 'none'}, 'inbounds': [],
@@ -2231,17 +2261,22 @@ __WARP_PROBE_CONFIG__
         out, err, code = self.ssh.run_sudo_script(
             script, timeout=tries * (attempt + 1) + 30)
         sections = self._proof_sections(out)
+        # ``ran``: the script printed its markers. Without them nothing was
+        # tried, another attempt would get as far, and the channel's own
+        # words are all there is to say.
+        ran = bool(sections)
+        if not ran:
+            return {'ok': False, 'ip': '', 'ran': False,
+                    'detail': self._probe_detail(out, err, code)}
         through, ip = ws.warp_probe_verdict(sections.get('trace', ''))
         # The facts stay whole, and say what was sent; the core's log is
         # what is cut, at its start.
-        facts = ' '.join(sections.get('facts', '').split())
-        if facts:
-            facts = 'reserved=%s %s' % (outbound['settings']['reserved'], facts)
+        facts = 'reserved=%s %s' % (outbound['settings']['reserved'],
+                                    ' '.join(sections.get('facts', '').split()))
         core = '; '.join(
             line for line in (self._LOG_STAMP.sub('', item.strip())
                               for item in sections.get('core', '').splitlines())
             if line and 'Routine:' not in line
             and not line.startswith('ip='))[-self.WARP_PROOF_DETAIL_CHARS:]
-        detail = ' | '.join(part for part in (facts, core) if part) \
-            or self._probe_detail(out, err, code)
-        return {'ok': through, 'ip': ip, 'detail': detail}
+        detail = ' | '.join(part for part in (facts, core) if part)
+        return {'ok': through, 'ip': ip, 'detail': detail, 'ran': True}
