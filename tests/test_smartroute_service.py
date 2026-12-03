@@ -19,7 +19,7 @@ SUBNET_DEFAULT = f"{AWG_DEFAULTS['subnet_ip']}/{AWG_DEFAULTS['subnet_cidr']}"
 def make_data(installed=True):
     return {'servers': [{
         'uid': 'srv-entry',
-        'name': 'MAMKAM',
+        'name': 'host-b',
         'smartroute': {
             'installed': installed,
             'own_subnets': [],
@@ -783,7 +783,7 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse([c for c in FakeSRM.calls if c[0] == 'enable_instance'])
 
     async def test_reconcile_reapplies_lost_split_routes(self):
-        # Simulates the ZK case: container recreated, table 200 empty, panel
+        # Simulates the host-a case: container recreated, table 200 empty, panel
         # still records the instance as split.
         FakeSRM.throw_routes = 0
         report = await self.svc.reconcile()
@@ -1056,6 +1056,11 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
 
         # with the backoff cleared, a new degradation repairs immediately
         FakeSRM.throw_routes = 0
+        with mock.patch.object(smartroute_service, 'SmartRouteManager', PerHost):
+            report = await self.svc.reconcile()
+        states = {e['server']: e for e in report}
+        self.assertTrue(states['host-b']['repaired'])
+        self.assertEqual(states['BROKEN']['skipped'], 'prefix-list')
         self.now += 60
         await self.svc.reconcile()
         self.assertEqual(len([c for c in FakeSRM.calls if c[0] == 'enable_instance']), 2)
@@ -1112,6 +1117,37 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.awg.dns_writes, [('awg2', '77.88.8.1')])
         self.assertIn(('route_path_for_ip', '77.88.8.1'), FakeSRM.calls)
 
+    # ----- timer migration -----
+
+    async def test_migrate_timer_reports_each_host(self):
+        FakeSRM.migrate_state = 'migrated'
+        report = await self.svc.migrate_timer()
+        self.assertEqual(report[0]['server'], 'host-b')
+        self.assertEqual(report[0]['state'], 'migrated')
+        self.assertIn(('migrate_timer',), FakeSRM.calls)
+
+    async def test_migrate_timer_noop_is_recorded_as_done(self):
+        report = await self.svc.migrate_timer()
+        self.assertEqual(report[0]['state'], 'unchanged')
+        rec = self.store['data']['panel_migrations']['smartroute_timer_v1']
+        self.assertNotIn('pending', rec['hosts']['srv-entry'])
+
+    async def test_migrate_timer_failure_stays_pending(self):
+        FakeSRM.migrate_state = 'failed-not-armed'
+        report = await self.svc.migrate_timer()
+        self.assertEqual(report[0]['state'], 'failed-not-armed')
+        rec = self.store['data']['panel_migrations']['smartroute_timer_v1']
+        self.assertTrue(rec['hosts']['srv-entry']['pending'])
+
+    async def test_migrate_timer_ssh_exception_does_not_abort_the_pass(self):
+        FakeSRM.migrate_fail = True
+        report = await self.svc.migrate_timer()
+        self.assertEqual(report[0]['state'], 'failed-exception')
+
+    async def test_migrate_timer_skips_uninstalled_server(self):
+        self.store['data']['servers'][0]['smartroute']['installed'] = False
+        self.assertEqual(await self.svc.migrate_timer(), [])
+        self.assertEqual(FakeSRM.calls, [])
     async def test_set_split_enable_rejects_exit_routed_resolver(self):
         FakeSRM.route_paths = {'77.88.8.8': 'exit'}
         link = self.store['data']['servers'][0]['protocols']['awg']['exit_link']
@@ -1148,6 +1184,114 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
         def broken(*args, **kwargs):
             raise RuntimeError('docker exec failed')
 
+    async def test_prefix_list_cache_expires(self):
+        server = self.store['data']['servers'][0]
+        await self.svc._prefix_list_health(server)
+        FakeSRM.fail_status = True
+        with mock.patch.object(smartroute_service, 'SMARTR_PREFIX_CACHE_TTL', -1):
+            error, count = await self.svc._prefix_list_health(self.store['data']['servers'][0])
+        self.assertIn('ssh failed', error)
+        self.assertEqual(count, 0)
+
+    async def test_migrate_timer_skips_host_without_the_script(self):
+        # A record that says "installed" but a host with no updater: nothing to
+        # migrate, and it must not become a permanent pending retry.
+        class NoScript(FakeSRM):
+            def is_installed(self):
+                return False
+
+        with mock.patch.object(smartroute_service, 'SmartRouteManager', NoScript):
+            report = await self.svc.migrate_timer()
+        self.assertEqual(report[0]['state'], 'not-installed')
+
+    async def test_migrate_timer_repeat_pass_skips_finished_hosts(self):
+        # A5: the first panel start finishes one host and fails the other; the
+        # next start must skip the finished host and retry only the pending one.
+        self.store['data']['servers'].append({
+            'uid': 'srv-second', 'name': 'host-a',
+            'smartroute': {'installed': True, 'own_subnets': [], 'dns_via_exit': False},
+            'protocols': {}})
+        self.svc.get_ssh = lambda server: server.get('uid')
+
+        class PerHost(FakeSRM):
+            attempts = {}
+
+            def __init__(self, ssh):
+                super().__init__(ssh)
+                self.uid = ssh
+
+            def migrate_timer(self):
+                FakeSRM.calls.append(('migrate_timer', self.uid))
+                tries = PerHost.attempts.get(self.uid, 0)
+                PerHost.attempts[self.uid] = tries + 1
+                if tries == 0 and self.uid == 'srv-second':
+                    return {'state': 'failed-not-armed', 'detail': 'no backup',
+                            'log': 'x'}
+                return {'state': 'unchanged', 'detail': '', 'log': 'x'}
+
+        with mock.patch.object(smartroute_service, 'SmartRouteManager', PerHost):
+            first = await self.svc.migrate_timer()
+            self.assertEqual([e['state'] for e in first],
+                             ['unchanged', 'failed-not-armed'])
+            self.assertEqual(FakeSRM.calls,
+                             [('migrate_timer', 'srv-entry'),
+                              ('migrate_timer', 'srv-second')])
+            rec = self.store['data']['panel_migrations']['smartroute_timer_v1']['hosts']
+            self.assertTrue(rec['srv-second']['pending'])
+            FakeSRM.calls = []
+            second = await self.svc.migrate_timer()
+        self.assertEqual([e['uid'] for e in second], ['srv-second'])
+        self.assertEqual(second[0]['state'], 'unchanged')
+        # The finished host was not contacted again at all.
+        self.assertEqual(FakeSRM.calls, [('migrate_timer', 'srv-second')])
+        self.assertNotIn('pending', rec['srv-second'])
+
+    async def test_migrate_timer_explicit_server_checks_finished_host(self):
+        # A record that says "done" must not stop a manual repair: an explicit
+        # server_id is checked even when the repeated pass would skip it.
+        await self.svc.migrate_timer()
+        rec = self.store['data']['panel_migrations']['smartroute_timer_v1']['hosts']
+        self.assertNotIn('pending', rec['srv-entry'])
+        FakeSRM.calls = []
+        FakeSRM.migrate_state = 'migrated'
+        report = await self.svc.migrate_timer(0)
+        self.assertEqual([e['uid'] for e in report], ['srv-entry'])
+        self.assertEqual(report[0]['state'], 'migrated')
+        self.assertEqual(FakeSRM.calls, [('migrate_timer',)])
+
+class StatusJsonSSH:
+    """Minimal host stub whose `status.json` is the JSON we hand it."""
+
+    def __init__(self, status_json):
+        self._status_json = status_json
+
+    def run_command(self, cmd, timeout=60):
+        if 'cat /etc/smartroute/status.json' in cmd:
+            return self._status_json, '', 0
+        if 'systemctl list-timers' in cmd:
+            return '2026-10-14 11:00:00\n', '', 0
+        if 'test -f' in cmd:
+            return 'yes', '', 0
+        return '', '', 0
+
+
+class SmartRouteStatusContractTest(unittest.IsolatedAsyncioTestCase):
+    """The service must not blow up on a valid-but-non-object status.json:
+    the real manager reports it as an error instead of raising on `**status`.
+    This exercises the real SmartRouteManager (FakeSRM above is canned)."""
+
+    def _service(self, status_json):
+        store = {'data': make_data()}
+        return SmartRouteService(
+            load_data=lambda: store['data'],
+            save_data=lambda data: store.__setitem__('data', data),
+            data_lock=asyncio.Lock(),
+            get_ssh=lambda server: StatusJsonSSH(status_json),
+            awg_manager_factory=lambda ssh: FakeAWG(),
+            protocol_base=lambda p: 'awg' if p.startswith('awg') else p,
+            awg_protocols={'awg'},
+            apply_dns_via_exit=lambda *args: asyncio.sleep(0),
+        )
         with mock.patch.object(self.awg, 'update_awg_settings', broken):
             with self.assertRaises(SmartRouteError) as ctx:
                 await self.svc.set_split(0, 'awg', True)

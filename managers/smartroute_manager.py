@@ -2580,7 +2580,7 @@ ExecStart={bin} --apply-only
 
 # NB: OnCalendar (not OnUnitActiveSec) on purpose. A monotonic
 # OnUnitActiveSec timer is derived from the *service's* last activation and
-# silently stops arming when that stamp is lost or stale (observed on ZK on
+# silently stops arming when that stamp is lost or stale (observed on host-a on
 # 2026-11-19: ActiveState=active, Trigger=n/a, last trigger 9 days back, so
 # the hourly re-apply never ran again). OnCalendar is absolute, and
 # Persistent=true actually applies to it: a run missed while the host was
@@ -3081,7 +3081,7 @@ class SmartRouteManager:
                 next_run = candidate
         out, _, code = self.ssh.run_command(f'ls {SMARTR_INSTANCES} 2>/dev/null')
         instances = sorted(out.split()) if code == 0 and out.strip() else []
-        # Timer health. An "active" timer with no next elapse (ZK 2026-11-19)
+        # Timer health. An "active" timer with no next elapse (host-a 2026-11-19)
         # or a last trigger hours old means nothing re-applies the list while
         # the card still shows green. The age is computed here so the UI never
         # parses dates or guesses the server's time zone.

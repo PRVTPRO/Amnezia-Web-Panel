@@ -266,7 +266,7 @@ class TestCdnAndVerdictVoting(unittest.TestCase):
                  + ["whitelist"] * 5,
                  "verdict_counts": {"cdn_block": 24, "ok": 10, "sni_block": 1,
                                     "whitelist": 5, "uncertain": 1}}
-        rec = cheburcheck.build_summary("lamanama.duckdns.org", {}, probe)
+        rec = cheburcheck.build_summary("example.duckdns.org", {}, probe)
         self.assertEqual(rec["status"], "clean")
         self.assertEqual(rec["probe"]["verdict"], "ok")
         self.assertEqual(rec["probe"]["verdict_counts"],
@@ -307,7 +307,7 @@ class TestCdnAndVerdictVoting(unittest.TestCase):
                               "host_results": 2} for i in range(4)],
                  "response_count": 10, "verdicts": ["cdn_block"] * 4,
                  "verdict_counts": {"cdn_block": 4, "ok": 6}}
-        rec = cheburcheck.build_summary("wokoko.duckdns.org", {}, probe)
+        rec = cheburcheck.build_summary("example.org", {}, probe)
         self.assertEqual(rec["status"], "clean")
         self.assertEqual(rec["probe"]["verdict"], "ok")
         self.assertEqual(rec["probe"]["ban_regions"], 0)

@@ -12,7 +12,7 @@ tests below assert on the *recorded* command text, never on module internals:
 * compounds and simple commands are both wrapped (uniform behaviour);
 * quoting preserves the original program (including single quotes);
 * the package-manager probe succeeds on a non-root session;
-* the OVH-shaped dependency installation (dkms missing initially) still works;
+* the legacy-host dependency installation (dkms missing initially) still works;
 * a root session keeps its plain, unwrapped ``run_command`` path.
 
 Everything is scripted: no real SSH, no network, no sleeps.

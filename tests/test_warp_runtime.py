@@ -324,7 +324,7 @@ class WarpRuntimeHarness(unittest.TestCase):
 
     def test_install_with_every_container_stopped_is_an_error(self):
         # A "success" with no registered profile is what left the marketplace
-        # on "Install" after a finished install (FINN, 2026-11-15).
+        # on "Install" after a finished install (host-a, 2026-11-15).
         self.ssh.container_state = (True, False)
         with self.assertRaises(ws.SrvWarpError) as ctx:
             run_coro(self.runtime.install(
@@ -522,7 +522,7 @@ class WarpRuntimeHarness(unittest.TestCase):
                          'srv_warp_link_failed')
 
     def test_link_copies_profile_from_a_live_sibling(self):
-        # MRAK's Cloudflare registration API is SNI-filtered, but awg3__2 has
+        # host-d's Cloudflare registration API is SNI-filtered, but awg3__2 has
         # a working profile: linking awg3__3 must copy it instead of calling
         # wgcf register.
         def seed_sibling(state):

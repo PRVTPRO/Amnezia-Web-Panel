@@ -409,7 +409,7 @@ Browser (Playwright):
 - светлая тема и контраст; мобильные карточки; RTL (fa) — адреса не переставляются.
 - i18n parity всех новых ключей в 5 локалях (образец — `tests/test_server_page.py:148-156`).
 
-Live (NATA):
+Live (host-a):
 
 - включить Docker IPv6, рестарт в окне; `docker network inspect bridge` и `ip -6 route` в новом контейнере.
 - новый инстанс: серверный `Address` и клиентский конфиг с IPv6.

@@ -8,7 +8,7 @@ installing packages needs root anyway, so the updater elevates:
 * multi-line commands and build steps go through ``run_sudo_script``;
 * a root session keeps using plain ``run_command`` only.
 
-The regression at the heart of this file is the OVH case: the dependency
+The regression at the heart of this file is the legacy-host case: the dependency
 recheck used to run unelevated, so it still saw ``DKMS=no`` right after a
 successful ``apt-get install`` and the update failed with ``preflight_failed``.
 
@@ -292,7 +292,7 @@ class InstallUsesSudoScriptTests(unittest.TestCase):
 
 
 class DkmsAfterSudoInstallRegressionTests(unittest.TestCase):
-    """The OVH case: dkms is installed but only visible to the elevated probe."""
+    """The legacy-host case: dkms is installed but only visible to the elevated probe."""
 
     @staticmethod
     def _paths_disagree(method, state):
