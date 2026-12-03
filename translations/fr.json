@@ -1673,7 +1673,7 @@
   "srv_warp_err_install_failed": "L'installation de WARP a échoué sur cette instance",
   "srv_warp_err_repair_failed": "La réparation de WARP a échoué sur cette instance",
   "srv_warp_err_needs_rebind": "La configuration de cette instance envoie son trafic via WARP, mais aucune identité WARP fonctionnelle ne se trouve derrière : l'instance est coupée. Activez la sortie via WARP pour la lier à nouveau, ou déliez-la pour revenir à la sortie directe.",
-  "srv_warp_err_profile_invalid": "Le profil WARP de cette instance est illisible. Supprimez WARP sur la carte et réinstallez-le : un nouveau profil sera enregistré.",
+  "srv_warp_err_profile_invalid": "Le profil WARP de cette instance est illisible. Supprimez WARP sur la carte et réinstallez-le : un nouveau profil sera enregistré, aux dépens de la limite d'inscriptions.",
   "srv_warp_err_arch_unsupported": "L'architecture du processeur de ce serveur n'est pas prise en charge par le client d'enregistrement WARP.",
   "editor_load_failed": "Impossible de charger l'éditeur de code — un champ texte simple est utilisé",
   "proxy_accounts_title": "Comptes",

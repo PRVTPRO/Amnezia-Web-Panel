@@ -1673,7 +1673,7 @@
   "srv_warp_err_install_failed": "此实例上的 WARP 安装失败",
   "srv_warp_err_repair_failed": "此实例上的 WARP 修复失败",
   "srv_warp_err_needs_rebind": "此实例的配置将流量经 WARP 发送，但背后没有可用的 WARP 身份，因此实例已断网。打开 WARP 出口可重新绑定，或解除绑定以恢复直连出口。",
-  "srv_warp_err_profile_invalid": "无法读取此实例的 WARP 配置文件。请在卡片上删除 WARP 后重新安装，以注册新的配置文件。",
+  "srv_warp_err_profile_invalid": "无法读取此实例的 WARP 配置文件。请在卡片上删除 WARP 后重新安装，以注册新的配置文件；这会占用一次注册额度。",
   "srv_warp_err_arch_unsupported": "此服务器的处理器架构不受 WARP 注册客户端支持。",
   "editor_load_failed": "无法加载代码编辑器，已改用纯文本输入框",
   "proxy_accounts_title": "账户",

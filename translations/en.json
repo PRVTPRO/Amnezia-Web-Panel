@@ -1673,7 +1673,7 @@
   "srv_warp_err_install_failed": "WARP install failed on this instance",
   "srv_warp_err_repair_failed": "WARP repair failed on this instance",
   "srv_warp_err_needs_rebind": "This instance's configuration sends its traffic through WARP, but there is no working WARP identity behind it, so it is cut off. Turn WARP egress on to bind it again, or unlink it to return to direct egress.",
-  "srv_warp_err_profile_invalid": "The WARP profile of this instance cannot be read. Remove WARP on the card and install it again to register a new one.",
+  "srv_warp_err_profile_invalid": "The WARP profile of this instance cannot be read. Remove WARP on the card and install it again to register a new one; that uses one of the allowed registrations.",
   "srv_warp_err_arch_unsupported": "The processor architecture of this server is not supported by the WARP registration client.",
   "editor_load_failed": "Could not load the code editor — a plain text field is used instead",
   "proxy_accounts_title": "Accounts",
