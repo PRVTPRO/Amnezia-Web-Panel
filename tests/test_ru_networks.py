@@ -397,7 +397,7 @@ class AggregateProgramTests(unittest.TestCase):
 class NightlyTimerTests(unittest.TestCase):
     def test_nightly_timer_is_0200_msk_in_utc(self):
         timer = build_aggregate_units()['timer']
-        # OnCalendar без UTC использует TZ хоста (ZK=Asia/Kolkata), что даёт
+        # OnCalendar без UTC использует TZ хоста (host-a=Asia/Kolkata), что даёт
         # 20:30 MSK вместо 02:00. UTC-суффикс обязателен.
         self.assertIn('OnCalendar=*-*-* 23:00:00 UTC', timer)
         self.assertIn('Persistent=true', timer)
@@ -559,11 +559,11 @@ class AuditTests(unittest.TestCase):
             ipaddress.IPv4Network('192.0.2.7/32')), '192.0.2.7')
 
     def test_covered_prefix_with_kernel_exit0_is_violation(self):
-        kernel = {'10.0.0.0/24': {'zk': ['exit0']}}
+        kernel = {'10.0.0.0/24': {'host-a': ['exit0']}}
         rows, violations, _, _ = self.module.audit(
             [{'asn': 1, 'holder': 'Exit'}], dict(self.cache), self.merged, [],
             offline=True, log=lambda message: None, kernel_map=kernel,
-            kernel_hosts=['zk'])
+            kernel_hosts=['host-a'])
         self.assertEqual(rows[0]['covered'], 1)
         self.assertEqual(rows[0]['exit0'], 1)
         self.assertEqual(rows[0]['action'], 'violation')
@@ -574,14 +574,14 @@ class AuditTests(unittest.TestCase):
         rows, violations, _, _ = self.module.audit(
             [{'asn': 3, 'holder': 'Forced'}], dict(self.cache), self.merged,
             self.forced, offline=True, log=lambda message: None,
-            kernel_map={}, kernel_hosts=['zk', 'mrak'])
+            kernel_map={}, kernel_hosts=['host-a', 'host-c'])
         # forced overlap wins and is not a kernel violation
         self.assertEqual(rows[0]['forced'], 1)
         self.assertEqual(rows[0]['unknown'], 0)
         rows, violations, _, _ = self.module.audit(
             [{'asn': 1, 'holder': 'NoKernel'}], dict(self.cache), self.merged,
             [], offline=True, log=lambda message: None,
-            kernel_map={}, kernel_hosts=['zk'])
+            kernel_map={}, kernel_hosts=['host-a'])
         self.assertEqual(rows[0]['unknown'], 1)
         self.assertEqual(rows[0]['action'], 'violation')
         self.assertEqual({v['type'] for v in violations}, {'missing', 'unknown'})
@@ -595,14 +595,14 @@ class AuditTests(unittest.TestCase):
         self.module.kernel_probe_host = fake_host
         try:
             by, meta = self.module.kernel_probe(
-                ['zk'], [ipaddress.IPv4Network('10.0.0.0/23'),
+                ['host-a'], [ipaddress.IPv4Network('10.0.0.0/23'),
                          ipaddress.IPv4Network('10.0.0.0/24')],
                 log=lambda message: None)
         finally:
             self.module.kernel_probe_host = original
         self.assertEqual(meta['errors'], [])
-        self.assertEqual(by['10.0.0.0/23']['zk'], ['eth0'])
-        self.assertEqual(by['10.0.0.0/24']['zk'], ['eth0'])
+        self.assertEqual(by['10.0.0.0/23']['host-a'], ['eth0'])
+        self.assertEqual(by['10.0.0.0/24']['host-a'], ['eth0'])
 
     def test_audit_refuses_to_run_without_merged_list(self):
         with tempfile.TemporaryDirectory() as td:
