@@ -654,6 +654,19 @@ class XrayManagerWarpTests(unittest.TestCase):
         self.assertEqual(split(''), {})
         self.assertEqual(split('the container would not start'), {})
 
+    def test_restore_puts_a_configuration_back_once(self):
+        before = self.manager.live_config()
+        self.host.files[CONFIG_PATH] = json.dumps(bound_config())
+        self.assertTrue(self.manager.warp_restore(before))
+        self.assertEqual(json.loads(self.host.files[CONFIG_PATH]), before)
+        # already live: no restart for nothing
+        self.assertFalse(self.manager.warp_restore(before))
+        self.assertEqual(len(self.writes), 1)
+        # what the caller holds is its own copy of the live configuration
+        held = self.manager.live_config()
+        held['outbounds'].clear()
+        self.assertEqual(len(self.manager.live_config()['outbounds']), 1)
+
     @unittest.skipUnless(shutil.which('bash'), 'bash not available')
     def test_identity_proof_script_is_valid_bash(self):
         script = self.manager._WARP_IDENTITY_PROBE.replace('__CONTAINER__', 'c') \
@@ -877,6 +890,56 @@ class XrayRuntimeTests(unittest.TestCase):
         self.assertIsNone(ws.warp_link(record))
         # why the link failed matters less than the instance being cut off
         self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
+
+    # A tunnel the operator wired in by hand shares the outbound's tag with
+    # the panel's. What happens to it when a link is refused, fails and is
+    # undone, or was never made: nothing.
+    OWN_KEY = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+
+    def own_tunnel(self):
+        own = bound_config(key=self.OWN_KEY)
+        self.host.files[CONFIG_PATH] = json.dumps(own)
+        return own
+
+    def test_a_refused_link_leaves_a_tunnel_of_the_instance_s_own_alone(self):
+        own = self.own_tunnel()
+        self.with_identity(alive=False)
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual(self.host.writes, [])
+        self.assertEqual(self.live(), own)
+        record = self.record()
+        self.assertIsNone(ws.warp_link(record))
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertEqual(record['warp']['repair_state']['last_error'],
+                         'srv_warp_handshake_failed')
+
+    def test_a_link_that_fails_live_puts_the_previous_configuration_back(self):
+        own = self.own_tunnel()
+        self.with_identity()
+        self.host.probe_trace = ''        # proven and bound, and the live core says no
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual(len(self.host.writes), 2)
+        self.assertEqual(self.live(), own)
+        record = self.record()
+        self.assertIsNone(ws.warp_link(record))
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_link_failed')
+
+    def test_a_link_that_holds_replaces_the_tunnel_of_the_instance_s_own(self):
+        # The tag is the panel's once the operator links: from then on the
+        # tunnel is the one the panel registered and can vouch for.
+        self.own_tunnel()
+        self.with_identity()
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual(live_secret(self.live()), PRIVATE_KEY)
+        self.assertTrue(ws.warp_link(self.record())['active'])
+
+    def test_unlink_of_an_instance_the_panel_never_linked_changes_nothing(self):
+        own = self.own_tunnel()
+        self.with_identity()
+        run_coro(self.runtime.unlink(0, 'srv-1', 'xray'))
+        self.assertEqual((self.host.writes, self.host.commands), ([], []))
+        self.assertEqual(self.live(), own)
 
     def test_link_works_for_a_container_that_keeps_its_own_copy(self):
         # What the first server made of the link: "WARP operation failed"

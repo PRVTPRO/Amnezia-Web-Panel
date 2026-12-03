@@ -1608,9 +1608,10 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 self._register_and_write_conf, manager, protocol, uid, source)
         return manager
 
-    async def _bind_xray(self, manager, protocol, bound, stale):
+    async def _bind_xray(self, manager, protocol, bound, stale, on_write=None):
         """Put the live core on the identity on disk and prove it carries
-        traffic. ``bound`` and ``stale`` are what ``warp_stale`` said."""
+        traffic. ``bound`` and ``stale`` are what ``warp_stale`` said;
+        ``on_write`` is called right before the live configuration changes."""
         if not bound or stale:
             outbound = await asyncio.to_thread(manager.warp_outbound)
             proof = await asyncio.to_thread(manager.warp_prove_identity, outbound)
@@ -1619,6 +1620,8 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                     'srv_warp_handshake_failed', 502,
                     message='the WARP profile did not come up: %s'
                             % proof['detail'])
+            if on_write:
+                on_write()
             await asyncio.to_thread(manager.warp_bind)
         probe = await asyncio.to_thread(manager.warp_probe)
         if not probe['ok']:
@@ -1634,17 +1637,21 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         # Everything that can fail goes through the same undo, a stopped
         # container or an exhausted registration quota included: the reason
         # ends up on the card instead of in the log alone.
+        before, written = None, []
         try:
             manager = await self._xray_ready(server, uid, protocol, 'link')
+            before = await asyncio.to_thread(manager.live_config)
             bound, stale = await asyncio.to_thread(manager.warp_stale)
-            probe = await self._bind_xray(manager, protocol, bound, stale)
+            probe = await self._bind_xray(manager, protocol, bound, stale,
+                                          lambda: written.append(True))
         except ws.SrvWarpError as exc:
-            await self._undo_xray_link(server, uid, protocol, exc.code)
+            await self._undo_xray_link(server, uid, protocol, exc.code,
+                                       before, written)
             raise
         except Exception as exc:
             logger.exception("warp link failed for %s/%s", uid, protocol)
             await self._undo_xray_link(server, uid, protocol,
-                                       'srv_warp_link_failed')
+                                       'srv_warp_link_failed', before, written)
             raise ws.SrvWarpError('srv_warp_link_failed', 502,
                                   message=str(exc)[:200]) from exc
 
@@ -1658,18 +1665,27 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
         self.state_store.mutate(mark)
 
-    async def _undo_xray_link(self, server, uid, protocol, error_code):
+    async def _undo_xray_link(self, server, uid, protocol, error_code,
+                              before=None, written=()):
         """Take back an Xray link that did not hold: the live configuration
-        goes back to direct egress first, then the record."""
-        manager = await self._manager(server, protocol)
+        as it was first, then the record.
+
+        Only a link that got as far as changing the configuration has
+        anything to take back. What it was is put back as it was, a tunnel
+        of the instance's own included: the first servers had one, and a
+        refused link used to strip it for sharing the outbound's tag.
+        """
         direct = True
-        try:
-            await asyncio.to_thread(manager.warp_unbind)
-        except Exception:
-            # Nothing to hide: the configuration still carries the tunnel,
-            # so the instance stays cut off and the card has to say so.
-            logger.exception("warp link rollback failed for %s/%s", uid, protocol)
-            direct = False
+        if written:
+            try:
+                manager = await self._manager(server, protocol)
+                await asyncio.to_thread(manager.warp_restore, before)
+            except Exception:
+                # Nothing to hide: the configuration still carries the tunnel,
+                # so the instance stays cut off and the card has to say so.
+                logger.exception("warp link rollback failed for %s/%s",
+                                 uid, protocol)
+                direct = False
 
         def clear(state):
             rec = ws.proto_record(state, uid, protocol)
@@ -1741,6 +1757,14 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             if idx is None:
                 raise ws.SrvWarpError('srv_warp_identity_mismatch', 409)
             if _is_xray(protocol):
+                # Nothing recorded and nothing of the panel's left in the
+                # configuration: the instance is not linked by the panel,
+                # and a tunnel of its own that shares the outbound's tag is
+                # no reason to touch it.
+                record = ws.proto_record(self.state_store.load(), uid, protocol)
+                if not (ws.warp_link(record)
+                        or record['warp'].get('needs_rebind')):
+                    return
                 # Direct egress first, the record after: the other way round
                 # would show an instance as unlinked while its core still
                 # sends everything through the tunnel.

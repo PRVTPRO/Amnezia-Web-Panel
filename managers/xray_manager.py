@@ -1,4 +1,5 @@
 import json
+import copy
 import os
 import random
 import uuid
@@ -2036,6 +2037,18 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             return 'no answer (curl exit %s)' % code
         return '; '.join(line for line in text.splitlines()
                          if not line.startswith('ip='))[-300:]
+
+    def live_config(self):
+        """A copy of the live configuration, as it is now."""
+        return copy.deepcopy(self._live_config())
+
+    def warp_restore(self, config):
+        """Put ``config`` back as the live configuration. False when it is
+        the live one already, so that a rollback costs no restart."""
+        if self._live_config() == config:
+            return False
+        self._write_server_json(copy.deepcopy(config), restart=True)
+        return True
 
     # A throwaway container from the instance's own image runs a core with
     # that one outbound and nothing else; one request goes through its
