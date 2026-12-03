@@ -1898,37 +1898,67 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             shlex.quote(self.container_name), shlex.quote(str(script)))
         return self.ssh.run_sudo_command(command, timeout=timeout)
 
+    def _identity_file(self, name):
+        """One identity file, '' when it cannot be read.
+
+        Inside the container first: that is where the registration wrote it,
+        and a container that keeps its own copy of the configuration, or a
+        panel user allowed nothing but docker, has no other way to it. Then
+        the host directory, which is there when the container is stopped.
+        Only the file name reaches the command line; the content comes back
+        over the SSH channel, and nothing of it reaches the log.
+        """
+        path = shlex.quote('%s/%s' % (self.warp_dir(), name))
+        inside = 'docker exec %s cat %s' % (shlex.quote(self.container_name), path)
+        refused = []
+        for command in (inside, 'cat %s' % path):
+            out, err, code = self.ssh.run_sudo_command(command)
+            if code == 0 and (out or '').strip():
+                return out.strip()
+            # What a refused read leaves: the reason names the file and who
+            # refused it, and is all the log may say about it.
+            refused.append(((err or '').strip()
+                            or ('empty' if code == 0 else 'exit %s' % code))[:120])
+        logger.warning('warp identity of %s: %s cannot be read: %s',
+                       self.protocol, name, '; '.join(refused))
+        return ''
+
     def warp_identity(self):
         """(account.toml, warp0.conf) kept for this instance; '' for a file
-        that is not there. Read from the host directory the container mounts,
-        so a stopped container is never mistaken for a missing identity. The
-        content comes back over the SSH channel: only the file names reach
-        the command line."""
-        def read(name):
-            out, _, code = self.ssh.run_sudo_command(
-                'cat %s' % shlex.quote('%s/%s' % (self.warp_dir(), name)))
-            return out.strip() if code == 0 else ''
-        return read('account.toml'), read('warp0.conf')
+        that cannot be read."""
+        return self._identity_file('account.toml'), self._identity_file('warp0.conf')
 
     def warp_has_identity(self):
-        """True when both credential files are there and not empty."""
-        _, _, code = self.ssh.run_sudo_command(
-            'test -s %s/account.toml && test -s %s/warp0.conf'
-            % (self.warp_dir(), self.warp_dir()))
-        return code == 0
+        """True when both credential files can be read."""
+        return all(self._identity_file(name)
+                   for name in ('account.toml', 'warp0.conf'))
 
     def warp_forget_identity(self):
-        """Remove the identity of this instance from its config directory."""
-        _, err, code = self.ssh.run_sudo_command(
-            'rm -rf %s' % shlex.quote(self.warp_dir()))
-        if code != 0:
+        """Remove the identity of this instance: on the host, and inside the
+        container for one that keeps its own copy. One of the two is enough;
+        neither is an error."""
+        target = shlex.quote(self.warp_dir())
+        _, err, host = self.ssh.run_sudo_command('rm -rf %s' % target)
+        # The container refuses for one that is stopped or gone, and then
+        # the directory on the host above is all there was to remove.
+        _, cerr, inner = self.ssh.run_sudo_command(
+            'docker exec %s rm -rf %s' % (shlex.quote(self.container_name), target))
+        if host != 0 and inner != 0:
             raise RuntimeError('Could not remove the WARP identity: '
-                               + (err or '').strip()[:200])
+                               + (err or cerr or '').strip()[:200])
 
     def warp_outbound(self):
         """The core's WireGuard outbound for the identity kept here."""
         account, profile = self.warp_identity()
-        return ws.warp_outbound(profile, account)
+        try:
+            return ws.warp_outbound(profile, account)
+        except ws.SrvWarpError:
+            # Which half is missing is all the log may say: never the files.
+            logger.warning('warp identity of %s is unusable: account.toml %s, '
+                           'warp0.conf %s', self.protocol,
+                           'read' if account else 'missing',
+                           'read' if profile else 'missing')
+            raise
 
     def warp_bound(self):
         """Whether the live configuration egresses through the tunnel."""

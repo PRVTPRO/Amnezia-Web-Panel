@@ -7861,14 +7861,11 @@ def _warp_install_guard(server, uid, protocol):
 
 def _forget_xray_identity(ssh, protocol):
     """Remove the WARP identity an Xray instance kept beside its
-    configuration. Best-effort: the instance is gone either way."""
+    configuration, on the host and inside its container. Best-effort: the
+    instance is gone either way."""
     try:
         from managers.xray_manager import XrayManager
-        warp_dir = '%s/warp' % XrayManager(ssh, protocol)._config_dir()
-        _, err, code = ssh.run_sudo_command(f'rm -rf {shlex.quote(warp_dir)}')
-        if code != 0:
-            logger.warning("Could not remove the WARP identity of %s/%s: %s",
-                          protocol, warp_dir, err)
+        XrayManager(ssh, protocol).warp_forget_identity()
     except Exception:
         logger.exception("Failed to remove the WARP identity of %s", protocol)
 

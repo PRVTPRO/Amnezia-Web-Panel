@@ -1221,8 +1221,8 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                         # still taken back here.
                         if active.get(proto):
                             await asyncio.to_thread(manager.warp_unbind)
-                        # The identity is a host directory: removing it needs
-                        # no running container, unlike the AmneziaWG cleanup.
+                        # Removed on the host, which needs no running
+                        # container, and inside one that keeps its own copy.
                         await asyncio.to_thread(manager.warp_forget_identity)
                         continue
                     await asyncio.to_thread(

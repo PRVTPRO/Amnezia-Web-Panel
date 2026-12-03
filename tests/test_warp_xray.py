@@ -98,8 +98,10 @@ def run_coro(coro):
 
 class FakeHost:
     """One server: the Xray container's config directory, mounted from the
-    host at the same path, a Cloudflare that answers for the keys in
-    ``alive``, and a record of every privileged command and script."""
+    host at the same path (``host_identity`` False: a container that keeps
+    its own copy, with nothing of the identity on the host), a Cloudflare
+    that answers for the keys in ``alive``, and a record of every privileged
+    command and script."""
 
     machine = 'x86_64'
 
@@ -116,21 +118,26 @@ class FakeHost:
         self.container_state = (True, True)
         self.probe_trace = None      # fixed answer of the live probe
         self.fail_unbind_write = False
+        self.host_identity = True
+        self.fail_host_rm = False
 
     # -- transport ------------------------------------------------------------
     def run_sudo_command(self, command, timeout=60):
         self.commands.append(command)
         self.log.append(('command', command))
         exec_match = re.match(r'docker exec (?:-i )?(\S+) (.*)$', command, re.S)
+        if exec_match and not self.container_state[1]:
+            return '', 'Error response from daemon: container is not running', 1
         body = command
         if exec_match:
             words = shlex.split(exec_match.group(2))
             body = words[2] if words[:2] == ['sh', '-c'] else exec_match.group(2)
+        inside = bool(exec_match)
         if body.startswith('cat '):
-            return self._read(shlex.split(body)[1])
+            return self._read(shlex.split(body)[1], inside)
         if body.startswith('curl -s -m '):
             return self._probe(body)
-        return self._shell(body)
+        return self._shell(body, inside)
 
     def run_sudo_script(self, script, timeout=120):
         self.scripts.append(script)
@@ -150,11 +157,13 @@ class FakeHost:
         return self.container_state
 
     # -- the server ------------------------------------------------------------
-    def _read(self, path):
+    def _read(self, path, inside=False):
+        if not inside and not self.host_identity and path.startswith(WARP_DIR):
+            return '', 'cat: %s: No such file or directory' % path, 1
         text = self.files.get(path)
         return (text, '', 0) if text is not None else ('', 'No such file', 1)
 
-    def _shell(self, script):
+    def _shell(self, script, inside=False):
         if script == 'command -v wgcf':
             return ('/usr/local/bin/wgcf\n', '', 0) if self.wgcf_present else ('', '', 1)
         if script == 'uname -m':
@@ -177,6 +186,10 @@ class FakeHost:
             return '', '', 0
         if script.startswith('rm -rf '):
             target = shlex.split(script)[2]
+            if not inside and not self.host_identity:
+                return '', '', 0        # nothing of the identity on the host
+            if not inside and self.fail_host_rm:
+                return '', "rm: cannot remove '%s': Permission denied" % target, 1
             for path in [p for p in self.files if p == target or p.startswith(target + '/')]:
                 del self.files[path]
             return '', '', 0
@@ -411,19 +424,79 @@ class XrayManagerWarpTests(unittest.TestCase):
         self.assertEqual(self.manager.warp_dir(), '/opt/amnezia/xray/warp')
         self.assertEqual(XrayManager(self.host, 'xray__3').warp_dir(), '/opt/amnezia/xray-3/warp')
 
-    def test_identity_is_read_from_the_host_not_through_the_container(self):
+    def test_identity_is_read_inside_the_container_first(self):
         self.with_identity()
         account, profile = self.manager.warp_identity()
         self.assertEqual(account, ACCOUNT.strip())
         self.assertIn('PrivateKey = %s' % PRIVATE_KEY, profile)
+        # where the registration wrote it, and only file names on the way
         self.assertEqual(self.host.commands, [
-            'cat %s/account.toml' % WARP_DIR, 'cat %s/warp0.conf' % WARP_DIR])
-        # only file names reach the command line
+            'docker exec amnezia-xray cat %s/account.toml' % WARP_DIR,
+            'docker exec amnezia-xray cat %s/warp0.conf' % WARP_DIR])
         self.assertNotIn(PRIVATE_KEY, ' '.join(self.host.commands))
         self.assertTrue(self.manager.warp_has_identity())
-        self.host.files.pop(WARP_DIR + '/account.toml')
-        self.assertEqual(self.manager.warp_identity(), ('', profile))
+
+    def test_identity_of_a_stopped_container_is_read_on_the_host(self):
+        self.with_identity()
+        self.host.container_state = (True, False)
+        self.assertEqual(self.manager.warp_identity(),
+                         (ACCOUNT.strip(), ws.sanitize_warp_profile(RAW_PROFILE).strip()))
+        self.assertEqual(self.host.commands, [
+            'docker exec amnezia-xray cat %s/account.toml' % WARP_DIR,
+            'cat %s/account.toml' % WARP_DIR,
+            'docker exec amnezia-xray cat %s/warp0.conf' % WARP_DIR,
+            'cat %s/warp0.conf' % WARP_DIR])
+
+    def test_identity_of_a_container_that_keeps_its_own_copy(self):
+        # The first server this was tried on refused the link as an unreadable
+        # profile: the registration had written the identity inside the
+        # container, and the panel looked for it on the host only.
+        self.with_identity()
+        self.host.host_identity = False
+        account, profile = self.manager.warp_identity()
+        self.assertEqual(account, ACCOUNT.strip())
+        self.assertIn('PrivateKey = %s' % PRIVATE_KEY, profile)
+        self.assertTrue(self.manager.warp_has_identity())
+        self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
+        self.assertFalse([c for c in self.host.commands if c.startswith('cat ')])
+
+    def test_missing_identity_is_empty_and_the_log_says_why(self):
+        with self.assertLogs('managers.xray_manager', level='WARNING') as logs:
+            self.assertEqual(self.manager.warp_identity(), ('', ''))
         self.assertFalse(self.manager.warp_has_identity())
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn('xray: account.toml cannot be read: No such file; No such file',
+                      logs.output[0])
+
+    def test_unusable_identity_logs_which_half_not_what_is_in_it(self):
+        self.host.files[WARP_DIR + '/warp0.conf'] = ws.sanitize_warp_profile(RAW_PROFILE)
+        with self.assertLogs('managers.xray_manager', level='WARNING') as logs:
+            with self.assertRaises(ws.SrvWarpError) as ctx:
+                self.manager.warp_outbound()
+        self.assertEqual(ctx.exception.code, 'srv_warp_profile_invalid')
+        self.assertIn('account.toml missing, warp0.conf read', logs.output[-1])
+        self.assertNotIn(PRIVATE_KEY, ' '.join(logs.output))
+
+    def test_forgetting_the_identity_removes_it_on_the_host_and_inside(self):
+        self.with_identity()
+        self.host.commands.clear()
+        self.manager.warp_forget_identity()
+        self.assertEqual(self.host.commands, [
+            'rm -rf %s' % WARP_DIR, 'docker exec amnezia-xray rm -rf %s' % WARP_DIR])
+        self.assertNotIn(WARP_DIR + '/account.toml', self.host.files)
+
+    def test_forgetting_the_identity_needs_one_of_the_two_places(self):
+        # refused on the host, gone from the container: enough
+        self.with_identity()
+        self.host.fail_host_rm = True
+        self.manager.warp_forget_identity()
+        self.assertNotIn(WARP_DIR + '/account.toml', self.host.files)
+        # refused on the host and no container to remove it in
+        self.with_identity()
+        self.host.container_state = (True, False)
+        with self.assertRaises(RuntimeError) as ctx:
+            self.manager.warp_forget_identity()
+        self.assertIn('Permission denied', str(ctx.exception))
 
     def test_stale_means_the_configuration_no_longer_matches_the_identity(self):
         self.assertFalse(self.manager.warp_bound())
@@ -721,6 +794,32 @@ class XrayRuntimeTests(unittest.TestCase):
         # why the link failed matters less than the instance being cut off
         self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
 
+    def test_link_works_for_a_container_that_keeps_its_own_copy(self):
+        # What the first server made of the link: "WARP operation failed"
+        # with nothing to go on, because the identity was looked for on the
+        # host and the container had it to itself.
+        self.with_identity()
+        self.host.host_identity = False
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        record = self.record()
+        self.assertTrue(ws.warp_link(record)['active'])
+        self.assertEqual(record['warp']['repair_state']['state'], 'ok')
+        self.assertEqual(live_secret(self.live()), PRIVATE_KEY)
+
+    def test_link_names_an_identity_that_cannot_be_read(self):
+        # Both files are there, one of them empty: the link has nothing to
+        # build its tunnel from, and the card has to say that and not
+        # "repair failed".
+        self.host.files[WARP_DIR + '/account.toml'] = ''
+        self.host.files[WARP_DIR + '/warp0.conf'] = ws.sanitize_warp_profile(RAW_PROFILE)
+        with self.assertLogs('managers.xray_manager', level='WARNING') as logs:
+            run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual(self.host.writes, [])
+        self.assertEqual(self.record()['warp']['repair_state'],
+                         {'state': 'error', 'last_error': 'srv_warp_profile_invalid',
+                          'queue_reason': None})
+        self.assertIn('account.toml cannot be read: empty; empty', logs.output[0])
+
     def test_link_refuses_a_stopped_container(self):
         self.with_identity()
         self.host.container_state = (True, False)
@@ -768,12 +867,20 @@ class XrayRuntimeTests(unittest.TestCase):
         self.host.container_state = (True, False)
         run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
         self.assertNotIn(WARP_DIR + '/account.toml', self.host.files)
-        self.assertEqual(self.host.commands, ['rm -rf %s' % WARP_DIR])
+        self.assertEqual(self.host.commands, [
+            'rm -rf %s' % WARP_DIR, 'docker exec amnezia-xray rm -rf %s' % WARP_DIR])
         record = self.record()
         self.assertFalse(record['warp']['registered'])
         self.assertIsNone(ws.warp_link(record))
         self.assertFalse(record['warp']['needs_rebind'])
         self.assertEqual((self.awg.writes, self.host.writes), ([], []))
+
+    def test_uninstall_removes_the_identity_of_a_container_that_keeps_its_own_copy(self):
+        self.with_identity()
+        self.host.host_identity = False
+        run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
+        self.assertNotIn(WARP_DIR + '/account.toml', self.host.files)
+        self.assertFalse(self.record()['warp']['registered'])
 
     def test_uninstall_takes_a_live_link_back_first(self):
         self.link()
@@ -1122,12 +1229,23 @@ class XrayWarpApiTests(unittest.TestCase):
         ssh = mock.Mock()
         ssh.run_sudo_command.return_value = ('', '', 0)
         self.panel._drop_warp_instance_state('srv-uid', 'xray__2', ssh=ssh)
-        ssh.run_sudo_command.assert_called_once_with('rm -rf /opt/amnezia/xray-2/warp')
+        # on the host, and inside a container that keeps its own copy
+        self.assertEqual([call.args[0] for call in ssh.run_sudo_command.call_args_list],
+                         ['rm -rf /opt/amnezia/xray-2/warp',
+                          'docker exec amnezia-xray-2 rm -rf /opt/amnezia/xray-2/warp'])
         # nothing recorded: nothing to write either
         self.assertFalse(os.path.exists(os.path.join(self.tmp, 'state.json')))
         # an AmneziaWG instance has its identity inside its container
+        ssh.reset_mock()
         self.panel._drop_warp_instance_state('srv-uid', 'awg', ssh=ssh)
-        self.assertEqual(ssh.run_sudo_command.call_count, 1)
+        self.assertEqual(ssh.run_sudo_command.call_count, 0)
+
+    def test_deleting_the_instance_survives_a_refused_removal(self):
+        ssh = mock.Mock()
+        ssh.run_sudo_command.return_value = ('', 'Permission denied', 1)
+        with self.assertLogs('app', level='ERROR') as logs:
+            self.panel._drop_warp_instance_state('srv-uid', 'xray', ssh=ssh)
+        self.assertIn('Failed to remove the WARP identity of xray', logs.output[0])
 
     def test_config_editor_keeps_an_xray_instance_editable_and_reasserts_the_tunnel(self):
         from managers.xray_manager import XrayManager
