@@ -60,8 +60,11 @@ SRV_WARP_KEYS = {
     'srv_warp_err_install_failed',
     'srv_warp_err_repair_failed',
     # Xray egress through WARP (#398): a restored instance with a tunnel and
-    # no identity, and the address Cloudflare saw.
+    # no identity, the address Cloudflare saw, and two job failures that used
+    # to show as a generic error.
     'srv_warp_err_needs_rebind',
+    'srv_warp_err_profile_invalid',
+    'srv_warp_err_arch_unsupported',
     'srv_warp_instance_egress',
     'srv_warp_no_awg',
     'srv_warp_stage_start',

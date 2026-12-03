@@ -11729,6 +11729,11 @@
         srv_warp_repair_failed: 'srv_warp_err_repair_failed',
         // A restored backup carries the tunnel without the identity it needs.
         srv_warp_needs_rebind: 'srv_warp_err_needs_rebind',
+        // Every code a job can leave on the card has to be named here:
+        // an unmapped one shows "WARP operation failed" in the popup and
+        // "repair failed" in the instance line, whatever really happened.
+        srv_warp_profile_invalid: 'srv_warp_err_profile_invalid',
+        srv_warp_arch_unsupported: 'srv_warp_err_arch_unsupported',
     };
 
     function warpAggregate() {

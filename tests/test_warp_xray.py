@@ -9,6 +9,7 @@ checked by hand (see the PR), not here.
 """
 
 import asyncio
+import ast
 import base64
 import concurrent.futures
 import copy
@@ -22,10 +23,14 @@ import shutil
 import tarfile
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import warp_service as ws
 from warp_runtime import WARP_CONSUMER_BASES, WarpRuntime
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCALES = ('en', 'ru', 'fr', 'fa', 'zh')
 
 PRIVATE_KEY = base64.b64encode(bytes(range(33, 65))).decode()
 PEER_KEY = 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo='
@@ -1276,6 +1281,54 @@ class XrayWarpApiTests(unittest.TestCase):
                                     json={'protocol': 'awg', 'config': '[Interface]\n'})
         self.assertEqual(response.status_code, 409, response.text)
         self.assertEqual(response.json().get('code'), 'srv_warp_settings_locked')
+
+
+# --- what the page can say about a refusal ---------------------------------------
+
+class WarpRefusalsAreNamedTests(unittest.TestCase):
+    """A refusal reaches the operator as a code: the API answer carries one
+    to the popup, a failed job leaves one on the card, and the page turns it
+    into a sentence through ``WARP_ERROR_KEYS``. A code missing there reads
+    "WARP operation failed" over "repair failed", whatever happened: the
+    first server this feature went to answered exactly that."""
+
+    # Raised before anything is recorded (the instance is not the one the
+    # record names, the DNS list is too long, the settings are locked) or
+    # swallowed by the job itself (an unlink the core refused).
+    NEVER_ON_THE_CARD = {
+        'srv_warp_identity_mismatch', 'srv_warp_dns_too_many',
+        'srv_warp_settings_locked', 'srv_warp_unlink_failed',
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.raised = {}
+        for name in ('warp_service.py', 'warp_runtime.py', 'app.py'):
+            tree = ast.parse((ROOT / name).read_text(encoding='utf-8'))
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Call) and node.args):
+                    continue
+                func = getattr(node.func, 'id', getattr(node.func, 'attr', ''))
+                code = node.args[0]
+                if func == 'SrvWarpError' and isinstance(code, ast.Constant) \
+                        and str(code.value).startswith('srv_warp_'):
+                    cls.raised.setdefault(code.value, set()).add(name)
+        page = (ROOT / 'templates' / 'server.html').read_text(encoding='utf-8')
+        block = re.search(r'const WARP_ERROR_KEYS = \{(.*?)\n    \};', page, re.S)
+        assert block, 'WARP_ERROR_KEYS is gone from the server page'
+        cls.named = dict(re.findall(r"([a-z_0-9]+):\s*'([a-z_0-9]+)'", block.group(1)))
+
+    def test_every_code_a_job_can_leave_on_the_card_has_a_sentence(self):
+        # Nothing new joins the ones the page has never named.
+        self.assertEqual(set(self.raised) - set(self.named), self.NEVER_ON_THE_CARD)
+
+    def test_every_sentence_of_the_map_exists_in_every_locale(self):
+        for lang in LOCALES:
+            data = json.loads(
+                (ROOT / 'translations' / ('%s.json' % lang)).read_text(encoding='utf-8'))
+            for key in self.named.values():
+                with self.subTest(locale=lang, key=key):
+                    self.assertTrue(data.get(key))
 
 
 if __name__ == '__main__':

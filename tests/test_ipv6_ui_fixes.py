@@ -392,8 +392,10 @@ CONFIG_NAME_KEYS = {
 }
 
 # Xray egress through WARP (#398): a restored instance with a tunnel and no
-# identity, and the address Cloudflare saw.
-XRAY_WARP_EGRESS_KEYS = {'srv_warp_err_needs_rebind', 'srv_warp_instance_egress'}
+# identity, the address Cloudflare saw, and two job failures that used to
+# show as a generic error.
+XRAY_WARP_EGRESS_KEYS = {'srv_warp_err_needs_rebind', 'srv_warp_instance_egress',
+                         'srv_warp_err_profile_invalid', 'srv_warp_err_arch_unsupported'}
 
 # I1 masking block (per-instance special-junk packet): install and settings.
 AWG_I1_KEYS = {
