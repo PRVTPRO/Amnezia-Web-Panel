@@ -51,7 +51,7 @@ SMARTR_SCRIPT_VERSION = 9
 # Автоматический список не должен незаметно потерять заметную часть адресов.
 SMARTR_MIN_COVERAGE = 0.95
 
-# BusyBox flock (for example on ZK) supports -n/-x/-u/-s but not -w. Keep the
+# BusyBox flock (for example on host-a) supports -n/-x/-u/-s but not -w. Keep the
 # host-side wait bounded without relying on util-linux-only options or seq.
 HOST_FLOCK_WAIT_FN = """\
 _smartroute_flock_wait() {
@@ -2148,7 +2148,7 @@ Description=Smart Route RU base nightly aggregator timer
 
 [Timer]
 # 02:00 MSK == 23:00 UTC. The UTC suffix is mandatory: OnCalendar without a
-# timezone uses the host's local zone (ZK is Asia/Kolkata), which shifted the
+# timezone uses the host's local zone (host-a is Asia/Kolkata), which shifted the
 # run to 20:30 MSK / 07:00 MSK instead of 02:00. No RandomizedDelaySec: the
 # owner asked for exactly 02:00, not "around two". Persistent=true catches a
 # run missed while the host was down; OnBootSec keeps a fresh host from

@@ -225,7 +225,7 @@ def ssh_run(host, command, timeout, input_text=None):
 
 
 def kernel_label(spec):
-    """Human host label: `zk` or `panel:MRAK` -> `mrak`."""
+    """Human host label: `host-a` or `panel:host-c` -> `host-c`."""
     if spec.startswith('panel:'):
         return spec.split(':', 1)[1].strip().lower()
     return spec
@@ -243,7 +243,7 @@ class CliRunner:
 
 
 class PanelRunner:
-    """SSH через панельный SSHManager: MRAK не имеет CLI-алиаса/ключа."""
+    """SSH через панельный SSHManager: host-c не имеет CLI-алиаса/ключа."""
 
     def __init__(self, target):
         self.manager = self._connect(target)

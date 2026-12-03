@@ -904,7 +904,7 @@ class AggregatorRunAliasTests(unittest.TestCase):
 
     Regression: the wrapper always did `python3 aggregate.py --"$MODE"`, but
     the generated CLI only knew --fetch/--build, so every nightly run died on
-    "unrecognized arguments: --run" (ZK, MAMKAM, MRAK 2026-11-29).
+    "unrecognized arguments: --run" (host-a, host-b, host-c 2026-11-29).
     """
 
     def test_generated_cli_accepts_run_alias(self):
@@ -1044,7 +1044,7 @@ class ManagerFlowTests(unittest.TestCase):
         self.assertEqual(status['instances'], ['amnezia-awg2', 'amnezia-awg3'])
 
     def test_host_status_reports_unarmed_timer(self):
-        # An "active" timer with no next elapse (ZK 2026-11-19) must not look
+        # An "active" timer with no next elapse (host-a 2026-11-19) must not look
         # healthy: the panel shows green otherwise while nothing re-applies.
         class NoTimerSSH(FakeSSH):
             def run_command(self, cmd, timeout=60):

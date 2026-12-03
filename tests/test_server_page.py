@@ -20,7 +20,8 @@ class ClientConfigEditorTests(unittest.TestCase):
         protocols = re.search(r'const AWG_PROTOCOLS = .*?;', page).group()
         proto_base = re.search(r'function protoBase\(.*?\n    \}', page, re.S).group()
         editor = re.search(r'async function showConnectionConfig\(.*?\n    \}', page, re.S).group()
-        script = protocols + proto_base + editor + '''
+        filename = re.search(r'function configDownloadStem\(.*?\n    \}', page, re.S).group()
+        script = protocols + proto_base + filename + editor + '''
 const SERVER_ID = 1;
 let currentConfigClientId, currentConfig, currentConfigName, currentVpnLink;
 let configLoads = 0;
