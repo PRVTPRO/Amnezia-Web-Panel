@@ -746,8 +746,12 @@ def warp_reserved(account_text):
     They are the first three bytes of the device id in ``account.toml``: its
     first six hex digits. Without them the handshake never completes, and
     nothing in the logs says why.
+
+    wgcf writes the file through go-toml, which puts a value that needs no
+    escaping in single quotes; a double-quoted one is the same TOML string.
+    Reading the double-quoted form alone refused every registered identity.
     """
-    match = re.search(r'(?m)^\s*device_id\s*=\s*"([0-9A-Fa-f]{6})',
+    match = re.search(r"(?m)^\s*device_id\s*=\s*['\"]([0-9A-Fa-f]{6})",
                       str(account_text or ''))
     if not match:
         raise SrvWarpError('srv_warp_profile_invalid', 502)

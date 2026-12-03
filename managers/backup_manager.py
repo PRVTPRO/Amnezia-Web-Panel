@@ -271,7 +271,9 @@ for f in "$work_dir"/host/opt/amnezia/xray*/server.json; do
   [ -f "$f" ] || continue
   grep -q '"warp-out"' "$f" || continue
   account="$(dirname "${{f#"$work_dir/host"}}")/warp/account.toml"
-  key="$(sed -n 's/^private_key *= *"\\([^"]*\\)".*/\\1/p' "$account" 2>/dev/null | head -n 1)"
+  # wgcf writes the file through go-toml, which quotes values in single
+  # quotes; a double-quoted one is read all the same
+  key="$(sed -n "s/^private_key *= *['\\\"]\\([^'\\\"]*\\)['\\\"].*/\\1/p" "$account" 2>/dev/null | head -n 1)"
   if printf '%s\\n' "$key" | grep -Eq '^[A-Za-z0-9+/=]{{43,44}}$'; then
     # every staged copy of the live key, wherever it landed
     while IFS= read -r hit; do

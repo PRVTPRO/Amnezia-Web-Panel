@@ -37,18 +37,20 @@ PEER_KEY = 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo='
 DEVICE_ID = '1e5d7e68-1234-4abc-9def-0123456789ab'
 EGRESS = '104.28.1.2'
 
-# What wgcf 2.2.22 leaves in the instance's warp directory.
-ACCOUNT = ('access_token = "tok"\n'
-           'device_id = "%s"\n'
-           'private_key = "%s"\n'
-           'license_key = ""\n' % (DEVICE_ID, PRIVATE_KEY))
+# What wgcf 2.2.22 leaves in the instance's warp directory, byte for byte:
+# the profile is its template with the values filled in, and account.toml is
+# what go-toml makes of the account, keys sorted and every value in single
+# quotes, because that is how it writes a string that needs no escaping.
+ACCOUNT = ("access_token = 'tok'\n"
+           "device_id = '%s'\n"
+           "license_key = ''\n"
+           "private_key = '%s'\n" % (DEVICE_ID, PRIVATE_KEY))
 RAW_PROFILE = ('[Interface]\n'
                'PrivateKey = %s\n'
                'Address = 172.16.0.2/32\n'
                'Address = 2606:4700:110:8a36:df92:102a:9602:fa18/128\n'
                'DNS = 1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001\n'
                'MTU = 1280\n'
-               '\n'
                '[Peer]\n'
                'PublicKey = %s\n'
                'AllowedIPs = 0.0.0.0/0\n'
@@ -286,10 +288,22 @@ class WarpOutboundTests(unittest.TestCase):
         self.assertEqual(outbound['streamSettings'], {'sockopt': {'domainStrategy': 'UseIPv4'}})
 
     def test_reserved_comes_from_the_device_id_only(self):
-        self.assertEqual(ws.warp_reserved('device_id = "ABCDEF00-1"\n'), [0xab, 0xcd, 0xef])
-        with self.assertRaises(ws.SrvWarpError) as ctx:
-            ws.warp_reserved('license_key = ""\n')
-        self.assertEqual(ctx.exception.code, 'srv_warp_profile_invalid')
+        # Single quotes are what wgcf writes; reading the double-quoted form
+        # alone refused every registered identity on the first two servers.
+        for quoted in ("device_id = 'ABCDEF00-1'\n", 'device_id = "ABCDEF00-1"\n'):
+            self.assertEqual(ws.warp_reserved(quoted), [0xab, 0xcd, 0xef])
+        for other in ("license_key = ''\n", 'license_key = ""\n', ''):
+            with self.subTest(account=other):
+                with self.assertRaises(ws.SrvWarpError) as ctx:
+                    ws.warp_reserved(other)
+                self.assertEqual(ctx.exception.code, 'srv_warp_profile_invalid')
+
+    def test_the_identity_exactly_as_wgcf_leaves_it(self):
+        # Pinned to the quoting go-toml uses, so that tidying the fixture
+        # into double quotes cannot hide what failed on the first servers.
+        self.assertNotIn('"', ACCOUNT)
+        self.assertEqual(ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT),
+                         OUTBOUND)
 
     def test_defaults_and_the_port_of_a_bare_endpoint(self):
         profile = ws.sanitize_warp_profile(RAW_PROFILE.replace(':2408', ''))
@@ -1030,13 +1044,18 @@ class BackupWarpKeyTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=60)
             return proc
 
-        with tempfile.TemporaryDirectory() as tmp:
-            staged(tmp, 'private_key = "%s"\n' % key)
-            self.assertEqual(run(tmp).returncode, 0)
-            for sub in ('host', 'container'):
-                outbounds = json.loads((pathlib.Path(tmp) / sub / 'opt/amnezia/xray/server.json').read_text(encoding='utf-8'))['outbounds']
-                self.assertEqual(outbounds[0]['settings']['secretKey'], ws.warp_throwaway_key())
-                self.assertEqual(outbounds[1]['settings']['secretKey'], own)
+        # The identity as wgcf writes it, single quotes and all, and as a
+        # hand-written file may have it: with either only the WARP key goes.
+        # Reading the double-quoted form alone took the key of the instance's
+        # own WireGuard outbound along with it.
+        for account in ("private_key = '%s'\n" % key, 'private_key = "%s"\n' % key):
+            with self.subTest(account=account[:16]), tempfile.TemporaryDirectory() as tmp:
+                staged(tmp, account)
+                self.assertEqual(run(tmp).returncode, 0)
+                for sub in ('host', 'container'):
+                    outbounds = json.loads((pathlib.Path(tmp) / sub / 'opt/amnezia/xray/server.json').read_text(encoding='utf-8'))['outbounds']
+                    self.assertEqual(outbounds[0]['settings']['secretKey'], ws.warp_throwaway_key())
+                    self.assertEqual(outbounds[1]['settings']['secretKey'], own)
 
         with tempfile.TemporaryDirectory() as tmp:
             staged(tmp, None)                      # identity gone: scrub everything
@@ -1046,7 +1065,7 @@ class BackupWarpKeyTests(unittest.TestCase):
                              [ws.warp_throwaway_key()] * 2)
 
         with tempfile.TemporaryDirectory() as tmp:
-            staged(tmp, 'private_key = "s|d \\1 &x"\n')   # unparsable: as good as gone
+            staged(tmp, "private_key = 's|d \\1 &x'\n")   # unparsable: as good as gone
             self.assertEqual(run(tmp).returncode, 0)
             outbounds = json.loads((pathlib.Path(tmp) / 'host/opt/amnezia/xray/server.json').read_text(encoding='utf-8'))['outbounds']
             self.assertEqual(outbounds[0]['settings']['secretKey'], ws.warp_throwaway_key())
