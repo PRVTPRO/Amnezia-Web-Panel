@@ -3945,6 +3945,8 @@ class SrvWarpImportSourcesRequest(BaseModel):
 
 class SmartRouteOwnSubnetsRequest(BaseModel):
     cidrs: list = []
+    # None = старый клиент меняет только direct-список, forced-exit сохраняется.
+    exit_cidrs: Optional[list] = None
 
 
 class SmartRouteSplitRequest(BaseModel):
@@ -11280,7 +11282,8 @@ async def api_smartroute_own_subnets(request: Request, server_id: int,
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
-        return await smartroute_svc.set_own_subnets(server_id, req.cidrs)
+        return await smartroute_svc.set_own_subnets(
+            server_id, req.cidrs, req.exit_cidrs)
     except SmartRouteError as e:
         return _smartroute_error(e)
     except Exception as e:
