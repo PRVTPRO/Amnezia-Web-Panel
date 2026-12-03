@@ -1882,10 +1882,11 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
     # The identity lives beside server.json, in <config dir>/warp: the same
     # account.toml and warp0.conf an AmneziaWG instance keeps, so a profile
     # registered for one can serve the other. This contour adds client_id to
-    # it: what Cloudflare registered the device as, which every packet's
-    # reserved bytes are made of (see warp_client_id). The tunnel is the
-    # core's own WireGuard outbound, and warp_service says what "bound" makes
-    # of a configuration. Nothing here puts the private key on a command line.
+    # it, for a device that gets through only with the bytes of its
+    # registration; every other sends zeros, as any WireGuard device does
+    # (see warp_client_id). The tunnel is the core's own WireGuard outbound,
+    # and warp_service says what "bound" makes of a configuration. Nothing
+    # here puts the private key on a command line.
 
     # Seconds the one request of the live probe may take: the tunnel answers
     # or it does not.
@@ -1960,23 +1961,40 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             raise RuntimeError('Could not remove the WARP identity: '
                                + (err or cerr or '').strip()[:200])
 
-    # Asks Cloudflare for the client id of the account in the identity
-    # directory, inside the container: that is where account.toml is, and
-    # where the registration talked to Cloudflare from. It is the request
-    # wgcf itself makes to read a device back, headers and TLS 1.2 included,
-    # since the API answers a client it does not recognise with a 403. What
-    # is kept is the client id under the device id it belongs to, so that a
-    # client id left by an earlier account is never sent for a new one. The
-    # token stays in the container: it goes from the file into the request
-    # and nowhere else, and what comes back is deleted once the one field
-    # has been taken from it.
+    # The client id of the registration, kept in a file of the identity
+    # directory: the device, its client id, and -- once zeros were refused
+    # for the device and the id's bytes carried -- the word ``required``. It
+    # is what the device sends from then on; without that word it sends
+    # zeros, as any WireGuard device does (see warp_service.warp_reserved).
+    #
+    # ``ask`` answers from the file, or from Cloudflare for a device whose id
+    # is not there yet: inside the container, where account.toml is and where
+    # the registration talked to Cloudflare from, with the request wgcf
+    # itself makes to read a device back, headers and TLS 1.2 included, since
+    # the API answers a client it does not recognise with a 403. The token
+    # stays in the container: it goes from the file into the request and
+    # nowhere else, and what comes back is deleted once the one field has
+    # been taken from it. What is kept is kept under the device id it belongs
+    # to, so a client id left by an earlier account is never sent for a new
+    # one. ``required`` and ``zeros`` say which of the two the device sends.
     _WARP_CLIENT_ID = r'''umask 077
 dir=__DIR__
 tok="$(sed -n "s/^access_token *= *['\"]\([^'\"]*\)['\"].*/\1/p" "$dir/account.toml" 2>/dev/null | head -n 1)"
 id="$(sed -n "s/^device_id *= *['\"]\([^'\"]*\)['\"].*/\1/p" "$dir/account.toml" 2>/dev/null | head -n 1)"
+client=""
 if [ -s "$dir/client_id" ] && [ "$(head -n 1 "$dir/client_id" 2>/dev/null)" = "$id" ]; then
-  echo "device=$id"; echo "client_id=$(sed -n 2p "$dir/client_id")"; exit 0
+  client="$(sed -n 2p "$dir/client_id")"
 fi
+if [ "__MODE__" != ask ]; then
+  if [ -z "$client" ]; then echo "no client id is kept for this account"; exit 0; fi
+  printf '%s\n%s\n' "$id" "$client" > "$dir/client_id.new"
+  if [ "__MODE__" = required ]; then echo required >> "$dir/client_id.new"; fi
+  mv -f "$dir/client_id.new" "$dir/client_id"
+  echo "device=$id"
+  echo "client_id=$client"
+  exit 0
+fi
+if [ -n "$client" ]; then echo "device=$id"; echo "client_id=$client"; exit 0; fi
 if [ -z "$tok" ] || [ -z "$id" ]; then echo "account.toml has no token or no device id"; exit 0; fi
 status="$(curl -s -m 20 --http1.1 --tlsv1.2 --tls-max 1.2 -o /tmp/.warp-device.json -w '%{http_code}' -H "Authorization: Bearer $tok" -H 'User-Agent: okhttp/3.12.1' -H 'CF-Client-Version: a-6.3-1922' "https://api.cloudflareclient.com/v0a1922/reg/$id" 2>/dev/null)"
 client="$(grep -o '"client_id": *"[^"]*"' /tmp/.warp-device.json 2>/dev/null | head -n 1 | cut -d'"' -f4)"
@@ -1987,30 +2005,35 @@ echo "device=$id"
 echo "client_id=$client"
 '''
 
-    def _ask_client_id(self):
-        """Ask for the client id of the account on disk; '' when there is
-        none to hear. What Cloudflare tells is written beside the identity,
-        so an identity is asked once."""
-        script = self._WARP_CLIENT_ID.replace('__DIR__', shlex.quote(self.warp_dir()))
+    def _client_id_run(self, mode):
+        """Run the client id script in ``mode``; the client id it names, ''
+        when it names none. What the script says then carries the reason --
+        the status Cloudflare answered with, or a file that is not the
+        account's -- and never the token the request went with."""
+        script = (self._WARP_CLIENT_ID
+                  .replace('__DIR__', shlex.quote(self.warp_dir()))
+                  .replace('__MODE__', mode))
         out, err, code = self._in_container(script, timeout=60)
         device = re.search(r'(?m)^device=(\S+)[ \t]*$', out or '')
         found = re.search(r'(?m)^client_id=(\S+)[ \t]*$', out or '')
         if not (device and found):
-            # What the script says carries the status Cloudflare answered
-            # with, and never the token it asked with.
-            logger.warning('warp identity of %s: no client id: %s',
-                           self.protocol, self._probe_detail(out, err, code))
+            logger.warning('warp identity of %s: %s: %s', self.protocol,
+                           'the client id did not change' if mode != 'ask'
+                           else 'no client id',
+                           self._probe_detail(out, err, code))
             return ''
         return found.group(1)
 
     def _known_client_id(self, account):
-        """The client id kept with ``account``, '' for none: what is on
-        disk, under the device id of that account and no other. No request
-        to Cloudflare."""
+        """The client id whose bytes the device sends, '' when it sends
+        zeros: what is kept with ``account``, under the device id of that
+        account and no other, and only with the word that says zeros were
+        refused. No request to Cloudflare."""
         kept = (self._identity_file('client_id', quiet=True) or '').split()
         device = self._device_id(account)
-        # Two words: the device, then its client id.
-        if len(kept) != 2 or not device or kept[0] != device:
+        # Three words: the device, its client id, ``required``.
+        if len(kept) != 3 or kept[2] != 'required' \
+                or not device or kept[0] != device:
             return ''
         return kept[1]
 
@@ -2021,29 +2044,27 @@ echo "client_id=$client"
         return match.group(1) if match else ''
 
     def warp_client_id(self):
-        """The client id Cloudflare registered this device with, which the
-        ``reserved`` bytes of its packets are made of; '' when it is not
-        known.
+        """The client id Cloudflare registered this device with; '' when it
+        is not known.
 
-        Kept with the identity since the panel began to write it down. An
-        identity registered before that, or by wgcf alone, has none, and
-        Cloudflare still tells it to whoever holds the account's token: so
-        it is asked, once per manager. Only a link asks: the answer costs a
-        request to Cloudflare, and reading the status needs none.
+        Kept with the identity, and asked of Cloudflare once per manager
+        when it is not there: an identity registered before the panel began
+        to write it down, or by wgcf alone, has none, and Cloudflare still
+        tells it to whoever holds the account's token. Only a proof that
+        zeros were refused asks: the answer costs a request to Cloudflare,
+        and neither the status nor a tunnel that zeros carry needs it.
         """
         if not self._client_id_asked:
             self._client_id_asked = True
-            self._client_id = self._ask_client_id()
+            self._client_id = self._client_id_run('ask')
         return self._client_id
 
-    def warp_send_zeros(self):
-        """Keep the client id no longer: the device sends zeros, as one whose
-        client id was never known does. For an identity whose registration
-        bytes were refused while zeros carried a request."""
-        target = shlex.quote('%s/client_id' % self.warp_dir())
-        self.ssh.run_sudo_command(
-            'docker exec %s rm -f %s' % (shlex.quote(self.container_name), target))
-        self._client_id, self._client_id_asked = '', False
+    def warp_sends(self, required):
+        """Say what the device sends from now on: the bytes of its
+        registration, when ``required`` is true, or zeros. True when the
+        file could say so; it cannot for a device whose client id is not
+        kept."""
+        return bool(self._client_id_run('required' if required else 'zeros'))
 
     def warp_outbound(self):
         """The core's WireGuard outbound for the identity kept here."""
@@ -2224,23 +2245,58 @@ __WARP_PROBE_CONFIG__
         reaches Cloudflare without the tunnel, and the end of the core's own
         log.
 
-        An identity that sends the bytes of its registration gets one more
-        chance with zeros -- what a device whose client id is not known
-        sends, and what wgcf's own users always sent. Should zeros carry,
-        that is what the instance sends from then on.
+        The identity is proved as it sends: zeros, as every WireGuard device
+        does, unless zeros were refused for it once and the bytes of its
+        registration carried. Refused, it gets one more chance with the
+        other of the two, and should that carry, it is what the instance
+        sends from then on. The other of zeros is not there for a device
+        whose client id Cloudflare tells of to nobody.
         """
         proof = self._prove(outbound, timeout)
-        reserved = ((outbound.get('settings') or {}).get('reserved') or [])
-        if proof['ok'] or not proof['ran'] or not any(reserved):
+        if proof['ok'] or not proof['ran']:
             return proof
-        plain = copy.deepcopy(outbound)
-        plain['settings']['reserved'] = [0, 0, 0]
-        second = self._prove(plain, timeout)
+        other, required = self._other_bytes(outbound)
+        if other is None:
+            return proof
+        second = self._prove(other, timeout)
         if not second['ok']:
             return {'ok': False, 'ip': '',
                     'detail': '%s | %s' % (proof['detail'], second['detail'])}
-        self.warp_send_zeros()
+        if self.warp_sends(required):
+            # Said once, where the operator's log has it: the tunnel does
+            # not say which of the two it sends.
+            logger.warning('warp identity of %s: %s; it sends %s from now on',
+                           self.protocol,
+                           'zeros were refused' if required
+                           else 'the bytes of its registration were refused',
+                           'the bytes of its registration' if required
+                           else 'zeros')
         return second
+
+    def _other_bytes(self, outbound):
+        """The same outbound with the other bytes in the reserved field, and
+        whether those are the bytes of the registration; ``(None, False)``
+        when there are no other bytes to try.
+
+        For a device that sends zeros the others are its registration's,
+        which may cost a request to Cloudflare (see warp_client_id); for
+        one that sends those, they are zeros.
+        """
+        other = copy.deepcopy(outbound)
+        if other['settings'].get('reserved'):
+            del other['settings']['reserved']
+            return other, False
+        client_id = self.warp_client_id()
+        if not client_id:
+            return None, False
+        try:
+            other['settings']['reserved'] = ws.warp_reserved(client_id)
+        except ws.SrvWarpError:
+            # What Cloudflare told is no client id the core can send.
+            logger.warning('warp identity of %s: the client id it was told '
+                           'is not three bytes', self.protocol)
+            return None, False
+        return other, True
 
     def _prove(self, outbound, timeout=None):
         """One throwaway core, one request through its tunnel, the verdict."""
@@ -2275,7 +2331,7 @@ __WARP_PROBE_CONFIG__
         through, ip = ws.warp_probe_verdict(sections.get('trace', ''))
         # The facts stay whole, and say what was sent; the core's log is
         # what is cut, at its start.
-        facts = 'reserved=%s %s' % (outbound['settings']['reserved'],
+        facts = 'reserved=%s %s' % (outbound['settings'].get('reserved') or [0, 0, 0],
                                     ' '.join(sections.get('facts', '').split()))
         core = '; '.join(
             line for line in (self._LOG_STAMP.sub('', item.strip())

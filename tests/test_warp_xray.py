@@ -27,7 +27,7 @@ from pathlib import Path
 from unittest import mock
 
 import warp_service as ws
-from warp_runtime import WARP_CONSUMER_BASES, WarpRuntime
+from warp_runtime import WARP_CONSUMER_BASES, WarpRuntime, _xray_link
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCALES = ('en', 'ru', 'fr', 'fa', 'zh')
@@ -58,22 +58,27 @@ RAW_PROFILE = ('[Interface]\n'
                'Endpoint = engage.cloudflareclient.com:2408\n' % (PRIVATE_KEY, PEER_KEY))
 # The client id of the registration -- three bytes in base64, as Cloudflare
 # hands it out -- and the file the panel keeps it in: the device it belongs
-# to, then the id.
+# to, then the id. A third line says that zeros were refused for the device
+# and it sends the id's bytes; without it the device sends zeros.
 CLIENT_ID = base64.b64encode(bytes([1, 165, 214])).decode()
 CLIENT_FILE = '%s\n%s\n' % (DEVICE_ID, CLIENT_ID)
+REQUIRED_FILE = CLIENT_FILE + 'required\n'
 
 CONFIG_PATH = '/opt/amnezia/xray/server.json'
 WARP_DIR = '/opt/amnezia/xray/warp'
 CLIENT_PATH = WARP_DIR + '/client_id'
-OUTBOUND = ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT, CLIENT_ID)
-ZEROS_OUTBOUND = ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT)
+# What the panel writes for an identity: nothing in the reserved field,
+# which is zeros -- as any WireGuard device sends. The bytes of the
+# registration go in for a device that gets through only with them.
+OUTBOUND = ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT)
+BYTES_OUTBOUND = ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT, CLIENT_ID)
 
 
 def identity_files():
-    """The identity directory as a finished link leaves it."""
+    """The identity directory as a link with zeros leaves it: no client id
+    was ever asked of Cloudflare."""
     return {WARP_DIR + '/account.toml': ACCOUNT,
-            WARP_DIR + '/warp0.conf': ws.sanitize_warp_profile(RAW_PROFILE),
-            CLIENT_PATH: CLIENT_FILE}
+            WARP_DIR + '/warp0.conf': ws.sanitize_warp_profile(RAW_PROFILE)}
 
 
 def plain_config():
@@ -145,7 +150,9 @@ class FakeHost:
         self.fail_host_rm = False
         self.client_id = CLIENT_ID    # what Cloudflare tells about the account
         self.api_status = 200         # the status it answers with
-        self.zeros_alive = False      # a tunnel that only zeros bring up
+        self.bytes_alive = False      # a network that only answers the
+                                      # bytes of the registration, never zeros
+        self.bytes_refused = False    # one that answers zeros and not them
 
     # -- transport ------------------------------------------------------------
     def run_sudo_command(self, command, timeout=60):
@@ -164,7 +171,9 @@ class FakeHost:
         if body.startswith('curl -s -m '):
             return self._probe(body)
         if 'api.cloudflareclient.com/v0a1922/reg/' in body:
-            return self._client_id()
+            mode = next((name for name in ('required', 'zeros')
+                         if '[ "%s" != ask ]' % name in body), 'ask')
+            return self._client_id(mode)
         return self._shell(body, inside)
 
     def run_sudo_script(self, script, timeout=120):
@@ -223,10 +232,6 @@ class FakeHost:
             for path in [p for p in self.files if p == target or p.startswith(target + '/')]:
                 del self.files[path]
             return '', '', 0
-        if script.startswith('rm -f '):
-            for path in shlex.split(script)[2:]:
-                self.files.pop(path, None)
-            return '', '', 0
         if 'wgcf register' in script:
             if self.register_code:
                 return '', 'TLS handshake failed', self.register_code
@@ -245,13 +250,20 @@ class FakeHost:
             return '%s  %s\n' % (digest, target), '', 0
         return '', '', 0
 
-    def _client_id(self):
-        """What the lookup script answers in the container: the file first,
-        when it is the account's; then Cloudflare, whose answer is kept."""
+    def _client_id(self, mode='ask'):
+        """What the client id script answers in the container. ``ask``: the
+        file first, when it is the account's, then Cloudflare, whose answer
+        is kept. The other two modes say what the device sends."""
         self.files.setdefault(WARP_DIR, '')
         kept = (self.files.get(CLIENT_PATH) or '').split('\n')
-        if len(kept) == 3 and kept[0] == DEVICE_ID:
-            return 'device=%s\nclient_id=%s\n' % (DEVICE_ID, kept[1]), '', 0
+        client = kept[1] if len(kept) >= 2 and kept[0] == DEVICE_ID else ''
+        if mode != 'ask':
+            if not client:
+                return 'no client id is kept for this account\n', '', 0
+            self.files[CLIENT_PATH] = REQUIRED_FILE if mode == 'required' else CLIENT_FILE
+            return 'device=%s\nclient_id=%s\n' % (DEVICE_ID, client), '', 0
+        if client:
+            return 'device=%s\nclient_id=%s\n' % (DEVICE_ID, client), '', 0
         if 'access_token' not in (self.files.get(WARP_DIR + '/account.toml') or ''):
             return 'account.toml has no token or no device id\n', '', 0
         if not self.client_id:
@@ -260,13 +272,15 @@ class FakeHost:
         return 'device=%s\nclient_id=%s\n' % (DEVICE_ID, self.client_id), '', 0
 
     def _trace(self, key, reserved=None):
-        if self.zeros_alive:
-            # Only a device that sends zeros gets a handshake here.
-            alive = list(reserved or []) == [0, 0, 0]
-            return 'fl=123f\nh=1.1.1.1\nip=%s\nts=1.0\nwarp=on\n' % EGRESS if alive else ''
-        if key in self.alive:
-            return 'fl=123f\nh=1.1.1.1\nip=%s\nts=1.0\nwarp=on\n' % EGRESS
-        return ''
+        """What a device gets back on this network: an answer for a key in
+        ``alive``, unless the network goes by the bytes it sends alone."""
+        if self.bytes_alive:
+            alive = bool(reserved)
+        elif self.bytes_refused:
+            alive = not reserved
+        else:
+            alive = key in self.alive
+        return 'fl=123f\nh=1.1.1.1\nip=%s\nts=1.0\nwarp=on\n' % EGRESS if alive else ''
 
     def _probe(self, curl):
         if self.probe_trace is not None:
@@ -283,7 +297,7 @@ class FakeHost:
         through the tunnel, the facts about the container, the core's log."""
         config = json.loads(payload)
         outbound = [item for item in config['outbounds'] if ws.is_warp_outbound(item)][0]
-        reserved = outbound['settings']['reserved']
+        reserved = outbound['settings'].get('reserved')
         trace = self._trace(outbound['settings']['secretKey'], reserved)
         log = ('Xray 26.11.9 started\n'
                '2026/12/03 19:51:02.094037 [Debug] Routine: handshake worker 16 - started\n'
@@ -334,7 +348,7 @@ class _FakeLock:
 
 class WarpOutboundTests(unittest.TestCase):
     def test_outbound_is_built_from_the_identity(self):
-        outbound = ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT, CLIENT_ID)
+        outbound = ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT)
         self.assertEqual(outbound['tag'], 'warp-out')
         self.assertEqual(outbound['protocol'], 'wireguard')
         settings = outbound['settings']
@@ -346,12 +360,20 @@ class WarpOutboundTests(unittest.TestCase):
             'endpoint': 'engage.cloudflareclient.com:2408',
             'keepAlive': 25,
         }])
-        # the bytes of the registration's client id, without which no handshake
-        self.assertEqual(settings['reserved'], [1, 165, 214])
+        # nothing in the reserved field: zeros, as any WireGuard device sends
+        self.assertNotIn('reserved', settings)
         self.assertTrue(settings['noKernelTun'])
         self.assertEqual(settings['mtu'], 1280)
         # a name with A and AAAA records, on an IPv4 host
         self.assertEqual(outbound['streamSettings'], {'sockopt': {'domainStrategy': 'UseIPv4'}})
+
+    def test_the_bytes_of_the_registration_go_in_for_a_device_that_needs_them(self):
+        # Only where zeros are refused; one server had a tunnel that crawled
+        # with the bytes and ran without them.
+        self.assertEqual(BYTES_OUTBOUND['settings']['reserved'], [1, 165, 214])
+        without = copy.deepcopy(BYTES_OUTBOUND)
+        del without['settings']['reserved']
+        self.assertEqual(without, OUTBOUND)
 
     def test_reserved_comes_from_the_client_id_and_from_nothing_else(self):
         # The first servers had bytes taken from the device id -- a UUID, and
@@ -361,12 +383,10 @@ class WarpOutboundTests(unittest.TestCase):
         # padded, as some tools write it, and in the other alphabet
         self.assertEqual(ws.warp_reserved(CLIENT_ID + '=='), [1, 165, 214])
         self.assertEqual(ws.warp_reserved('Aa_W'), [1, 175, 214])
-        self.assertEqual(OUTBOUND['settings']['reserved'], [1, 165, 214])
         # not known: zeros, which the kernel implementation and wgcf's own
         # users send
         for unknown in ('', None, '  '):
             self.assertEqual(ws.warp_reserved(unknown), [0, 0, 0])
-        self.assertEqual(ZEROS_OUTBOUND['settings']['reserved'], [0, 0, 0])
         for broken in ('zz', CLIENT_ID + CLIENT_ID, 'AaXW!', 'not base64 at all'):
             with self.subTest(client_id=broken):
                 with self.assertRaises(ws.SrvWarpError) as ctx:
@@ -377,13 +397,12 @@ class WarpOutboundTests(unittest.TestCase):
         # Pinned to the quoting go-toml uses, so that tidying the fixture
         # into double quotes cannot hide what failed on the first servers.
         self.assertNotIn('"', ACCOUNT)
-        self.assertEqual(ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT,
-                                         CLIENT_ID),
+        self.assertEqual(ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT),
                          OUTBOUND)
 
     def test_defaults_and_the_port_of_a_bare_endpoint(self):
         profile = ws.sanitize_warp_profile(RAW_PROFILE.replace(':2408', ''))
-        outbound = ws.warp_outbound(profile, ACCOUNT, CLIENT_ID)
+        outbound = ws.warp_outbound(profile, ACCOUNT)
         self.assertEqual(outbound['settings']['peers'][0]['endpoint'],
                          'engage.cloudflareclient.com:2408')
         # the sanitizer strips wgcf's keepalive: the outbound decides
@@ -599,16 +618,39 @@ class XrayManagerWarpTests(unittest.TestCase):
             self.manager.warp_forget_identity()
         self.assertIn('Permission denied', str(ctx.exception))
 
-    # The client id of the registration, which the reserved bytes are made
-    # of: wgcf keeps nowhere, so the panel asks Cloudflare for it, once, and
-    # only when the link needs it.
-    def test_only_the_link_asks_for_the_client_id_and_asks_once(self):
+    # The client id of the registration. A device sends zeros, as any
+    # WireGuard device does, unless zeros were refused for it once and the
+    # id's bytes carried; only a proof that zeros were refused asks
+    # Cloudflare for the id, which wgcf keeps nowhere.
+    def test_nothing_is_asked_and_zeros_are_sent_while_they_carry(self):
         self.with_identity()
-        del self.host.files[CLIENT_PATH]
-        # a status read builds the outbound from what is on disk: zeros, and
-        # no request to Cloudflare
-        self.assertEqual(self.manager.warp_outbound(), ZEROS_OUTBOUND)
-        self.assertFalse(self.lookups())
+        self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
+        self.assertNotIn('reserved', self.manager.warp_outbound()['settings'])
+        self.assertEqual(self.lookups(), [])
+
+    def test_a_client_id_kept_by_an_earlier_build_does_not_change_what_is_sent(self):
+        # The build before this one wrote the id down as soon as a link asked
+        # for it, and sent its bytes. One server's tunnel crawled with them.
+        self.with_identity()
+        self.host.files[CLIENT_PATH] = CLIENT_FILE
+        self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
+        self.assertEqual(self.lookups(), [])
+
+    def test_the_bytes_are_sent_once_zeros_were_refused_for_the_device(self):
+        self.with_identity()
+        self.host.files[CLIENT_PATH] = REQUIRED_FILE
+        self.assertEqual(self.manager.warp_outbound(), BYTES_OUTBOUND)
+        self.assertEqual(self.lookups(), [])
+
+    def test_the_client_id_of_another_account_is_not_sent(self):
+        # A profile imported over an earlier identity, or an account put
+        # back by hand: the client id on disk belongs to nobody.
+        self.with_identity()
+        self.host.files[CLIENT_PATH] = '00000000-0000-4000-8000-000000000000\n%s\nrequired\n' % CLIENT_ID
+        self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
+
+    def test_cloudflare_is_asked_once_and_only_by_whoever_needs_the_id(self):
+        self.with_identity()
         self.assertEqual(self.manager.warp_client_id(), CLIENT_ID)
         (lookup,) = self.lookups()
         # wgcf's own request to read a device back; the id comes from the file
@@ -617,55 +659,49 @@ class XrayManagerWarpTests(unittest.TestCase):
         self.assertNotIn('Bearer tok', lookup)
         self.assertNotIn("'tok'", lookup)
         self.assertEqual(self.host.files[CLIENT_PATH], CLIENT_FILE)
+        # told of is not needed: the device still sends zeros
         self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
         self.assertEqual(self.manager.warp_client_id(), CLIENT_ID)
         self.assertEqual(len(self.lookups()), 1)
 
-    def test_a_client_id_kept_with_the_identity_is_not_asked_for(self):
-        self.with_identity()
-        self.assertEqual(self.manager.warp_client_id(), CLIENT_ID)
-        self.assertEqual(len(self.lookups()), 1)       # the file answers
-
-    def test_the_client_id_of_another_account_is_not_sent(self):
-        # A profile imported over an earlier identity, or an account put
-        # back by hand: the client id on disk belongs to nobody.
-        self.with_identity()
-        self.host.files[CLIENT_PATH] = '00000000-0000-4000-8000-000000000000\n%s\n' % CLIENT_ID
-        self.assertEqual(self.manager.warp_outbound(), ZEROS_OUTBOUND)
-        self.assertEqual(self.manager.warp_client_id(), CLIENT_ID)
-        self.assertEqual(self.host.files[CLIENT_PATH], CLIENT_FILE)
-
     def test_no_client_id_means_zeros_and_the_log_says_what_cloudflare_answered(self):
         self.with_identity()
-        del self.host.files[CLIENT_PATH]
         self.host.client_id, self.host.api_status = '', 403
         with self.assertLogs('managers.xray_manager', level='WARNING') as logs:
             self.assertEqual(self.manager.warp_client_id(), '')
         self.assertIn('no client id: Cloudflare told no client id (http 403)', logs.output[0])
         self.assertNotIn(CLIENT_PATH, self.host.files)
-        self.assertEqual(self.manager.warp_outbound(), ZEROS_OUTBOUND)
+        self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
         self.assertEqual(len(self.lookups()), 1)
 
-    def test_a_container_that_keeps_its_own_copy_gets_its_client_id_too(self):
+    def test_a_container_that_keeps_its_own_copy_is_asked_in_too(self):
         self.with_identity()
-        del self.host.files[CLIENT_PATH]
         self.host.host_identity = False
         self.assertEqual(self.manager.warp_client_id(), CLIENT_ID)
         self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
         self.assertTrue(all(c.startswith('docker exec amnezia-xray ') for c in self.host.commands))
 
     def lookups(self):
-        return [c for c in self.host.commands if 'api.cloudflareclient.com' in c]
+        """The requests made of Cloudflare for the client id (the modes that
+        say what the device sends carry the same script, and ask nothing)."""
+        return [c for c in self.host.commands if '[ "ask" != ask ]' in c]
 
-    def test_sending_zeros_is_kept_with_the_identity(self):
+    def test_what_the_device_sends_is_kept_with_the_identity(self):
         self.with_identity()
+        self.host.files[CLIENT_PATH] = CLIENT_FILE
+        self.assertTrue(self.manager.warp_sends(True))
+        self.assertEqual(self.host.files[CLIENT_PATH], REQUIRED_FILE)
+        self.assertEqual(self.manager.warp_outbound(), BYTES_OUTBOUND)
+        self.assertTrue(self.manager.warp_sends(False))
+        self.assertEqual(self.host.files[CLIENT_PATH], CLIENT_FILE)
         self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
-        self.manager.warp_send_zeros()
-        self.assertEqual(self.manager.warp_outbound(), ZEROS_OUTBOUND)
+
+    def test_nothing_can_be_sent_of_a_client_id_nobody_kept(self):
+        self.with_identity()
+        with self.assertLogs('managers.xray_manager', level='WARNING') as logs:
+            self.assertFalse(self.manager.warp_sends(True))
+        self.assertIn('the client id did not change: no client id is kept', logs.output[0])
         self.assertNotIn(CLIENT_PATH, self.host.files)
-        # the next link asks Cloudflare again rather than trusting a stale file
-        self.assertEqual(self.manager.warp_client_id(), CLIENT_ID)
-        self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
 
     def test_stale_means_the_configuration_no_longer_matches_the_identity(self):
         self.assertFalse(self.manager.warp_bound())
@@ -747,47 +783,74 @@ class XrayManagerWarpTests(unittest.TestCase):
         # attempts x (bounded attempt + a second), and room for the core to start
         self.assertEqual(self.host.script_timeouts, [8 * 7 + 30])
 
+    def sent_by_the_proofs(self):
+        """The warp outbound each proof script ran, in order."""
+        return [json.loads([line for line in script.partition("<<'__WARP_PROBE_CONFIG__'\n")[2]
+                            .splitlines() if line.startswith('{')][0])['outbounds'][0]
+                for script in self.host.scripts]
+
     def test_identity_proof_refusal_says_what_it_found(self):
-        # refused with the bytes of the registration and with zeros: both
+        # refused with zeros and with the bytes of the registration: both
         # attempts are named, each with what the next step depends on
-        self.host.alive.clear()
+        self.with_identity(alive=False)
         proof = self.manager.warp_prove_identity(OUTBOUND, timeout=3)
         self.assertFalse(proof['ok'])
         self.assertEqual(len(self.host.scripts), 2)
         first, _, second = proof['detail'].partition(' | reserved=')
         self.assertTrue(first.startswith(
-            'reserved=[1, 165, 214] curl=28 core=running endpoint=162.159.192.1 162.159.193.1'),
+            'reserved=[0, 0, 0] curl=28 core=running endpoint=162.159.192.1 162.159.193.1'),
             proof['detail'])
         self.assertIn('dial=162.159.192.1:2408', first)
         self.assertIn('direct=warp=off', first)
         self.assertIn('Handshake did not complete after 5 seconds', first)
-        self.assertTrue(second.startswith('[0, 0, 0] curl=28 core=running'), second)
-        sent = [json.loads([line for line in script.partition("<<'__WARP_PROBE_CONFIG__'\n")[2]
-                            .splitlines() if line.startswith('{')][0])['outbounds'][0]
-                for script in self.host.scripts]
-        self.assertEqual([item['settings']['reserved'] for item in sent],
-                         [[1, 165, 214], [0, 0, 0]])
+        self.assertTrue(second.startswith('[1, 165, 214] curl=28 core=running'), second)
+        # zeros first, as the device sends them; then the registration's bytes
+        self.assertEqual([item['settings'].get('reserved') for item in self.sent_by_the_proofs()],
+                         [None, [1, 165, 214]])
+        self.assertEqual(len(self.lookups()), 1)
+        # refused both ways: nothing was changed in what the device sends
+        self.assertEqual(self.host.files[CLIENT_PATH], CLIENT_FILE)
+        self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
         # the lines that say nothing, and the stamps before those that do
         self.assertNotIn('Routine:', proof['detail'])
         self.assertNotIn('2026/12/03', proof['detail'])
         self.assertNotIn(PRIVATE_KEY, proof['detail'])
 
-    def test_a_refused_identity_that_sends_zeros_already_gets_no_second_attempt(self):
-        self.host.alive.clear()
-        self.assertFalse(self.manager.warp_prove_identity(ZEROS_OUTBOUND, timeout=2)['ok'])
+    def test_a_refusal_has_no_second_attempt_without_a_client_id_to_send(self):
+        self.with_identity(alive=False)
+        self.host.client_id = ''
+        self.assertFalse(self.manager.warp_prove_identity(OUTBOUND, timeout=2)['ok'])
         self.assertEqual(len(self.host.scripts), 1)
+        self.assertNotIn(CLIENT_PATH, self.host.files)
 
-    def test_zeros_carry_where_the_bytes_of_the_registration_do_not(self):
-        # A network that answers a device sending zeros, and not one sending
-        # the bytes of its registration: from then on the instance sends
-        # what carried.
-        self.host.zeros_alive = True
+    def test_the_registration_bytes_are_sent_where_zeros_are_refused(self):
+        # A network that leaves a device sending zeros unanswered and answers
+        # one sending the bytes of its registration: from then on the device
+        # sends those, and the log says so once.
         self.with_identity()
-        proof = self.manager.warp_prove_identity(OUTBOUND, timeout=2)
+        self.host.bytes_alive = True
+        with self.assertLogs('managers.xray_manager', level='WARNING') as logs:
+            proof = self.manager.warp_prove_identity(OUTBOUND, timeout=2)
         self.assertEqual((proof['ok'], proof['ip']), (True, EGRESS))
         self.assertEqual(len(self.host.scripts), 2)
-        self.assertNotIn(CLIENT_PATH, self.host.files)
-        self.assertEqual(self.manager.warp_outbound(), ZEROS_OUTBOUND)
+        self.assertEqual(self.host.files[CLIENT_PATH], REQUIRED_FILE)
+        self.assertEqual(self.manager.warp_outbound(), BYTES_OUTBOUND)
+        self.assertIn('zeros were refused; it sends the bytes of its registration', logs.output[0])
+
+    def test_zeros_are_back_where_the_bytes_are_refused(self):
+        # The other way round: a device marked as needing its bytes, on a
+        # network that answers zeros and not them.
+        self.with_identity()
+        self.host.files[CLIENT_PATH] = REQUIRED_FILE
+        self.host.bytes_refused = True
+        proof = self.manager.warp_prove_identity(self.manager.warp_outbound(), timeout=2)
+        self.assertEqual((proof['ok'], proof['ip']), (True, EGRESS))
+        self.assertEqual([item['settings'].get('reserved') for item in self.sent_by_the_proofs()],
+                         [[1, 165, 214], None])
+        self.assertEqual(self.host.files[CLIENT_PATH], CLIENT_FILE)
+        self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
+        # nothing was asked of Cloudflare: the file already had the id
+        self.assertEqual(self.lookups(), [])
 
     def test_identity_proof_keeps_the_facts_whatever_the_core_logged(self):
         self.host.alive.add(PRIVATE_KEY)
@@ -795,7 +858,7 @@ class XrayManagerWarpTests(unittest.TestCase):
             '[Debug] line %d\n' % at for at in range(400))
         proof = self.manager.warp_prove_identity(OUTBOUND)
         facts, _, core = proof['detail'].partition(' | ')
-        self.assertTrue(facts.startswith('reserved=[1, 165, 214] curl=0 '), proof['detail'])
+        self.assertTrue(facts.startswith('reserved=[0, 0, 0] curl=0 '), proof['detail'])
         self.assertIn('direct=warp=off', facts)
         self.assertLessEqual(len(core), 1000)
         self.assertIn('line 399', core)
@@ -845,9 +908,10 @@ class XrayManagerWarpTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(shutil.which('bash'), 'bash not available')
-    def test_client_id_lookup_runs_under_a_shell_as_wgcf_would_ask(self):
-        """The lookup as the container runs it, with a curl that answers
-        like Cloudflare and tells on what it was asked."""
+    def test_client_id_script_runs_under_a_shell_as_wgcf_would_ask(self):
+        """The client id script as the container runs it, in each of its
+        modes, with a curl that answers like Cloudflare and tells on what it
+        was asked."""
         import subprocess
         from managers.xray_manager import XrayManager
         tmp = tempfile.mkdtemp().replace('\\', '/')
@@ -856,7 +920,9 @@ class XrayManagerWarpTests(unittest.TestCase):
         os.mkdir(warp)
         account, kept = warp + '/account.toml', warp + '/client_id'
         answer_file = tmp + '/device.json'
-        harness = '''set -eu
+
+        def harness(mode):
+            return '''set -eu
 umask 077
 curl() {
   printf '%s\\n' "$@" > "$CAPTURE"
@@ -868,27 +934,32 @@ curl() {
 __SCRIPT__
 '''.replace('__SCRIPT__', XrayManager._WARP_CLIENT_ID
             .replace('__DIR__', shlex.quote(warp))
+            .replace('__MODE__', mode)
             .replace('/tmp/.warp-device.json', answer_file))
 
-        def prepare(account_text=ACCOUNT):
-            """The identity directory before a lookup: account.toml as
-            given, no client id kept, nothing asked yet."""
-            for path in (kept, capture, answer_file):
+        def prepare(account_text=ACCOUNT, kept_text=None):
+            """The identity directory before the script runs: account.toml
+            as given, a client id file only when given, nothing asked yet."""
+            for path in (kept, capture, answer_file, kept + '.new'):
                 if os.path.exists(path):
                     os.remove(path)
             with open(account, 'w', newline='\n') as handle:
                 handle.write(account_text)
+            if kept_text is not None:
+                with open(kept, 'w', newline='\n') as handle:
+                    handle.write(kept_text)
 
-        def run(answer, status='200'):
-            """One lookup against an identity as it stands."""
+        def run(answer, status='200', mode='ask'):
+            """The script once, in ``mode``, against an identity as it stands."""
             for path in (capture, answer_file):
                 if os.path.exists(path):
                     os.remove(path)
             env = dict(os.environ, CAPTURE=capture, ANSWER=answer, STATUS=status)
-            result = subprocess.run(['bash', '-c', harness], capture_output=True,
+            result = subprocess.run(['bash', '-c', harness(mode)], capture_output=True,
                                     text=True, env=env, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(os.path.exists(answer_file))      # nothing of the answer stays
+            self.assertFalse(os.path.exists(kept + '.new'))    # nor half a new file
             self.assertNotIn('tok\n', result.stdout)            # nor the token
             return result.stdout
 
@@ -903,7 +974,7 @@ __SCRIPT__
                 return handle.read()
 
         told = 'device=%s\nclient_id=%s\n' % (DEVICE_ID, CLIENT_ID)
-        # wgcf's request to read a device back, headers and all
+        # ``ask``: wgcf's request to read a device back, headers and all
         for spacing in ('', ' '):
             answer = '{"id":"%s","token":"other","config":{"client_id":%s"%s", "peers":[]}}' \
                 % (DEVICE_ID, spacing, CLIENT_ID)
@@ -923,10 +994,12 @@ __SCRIPT__
                 # kept: the next lookup reads the file and asks nothing
                 self.assertEqual(run(''), told)
                 self.assertEqual(asked(), [])
+                # a file that says the device needs its bytes is left as it is
+                prepare(kept_text=REQUIRED_FILE)
+                self.assertEqual(run(''), told)
+                self.assertEqual(kept_text(), REQUIRED_FILE)
         # the file names another device: asked again, and replaced
-        prepare()
-        with open(kept, 'w', newline='\n') as handle:
-            handle.write('00000000-0000-4000-8000-000000000000\nAAAA\n')
+        prepare(kept_text='00000000-0000-4000-8000-000000000000\nAAAA\n')
         self.assertEqual(run('{"config":{"client_id":"%s"}}' % CLIENT_ID), told)
         self.assertNotEqual(asked(), [])
         self.assertEqual(kept_text(), CLIENT_FILE)
@@ -942,6 +1015,25 @@ __SCRIPT__
         # no token, no device: nothing is asked
         prepare("license_key = ''\n")
         self.assertEqual(run(''), 'account.toml has no token or no device id\n')
+        self.assertEqual(asked(), [])
+        # ``required`` and ``zeros``: what the device sends from now on, from
+        # the file, with no request to Cloudflare
+        prepare(kept_text=CLIENT_FILE)
+        self.assertEqual(run('', mode='required'), told)
+        self.assertEqual(kept_text(), REQUIRED_FILE)
+        if os.name != 'nt':
+            self.assertEqual(oct(os.stat(kept).st_mode & 0o777), '0o600')
+        self.assertEqual(run('', mode='zeros'), told)
+        self.assertEqual(kept_text(), CLIENT_FILE)
+        self.assertEqual(asked(), [])
+        # nothing to say it with: no file, or one of another account
+        prepare()
+        self.assertEqual(run('', mode='required'), 'no client id is kept for this account\n')
+        self.assertFalse(os.path.exists(kept))
+        self.assertEqual(asked(), [])
+        prepare(kept_text='00000000-0000-4000-8000-000000000000\n%s\n' % CLIENT_ID)
+        self.assertEqual(run('', mode='required'), 'no client id is kept for this account\n')
+        self.assertEqual(kept_text(), '00000000-0000-4000-8000-000000000000\n%s\n' % CLIENT_ID)
         self.assertEqual(asked(), [])
 
 
@@ -1008,7 +1100,9 @@ class XrayRuntimeTests(unittest.TestCase):
                 for kind, text in self.host.log]
 
     def lookups(self):
-        return [c for c in self.host.commands if 'api.cloudflareclient.com' in c]
+        """The requests made of Cloudflare for the client id (the modes that
+        say what the device sends carry the same script, and ask nothing)."""
+        return [c for c in self.host.commands if '[ "ask" != ask ]' in c]
 
     def test_xray_instances_are_targets_and_their_manager_serves_one(self):
         server = {'protocols': {'xray': {}, 'xray__2': {}, 'awg': {}, 'awg_legacy': {}}}
@@ -1232,46 +1326,62 @@ class XrayRuntimeTests(unittest.TestCase):
         self.assertTrue(any('account.toml cannot be read: empty; empty' in line
                             for line in logs.output), logs.output)
 
-    # The client id of the registration: the servers that refused the link
-    # had identities registered by a build that did not write it down.
-    def test_link_finds_the_client_id_of_an_identity_registered_earlier(self):
+    # The bytes of the registration: sent only where zeros are refused, and
+    # asked of Cloudflare only then. One server's tunnel crawled with them
+    # and ran without.
+    def test_a_link_asks_cloudflare_nothing_while_zeros_carry(self):
         self.with_identity()
-        del self.host.files[CLIENT_PATH]
         run_coro(self.runtime.link(0, 'srv-1', 'xray'))
-        self.assertEqual(len(self.lookups()), 1)
-        self.assertEqual(self.host.files[CLIENT_PATH], CLIENT_FILE)
+        self.assertEqual(self.lookups(), [])
+        self.assertNotIn(CLIENT_PATH, self.host.files)
         (written,) = self.host.writes
         self.assertEqual(written['outbounds'][0], OUTBOUND)
-        self.assertTrue(self.record()['warp_link']['active'])
-        # nothing was registered again for it
-        self.assertNotIn('wgcf register', ' '.join(self.host.commands))
-
-    def test_link_goes_through_with_zeros_when_cloudflare_tells_no_client_id(self):
-        self.with_identity()
-        del self.host.files[CLIENT_PATH]
-        self.host.client_id = ''
-        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
-        (written,) = self.host.writes
-        self.assertEqual(written['outbounds'][0], ZEROS_OUTBOUND)
+        self.assertNotIn('reserved', self.live()['outbounds'][0]['settings'])
         self.assertTrue(self.record()['warp_link']['active'])
 
-    def test_a_link_on_a_network_that_only_answers_zeros_still_links(self):
+    def test_a_link_on_a_network_that_refuses_zeros_sends_the_registration_bytes(self):
         self.with_identity()
-        self.host.zeros_alive = True
+        self.host.bytes_alive = True
         run_coro(self.runtime.link(0, 'srv-1', 'xray'))
         self.assertEqual(len(self.host.scripts), 2)
+        self.assertEqual(len(self.lookups()), 1)
+        self.assertEqual(self.host.files[CLIENT_PATH], REQUIRED_FILE)
         (written,) = self.host.writes
-        self.assertEqual(written['outbounds'][0], ZEROS_OUTBOUND)
+        self.assertEqual(written['outbounds'][0], BYTES_OUTBOUND)
         record = self.record()
         self.assertTrue(ws.warp_link(record)['active'])
         self.assertEqual(record['warp']['repair_state']['state'], 'ok')
         # and the status agrees with the configuration from then on
-        manager = _manager(self.host, 'xray')
-        self.assertEqual(manager.warp_stale(), (True, False))
+        self.assertEqual(_manager(self.host, 'xray').warp_stale(), (True, False))
+
+    def test_a_link_refused_both_ways_changes_nothing(self):
+        self.with_identity(alive=False)
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual((self.host.writes, len(self.host.scripts)), ([], 2))
+        self.assertEqual(self.host.files[CLIENT_PATH], CLIENT_FILE)
+        self.assertEqual(self.record()['warp']['repair_state'],
+                         {'state': 'error', 'last_error': 'srv_warp_handshake_failed',
+                          'queue_reason': None})
+
+    def test_a_tunnel_an_operator_freed_of_the_bytes_by_hand_is_left_alone(self):
+        # Linked by the build that sent the registration's bytes, with its
+        # file beside the identity; the operator took the field out of the
+        # configuration by hand and the tunnel ran. That is now what the
+        # panel would have written: nothing to repair, no restart.
+        self.with_identity()
+        self.host.files[CLIENT_PATH] = CLIENT_FILE
+        self.host.files[CONFIG_PATH] = json.dumps(bound_config())
+        def mark(state):
+            rec = ws.proto_record(state, 'srv-1', 'xray')
+            rec['warp']['registered'] = True
+            rec['warp_link'] = _xray_link('srv-1', 'xray', EGRESS)
+        self.store.mutate(mark)
+        run_coro(self.runtime.repair(0, 'srv-1', 'xray'))
+        self.assertEqual((self.host.writes, self.host.scripts), ([], []))
+        self.assertEqual(self.lookups(), [])
 
     def test_a_registered_instance_that_is_not_linked_asks_nothing(self):
         self.with_identity()
-        del self.host.files[CLIENT_PATH]
         self.host.commands.clear()
         run_coro(self.runtime.repair(0, 'srv-1', 'xray'))
         self.assertEqual(self.lookups(), [])

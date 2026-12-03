@@ -744,16 +744,22 @@ def _wg_pairs(text):
 
 
 def warp_reserved(client_id):
-    """The three bytes Cloudflare expects in every packet of this device.
+    """The three bytes of a WARP device's registration that can go where a
+    WireGuard packet keeps three bytes for nobody.
 
     They are the ``client_id`` of the registration, three bytes in base64.
-    The answer to ``wgcf register`` carries it, and wgcf keeps the rest of
-    the answer and drops that. With other bytes there -- the first servers
-    saw bytes taken from the device id -- no handshake is ever answered, and
-    nothing in the logs says why.
+    Cloudflare's authentication server hands it out and its load balancer
+    hashes it to pick the machine a packet goes to; a standard WireGuard
+    device sends zeros there, and Cloudflare takes those too, by a route of
+    its own. So the bytes are not what makes a handshake succeed. Bytes
+    that are nobody's make it fail though: the first servers sent three
+    bytes of the device id, a UUID, and no handshake was ever answered,
+    with nothing in the logs to say why.
 
-    An identity whose client id is not known sends zeros, which is what the
-    kernel implementation, and wgcf's own users, send.
+    The answer to ``wgcf register`` carries the client id, and wgcf keeps
+    the rest of the answer and drops that. An identity whose client id is
+    not known sends zeros, as the kernel implementation and wgcf's own
+    users do.
     """
     text = str(client_id or '').strip().rstrip('=')
     if not text:
@@ -778,7 +784,7 @@ def warp_outbound(profile_text, account_text, client_id=''):
     writes (see sanitize_warp_profile); ``account_text`` is account.toml,
     which has to name the device the profile was issued to;
     ``client_id`` is what Cloudflare registered that device with, or ''
-    for an identity it is not known of (see warp_reserved). Raises
+    when the device sends zeros (see warp_reserved). Raises
     ``srv_warp_profile_invalid`` when any of it cannot be read: a tunnel
     built from half an identity never comes up, silently.
     """
@@ -809,28 +815,36 @@ def warp_outbound(profile_text, account_text, client_id=''):
         mtu = int(interface.get('mtu') or WARP_IFACE_MTU)
     except ValueError:
         raise SrvWarpError('srv_warp_profile_invalid', 502)
-    reserved = {
+    tunnel = {
         'publicKey': public,
         'endpoint': endpoint,
         'keepAlive': keep_alive,
     }
     if peer.get('presharedkey'):
-        reserved['preSharedKey'] = peer['presharedkey']
+        tunnel['preSharedKey'] = peer['presharedkey']
+    settings = {
+        'secretKey': secret,
+        # IPv4 only: the tunnel carries no v6, and a v6 address is one
+        # more thing a host without IPv6 cannot use.
+        'address': ['%s/32' % address],
+        'peers': [tunnel],
+        'mtu': mtu,
+        # The core's own TCP/IP stack: no TUN device to create in the
+        # container, nothing left behind when the core exits.
+        'noKernelTun': True,
+    }
+    # Left out, the core sends zeros, as any WireGuard device does, and
+    # Cloudflare routes the tunnel its own way. The bytes of the
+    # registration go in for a device that gets through only with them:
+    # where zeros get through they are the better route. One server had a
+    # tunnel that crawled with the bytes and ran without them.
+    client_bytes = warp_reserved(client_id)
+    if any(client_bytes):
+        settings['reserved'] = client_bytes
     return {
         'tag': WARP_OUTBOUND_TAG,
         'protocol': 'wireguard',
-        'settings': {
-            'secretKey': secret,
-            # IPv4 only: the tunnel carries no v6, and a v6 address is one
-            # more thing a host without IPv6 cannot use.
-            'address': ['%s/32' % address],
-            'peers': [reserved],
-            'reserved': warp_reserved(client_id),
-            'mtu': mtu,
-            # The core's own TCP/IP stack: no TUN device to create in the
-            # container, nothing left behind when the core exits.
-            'noKernelTun': True,
-        },
+        'settings': settings,
         # The endpoint is a name with A and AAAA records and the core picks
         # one at random: an IPv4-only host then fails half the time.
         'streamSettings': {'sockopt': {'domainStrategy': 'UseIPv4'}},
