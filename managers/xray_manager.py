@@ -1912,9 +1912,11 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         and a container that keeps its own copy of the configuration, or a
         panel user allowed nothing but docker, has no other way to it. Then
         the host directory, which is there when the container is stopped.
-        Only the file name reaches the command line; the content comes back
-        over the SSH channel, and nothing of it reaches the log. ``quiet``
-        for a file that may well be absent: nothing is logged then.
+        A file the container has not got is not looked for on the host: the
+        directory is one and the same, mounted or copied whole. Only the
+        file name reaches the command line; the content comes back over the
+        SSH channel, and nothing of it reaches the log. ``quiet`` for a file
+        that may well be absent: nothing is logged then.
         """
         path = shlex.quote('%s/%s' % (self.warp_dir(), name))
         inside = 'docker exec %s cat %s' % (shlex.quote(self.container_name), path)
@@ -1927,6 +1929,8 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             # refused it, and is all the log may say about it.
             refused.append(((err or '').strip()
                             or ('empty' if code == 0 else 'exit %s' % code))[:120])
+            if 'No such file' in (err or ''):
+                break
         if not quiet:
             logger.warning('warp identity of %s: %s cannot be read: %s',
                            self.protocol, name, '; '.join(refused))

@@ -561,10 +561,13 @@ class XrayManagerWarpTests(unittest.TestCase):
     def test_missing_identity_is_empty_and_the_log_says_why(self):
         with self.assertLogs('managers.xray_manager', level='WARNING') as logs:
             self.assertEqual(self.manager.warp_identity(), ('', ''))
-        self.assertFalse(self.manager.warp_has_identity())
         self.assertEqual(len(logs.output), 2)
-        self.assertIn('xray: account.toml cannot be read: No such file; No such file',
-                      logs.output[0])
+        self.assertIn('xray: account.toml cannot be read: No such file', logs.output[0])
+        # a file the container has not got is not looked for on the host
+        self.assertEqual(self.host.commands, [
+            'docker exec amnezia-xray cat %s/account.toml' % WARP_DIR,
+            'docker exec amnezia-xray cat %s/warp0.conf' % WARP_DIR])
+        self.assertFalse(self.manager.warp_has_identity())
 
     def test_unusable_identity_logs_which_half_not_what_is_in_it(self):
         self.host.files[WARP_DIR + '/warp0.conf'] = ws.sanitize_warp_profile(RAW_PROFILE)
