@@ -50,7 +50,7 @@ class ParserTests(unittest.TestCase):
         path = ROOT / 'app.py'
         tree = ast.parse(path.read_text(encoding='utf-8'))
         nodes = [n for n in tree.body
-                 if isinstance(n, ast.FunctionDef) and n.name == '_parse_rkn_scan_output']
+                 if isinstance(n, ast.FunctionDef) and n.name in ('_parse_rkn_scan_output', '_rkn_status_value')]
         namespace = {
             'json': json, 're': __import__('re'),
             'datetime': __import__('datetime').datetime,
@@ -162,13 +162,28 @@ class RepairEndpointTests(RknAppCase):
     async def test_bundled_files_are_embedded_not_fetched(self):
         payload = await self._assert_success('root')
         self.assertNotIn('curl ', payload)
+        self.assertIn('sha256sum -c SHA256SUMS', payload)
+        self.assertIn('bash -n "$f"', payload)
+        self.assertIn('"$dest.amnezia-tmp"', payload)
         for dest in ('/usr/local/sbin/rkn-extra-block',
                      '/etc/systemd/system/rkn-extra-block.service',
-                     '/etc/systemd/system/rkn-extra-block.timer'):
-            self.assertIn(dest + '.amnezia-tmp', payload)
+                     '/etc/systemd/system/rkn-extra-block.timer',
+                     '/etc/systemd/system/rkn-extra-block-ensure.service',
+                     '/etc/systemd/system/rkn-extra-block-ensure.timer'):
+            self.assertIn('|' + dest + '|', payload)
         encoded = payload.split("printf '%s' '", 2)[1].split("'", 1)[0]
         import base64
-        self.assertIn('cmd_repair()', base64.b64decode(encoded).decode('utf-8'))
+        import io
+        import tarfile
+        with tarfile.open(fileobj=io.BytesIO(base64.b64decode(encoded)), mode='r:gz') as tar:
+            names = set(tar.getnames())
+            self.assertIn('SHA256SUMS', names)
+            self.assertIn('repo/rkn-extra-block.sh', names)
+            self.assertIn('repo/rkn-extra-block-ensure.service', names)
+            self.assertIn('repo/rkn-agent.sh', names)
+            script = tar.extractfile('repo/rkn-extra-block.sh').read().decode('utf-8')
+        self.assertIn('cmd_repair()', script)
+        self.assertNotIn('\r\n', script)
 
     async def test_failure_records_error_and_keeps_record(self):
         ssh = self._ssh()
@@ -389,7 +404,9 @@ class ShellBehaviorTests(unittest.TestCase):
             exit 0
         """)
         for name in ('iptables', 'ip6tables'):
-            self._exe(bindir / name, '[ "$1" = "-C" ] && exit 1; exit 0\n')
+            # -C может идти после опций ожидания блокировки (-w N), поэтому
+            # смотрим на всю строку аргументов, а не на $1.
+            self._exe(bindir / name, 'case "$*" in *" -C "*) exit 1;; esac; exit 0\n')
         self._exe(bindir / 'ipset', 'exit 1\n')
         self._exe(bindir / 'nft', 'exit 0\n')
         driver = tmp / 'driver.sh'
@@ -426,10 +443,21 @@ class ShellBehaviorTests(unittest.TestCase):
             touch "$SANDBOX/recreated"
             exit 0
         """)
+        # Наша цепочка содержит чужое правило => содержимое не совпадает с ожидаемым.
         self._exe(bindir / 'iptables', """
             echo "$*" >> "$SANDBOX/iptables.log"
-            if [ "$1" = "-F" ] && [ ! -f "$SANDBOX/recreated" ]; then
-                echo "iptables: incompatible with this kernel" >&2
+            case "$*" in
+                *" -S "*)
+                    echo "-N RKN_EXTRA_IN"
+                    echo "-A RKN_EXTRA_IN -j DROP"
+                    exit 0
+                    ;;
+            esac
+            exit 0
+        """)
+        self._exe(bindir / 'iptables-restore', """
+            if [ ! -f "$SANDBOX/recreated" ]; then
+                echo "iptables-restore: line 2 failed: chain RKN_EXTRA_IN: incompatible, use iptables-legacy" >&2
                 exit 1
             fi
             exit 0
@@ -441,21 +469,34 @@ class ShellBehaviorTests(unittest.TestCase):
             export PATH="{bindir}:$PATH"
             source "{SCRIPT}" status >/dev/null 2>&1
             export LOG_FILE="$SANDBOX/rkn.log"
-            chain_ready iptables ip RKN_EXTRA_IN; echo "rc=$?"
+            export BACKEND_LAYER=iptables
+            build_family_chains 4 iptables; echo "rc=$?"
         """), encoding='utf-8')
         proc = self._run(driver, tmp)
-        self.assertIn('rc=0', proc.stdout, proc.stderr)
+        self.assertIn('rc=0', proc.stdout, proc.stdout + proc.stderr)
         self.assertIn('delete chain ip filter RKN_EXTRA_IN',
                       (tmp / 'nft.log').read_text(encoding='utf-8'))
-        self.assertEqual((tmp / 'iptables.log').read_text(encoding='utf-8').lower().count('-f rkn_extra_in'), 2)
+        log = (tmp / 'rkn.log').read_text(encoding='utf-8')
+        self.assertIn('CHAIN-RECREATE-OK', log)
+        # пошагового пути нет: ни одного -F/-A по нашим цепочкам
+        calls = (tmp / 'iptables.log').read_text(encoding='utf-8')
+        self.assertNotIn('-F RKN_EXTRA', calls)
+        self.assertNotIn('-A RKN_EXTRA', calls)
 
-    def test_unexpected_flush_error_is_fatal(self):
+    def test_restore_failure_is_fail_closed(self):
         tmp, bindir = self._sandbox()
         self._exe(bindir / 'id', 'echo 0; exit 0\n')
         self._exe(bindir / 'systemctl', 'exit 0\n')
         self._exe(bindir / 'ipset', 'exit 1\n')
         self._exe(bindir / 'nft', 'exit 1\n')
-        self._exe(bindir / 'iptables', 'echo "boom" >&2; exit 1\n')
+        self._exe(bindir / 'iptables', """
+            echo "$*" >> "$SANDBOX/iptables.log"
+            case "$*" in
+                *" -S "*) echo "-N RKN_EXTRA_IN"; echo "-A RKN_EXTRA_IN -j DROP"; exit 0 ;;
+            esac
+            exit 0
+        """)
+        self._exe(bindir / 'iptables-restore', 'echo "boom" >&2; exit 1\n')
         self._exe(bindir / 'ip6tables', 'exit 0\n')
         driver = tmp / 'driver.sh'
         driver.write_text(textwrap.dedent(f"""\
@@ -463,11 +504,16 @@ class ShellBehaviorTests(unittest.TestCase):
             export PATH="{bindir}:$PATH"
             source "{SCRIPT}" status >/dev/null 2>&1
             export LOG_FILE="$SANDBOX/rkn.log"
-            chain_ready iptables ip RKN_EXTRA_IN; echo "rc=$?"
+            export BACKEND_LAYER=iptables
+            build_family_chains 4 iptables; echo "rc=$?"
         """), encoding='utf-8')
         proc = self._run(driver, tmp)
-        self.assertIn('rc=1', proc.stdout, proc.stderr)
-        self.assertIn('CHAIN-FAIL', (tmp / 'rkn.log').read_text(encoding='utf-8'))
+        self.assertIn('rc=1', proc.stdout, proc.stdout + proc.stderr)
+        log = (tmp / 'rkn.log').read_text(encoding='utf-8')
+        self.assertIn('CHAIN-APPLY-FAIL', log)
+        calls = (tmp / 'iptables.log').read_text(encoding='utf-8')
+        self.assertNotIn('-F RKN_EXTRA', calls)
+        self.assertNotIn('-A RKN_EXTRA_IN ', calls)
 
 
 class I18nParityTests(unittest.TestCase):

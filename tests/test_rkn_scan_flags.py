@@ -9,8 +9,10 @@ from unittest.mock import Mock
 
 from fastapi.responses import JSONResponse
 
-FUNCTIONS = {'_rkn_server_index', '_rkn_ssh_run', '_parse_rkn_scan_output', 'api_rkn_scan_flags', 'api_rkn_scans',
-             'api_rkn_scans_clear'}
+FUNCTIONS = {'_rkn_server_index', '_rkn_ssh_run', '_rkn_run_cmd',
+             '_rkn_run_with_upgrade', '_rkn_needs_upgrade',
+             '_parse_rkn_scan_output', '_rkn_status_value', '_rkn_health_is_ok',
+             'api_rkn_scan_flags', 'api_rkn_scans', 'api_rkn_scans_clear'}
 
 
 def isolated_panel():
@@ -33,6 +35,8 @@ def isolated_panel():
         return server.pop('_canned_out')
 
     namespace['_fetch_rkn_scan_output'] = fake_fetch
+    namespace['_rkn_needs_upgrade'] = lambda response: False
+    namespace['_rkn_bundled_run_cmd'] = lambda sub: 'BUNDLED ' + sub
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), namespace)
     return namespace
 
@@ -111,6 +115,46 @@ class ParseTests(unittest.TestCase):
         d = self.parse(STATUS_ON + '\n===LOG===\n', True)
         self.assertEqual(d['flags'], {})
         self.assertIsNone(d['last_update'])
+
+    def test_anchored_health_is_not_firewall_health(self):
+        out = ('rkn_extra_block: on\n'
+               '  firewall_health: failed\n'
+               '  health: ok\n'
+               '  lists_health: ok\n'
+               '  telemetry_health: unknown\n'
+               '  docker_layer: iptables\n'
+               '  docker_enforcement: ok\n'
+               '  mode: docker\n'
+               '  update_status: ok\n'
+               '  telemetry_epoch: v5\n'
+               '  входящие (РКН, DROP NEW):  v4=10 сетей  v6=2 сетей\n'
+               '  исходящие (VK/Max, REJECT): v4=5 сетей  v6=1 сетей\n'
+               '===LOG===\n')
+        d = self.parse(out, True)
+        self.assertEqual(d['health'], 'ok')
+        self.assertEqual(d['firewall_health'], 'failed')
+        self.assertEqual(d['lists_health'], 'ok')
+        self.assertEqual(d['telemetry_health'], 'unknown')
+        self.assertEqual(d['docker_layer'], 'iptables')
+        self.assertEqual(d['docker_enforcement'], 'ok')
+        self.assertEqual(d['mode'], 'docker')
+        self.assertEqual(d['update_status'], 'ok')
+        self.assertEqual(d['telemetry_epoch'], 'v5')
+        self.assertEqual(d['sets'], {'in4': 10, 'in6': 2, 'out4': 5, 'out6': 1})
+        self.assertIn('firewall_failed', d['problems'])
+
+    def test_idle_health_is_parsed_but_not_ok(self):
+        out = STATUS_ON.replace('health: ok', 'health: idle') + '\n===LOG===\n'
+        d = self.parse(out, True)
+        self.assertEqual(d['health'], 'idle')
+        self.assertIn('health_idle', d['problems'])
+
+    def test_old_status_without_new_fields_stays_compatible(self):
+        d = self.parse(STATUS_ON + '\n===LOG===\n', True)
+        self.assertIsNone(d['firewall_health'])
+        self.assertIsNone(d['lists_health'])
+        self.assertIsNone(d['docker_layer'])
+        self.assertIsNone(d['telemetry_epoch'])
 
 
 class FlagsEndpointTests(unittest.TestCase):
@@ -191,8 +235,9 @@ class ClearEndpointTests(unittest.TestCase):
     def test_clear_truncates_remote_log_and_evicts_cache(self):
         result = self.call()
         self.assertEqual(result, {'status': 'cleared'})
-        self.assertEqual(self.ran,
-                         ['rkn-extra-block clearscans 2>/dev/null || : > /var/log/rkn-scans.json'])
+        self.assertEqual(len(self.ran), 1)
+        self.assertIn('"$rkn_cmd" clearscans;', self.ran[0])
+        self.assertNotIn('curl', self.ran[0])
         self.assertNotIn(0, self.panel['RKN_FLAG_CACHE'])
 
     def test_clear_forbidden_without_admin(self):
