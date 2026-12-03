@@ -743,30 +743,43 @@ def _wg_pairs(text):
             yield section, key.strip().lower(), value.strip()
 
 
-def warp_reserved(account_text):
+def warp_reserved(client_id):
     """The three bytes Cloudflare expects in every packet of this device.
 
-    They are the first three bytes of the device id in ``account.toml``: its
-    first six hex digits. Without them the handshake never completes, and
+    They are the ``client_id`` of the registration, three bytes in base64.
+    The answer to ``wgcf register`` carries it, and wgcf keeps the rest of
+    the answer and drops that. With other bytes there -- the first servers
+    saw bytes taken from the device id -- no handshake is ever answered, and
     nothing in the logs says why.
 
-    wgcf writes the file through go-toml, which puts a value that needs no
-    escaping in single quotes; a double-quoted one is the same TOML string.
-    Reading the double-quoted form alone refused every registered identity.
+    An identity whose client id is not known sends zeros, which is what the
+    kernel implementation, and wgcf's own users, send.
     """
-    match = re.search(r"(?m)^\s*device_id\s*=\s*['\"]([0-9A-Fa-f]{6})",
-                      str(account_text or ''))
-    if not match:
-        raise SrvWarpError('srv_warp_profile_invalid', 502)
-    return [int(match.group(1)[at:at + 2], 16) for at in (0, 2, 4)]
+    text = str(client_id or '').strip().rstrip('=')
+    if not text:
+        return [0, 0, 0]
+    # Some tools write it without padding, or in the other alphabet, which
+    # spells the same bytes.
+    text += '=' * (-len(text) % 4)
+    for spelled in (text, text.translate(str.maketrans('-_', '+/'))):
+        try:
+            raw = base64.b64decode(spelled, validate=True)
+        except ValueError:
+            continue
+        if len(raw) == 3:
+            return list(raw)
+    raise SrvWarpError('srv_warp_profile_invalid', 502)
 
 
-def warp_outbound(profile_text, account_text):
+def warp_outbound(profile_text, account_text, client_id=''):
     """The core's WireGuard outbound for one WARP identity.
 
     ``profile_text`` is the sanitized warp0.conf the AWG contour already
-    writes (see sanitize_warp_profile); ``account_text`` is account.toml.
-    Raises ``srv_warp_profile_invalid`` when either cannot be read: a tunnel
+    writes (see sanitize_warp_profile); ``account_text`` is account.toml,
+    which has to name the device the profile was issued to;
+    ``client_id`` is what Cloudflare registered that device with, or ''
+    for an identity it is not known of (see warp_reserved). Raises
+    ``srv_warp_profile_invalid`` when any of it cannot be read: a tunnel
     built from half an identity never comes up, silently.
     """
     interface, peer = {}, {}
@@ -779,9 +792,13 @@ def warp_outbound(profile_text, account_text):
     address = _first_ipv4(interface.get('address'))
     public = peer.get('publickey', '')
     endpoint = peer.get('endpoint', '')
+    # Nothing of the account goes into the outbound; a device id that is not
+    # a UUID is not the account the profile was issued to.
     if not (address and endpoint) or not _is_wg_key(secret) \
             or not _is_wg_key(public) \
-            or (peer.get('presharedkey') and not _is_wg_key(peer['presharedkey'])):
+            or (peer.get('presharedkey') and not _is_wg_key(peer['presharedkey'])) \
+            or not re.search(r"(?m)^\s*device_id\s*=\s*['\"][0-9A-Fa-f-]{36}['\"]",
+                             str(account_text or '')):
         # The core refuses a key of the wrong length too, but as one line
         # about a configuration it could not build.
         raise SrvWarpError('srv_warp_profile_invalid', 502)
@@ -808,7 +825,7 @@ def warp_outbound(profile_text, account_text):
             # more thing a host without IPv6 cannot use.
             'address': ['%s/32' % address],
             'peers': [reserved],
-            'reserved': warp_reserved(account_text),
+            'reserved': warp_reserved(client_id),
             'mtu': mtu,
             # The core's own TCP/IP stack: no TUN device to create in the
             # container, nothing left behind when the core exits.

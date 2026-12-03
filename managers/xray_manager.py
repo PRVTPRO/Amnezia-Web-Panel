@@ -208,6 +208,10 @@ class XrayManager:
         self.instance = self._instance_index(self.protocol)
         self.container_name = self._container_name(self.protocol)
         self.image_name = self._image_name(self.protocol)
+        # The client id of the WARP identity, and whether Cloudflare has
+        # been asked for it (see warp_client_id).
+        self._client_id = ''
+        self._client_id_asked = False
 
     def _instance_index(self, protocol):
         parts = str(protocol or '').split('__', 1)
@@ -1877,9 +1881,11 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
     #
     # The identity lives beside server.json, in <config dir>/warp: the same
     # account.toml and warp0.conf an AmneziaWG instance keeps, so a profile
-    # registered for one can serve the other. The tunnel is the core's own
-    # WireGuard outbound, and warp_service says what "bound" makes of a
-    # configuration. Nothing here puts the private key on a command line.
+    # registered for one can serve the other. This contour adds client_id to
+    # it: what Cloudflare registered the device as, which every packet's
+    # reserved bytes are made of (see warp_client_id). The tunnel is the
+    # core's own WireGuard outbound, and warp_service says what "bound" makes
+    # of a configuration. Nothing here puts the private key on a command line.
 
     # Seconds the one request of the live probe may take: the tunnel answers
     # or it does not.
@@ -1899,7 +1905,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             shlex.quote(self.container_name), shlex.quote(str(script)))
         return self.ssh.run_sudo_command(command, timeout=timeout)
 
-    def _identity_file(self, name):
+    def _identity_file(self, name, quiet=False):
         """One identity file, '' when it cannot be read.
 
         Inside the container first: that is where the registration wrote it,
@@ -1907,7 +1913,8 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         panel user allowed nothing but docker, has no other way to it. Then
         the host directory, which is there when the container is stopped.
         Only the file name reaches the command line; the content comes back
-        over the SSH channel, and nothing of it reaches the log.
+        over the SSH channel, and nothing of it reaches the log. ``quiet``
+        for a file that may well be absent: nothing is logged then.
         """
         path = shlex.quote('%s/%s' % (self.warp_dir(), name))
         inside = 'docker exec %s cat %s' % (shlex.quote(self.container_name), path)
@@ -1920,8 +1927,9 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             # refused it, and is all the log may say about it.
             refused.append(((err or '').strip()
                             or ('empty' if code == 0 else 'exit %s' % code))[:120])
-        logger.warning('warp identity of %s: %s cannot be read: %s',
-                       self.protocol, name, '; '.join(refused))
+        if not quiet:
+            logger.warning('warp identity of %s: %s cannot be read: %s',
+                           self.protocol, name, '; '.join(refused))
         return ''
 
     def warp_identity(self):
@@ -1948,11 +1956,88 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             raise RuntimeError('Could not remove the WARP identity: '
                                + (err or cerr or '').strip()[:200])
 
+    # Asks Cloudflare for the client id of the account in the identity
+    # directory, inside the container: that is where account.toml is, and
+    # where the registration talked to Cloudflare from. It is the request
+    # wgcf itself makes to read a device back, headers and TLS 1.2 included,
+    # since the API answers a client it does not recognise with a 403. What
+    # is kept is the client id under the device id it belongs to, so that a
+    # client id left by an earlier account is never sent for a new one. The
+    # token stays in the container: it goes from the file into the request
+    # and nowhere else, and what comes back is deleted once the one field
+    # has been taken from it.
+    _WARP_CLIENT_ID = r'''umask 077
+dir=__DIR__
+tok="$(sed -n "s/^access_token *= *['\"]\([^'\"]*\)['\"].*/\1/p" "$dir/account.toml" 2>/dev/null | head -n 1)"
+id="$(sed -n "s/^device_id *= *['\"]\([^'\"]*\)['\"].*/\1/p" "$dir/account.toml" 2>/dev/null | head -n 1)"
+if [ -s "$dir/client_id" ] && [ "$(head -n 1 "$dir/client_id" 2>/dev/null)" = "$id" ]; then
+  echo "device=$id"; echo "client_id=$(sed -n 2p "$dir/client_id")"; exit 0
+fi
+if [ -z "$tok" ] || [ -z "$id" ]; then echo "account.toml has no token or no device id"; exit 0; fi
+status="$(curl -s -m 20 --http1.1 --tlsv1.2 --tls-max 1.2 -o /tmp/.warp-device.json -w '%{http_code}' -H "Authorization: Bearer $tok" -H 'User-Agent: okhttp/3.12.1' -H 'CF-Client-Version: a-6.3-1922' "https://api.cloudflareclient.com/v0a1922/reg/$id" 2>/dev/null)"
+client="$(grep -o '"client_id": *"[^"]*"' /tmp/.warp-device.json 2>/dev/null | head -n 1 | cut -d'"' -f4)"
+rm -f /tmp/.warp-device.json
+if [ -z "$client" ]; then echo "Cloudflare told no client id (http ${status:-000})"; exit 0; fi
+printf '%s\n%s\n' "$id" "$client" > "$dir/client_id"
+echo "device=$id"
+echo "client_id=$client"
+'''
+
+    def _ask_client_id(self):
+        """Ask for the client id of the account on disk; '' when there is
+        none to hear. What Cloudflare tells is written beside the identity,
+        so an identity is asked once."""
+        script = self._WARP_CLIENT_ID.replace('__DIR__', shlex.quote(self.warp_dir()))
+        out, err, code = self._in_container(script, timeout=60)
+        device = re.search(r'(?m)^device=(\S+)[ \t]*$', out or '')
+        found = re.search(r'(?m)^client_id=(\S+)[ \t]*$', out or '')
+        if not (device and found):
+            # What the script says carries the status Cloudflare answered
+            # with, and never the token it asked with.
+            logger.warning('warp identity of %s: no client id: %s',
+                           self.protocol, self._probe_detail(out, err, code))
+            return ''
+        return found.group(1)
+
+    def _known_client_id(self, account):
+        """The client id kept with ``account``, '' for none: what is on
+        disk, under the device id of that account and no other. No request
+        to Cloudflare."""
+        kept = (self._identity_file('client_id', quiet=True) or '').split()
+        device = self._device_id(account)
+        # Two words: the device, then its client id.
+        if len(kept) != 2 or not device or kept[0] != device:
+            return ''
+        return kept[1]
+
+    @staticmethod
+    def _device_id(account):
+        match = re.search(r"(?m)^\s*device_id\s*=\s*['\"]([0-9A-Fa-f-]{36})['\"]",
+                          account or '')
+        return match.group(1) if match else ''
+
+    def warp_client_id(self):
+        """The client id Cloudflare registered this device with, which the
+        ``reserved`` bytes of its packets are made of; '' when it is not
+        known.
+
+        Kept with the identity since the panel began to write it down. An
+        identity registered before that, or by wgcf alone, has none, and
+        Cloudflare still tells it to whoever holds the account's token: so
+        it is asked, once per manager. Only a link asks: the answer costs a
+        request to Cloudflare, and reading the status needs none.
+        """
+        if not self._client_id_asked:
+            self._client_id_asked = True
+            self._client_id = self._ask_client_id()
+        return self._client_id
+
     def warp_outbound(self):
         """The core's WireGuard outbound for the identity kept here."""
         account, profile = self.warp_identity()
         try:
-            return ws.warp_outbound(profile, account)
+            return ws.warp_outbound(profile, account,
+                                    self._known_client_id(account))
         except ws.SrvWarpError:
             # Which half is missing is all the log may say: never the files.
             logger.warning('warp identity of %s is unusable: account.toml %s, '
@@ -2120,9 +2205,10 @@ __WARP_PROBE_CONFIG__
         identity is the argument. The live core does its own handshake with
         the same identity afterwards.
 
-        ``detail`` is what a refusal has to go on: the address the endpoint
-        resolved to, whether the container reaches Cloudflare without the
-        tunnel, and the end of the core's own log.
+        ``detail`` is what a refusal has to go on: the bytes sent in the
+        reserved field, the address the endpoint resolved to, whether the
+        container reaches Cloudflare without the tunnel, and the end of the
+        core's own log.
         """
         tries = int(timeout or self.WARP_PROBE_TRIES)
         attempt = self.WARP_PROBE_ATTEMPT
@@ -2146,8 +2232,11 @@ __WARP_PROBE_CONFIG__
             script, timeout=tries * (attempt + 1) + 30)
         sections = self._proof_sections(out)
         through, ip = ws.warp_probe_verdict(sections.get('trace', ''))
-        # The facts stay whole; the core's log is what is cut, at its start.
+        # The facts stay whole, and say what was sent; the core's log is
+        # what is cut, at its start.
         facts = ' '.join(sections.get('facts', '').split())
+        if facts:
+            facts = 'reserved=%s %s' % (outbound['settings']['reserved'], facts)
         core = '; '.join(
             line for line in (self._LOG_STAMP.sub('', item.strip())
                               for item in sections.get('core', '').splitlines())

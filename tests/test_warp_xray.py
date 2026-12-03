@@ -56,10 +56,24 @@ RAW_PROFILE = ('[Interface]\n'
                'AllowedIPs = 0.0.0.0/0\n'
                'AllowedIPs = ::/0\n'
                'Endpoint = engage.cloudflareclient.com:2408\n' % (PRIVATE_KEY, PEER_KEY))
+# The client id of the registration -- three bytes in base64, as Cloudflare
+# hands it out -- and the file the panel keeps it in: the device it belongs
+# to, then the id.
+CLIENT_ID = base64.b64encode(bytes([1, 165, 214])).decode()
+CLIENT_FILE = '%s\n%s\n' % (DEVICE_ID, CLIENT_ID)
 
 CONFIG_PATH = '/opt/amnezia/xray/server.json'
 WARP_DIR = '/opt/amnezia/xray/warp'
-OUTBOUND = ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT)
+CLIENT_PATH = WARP_DIR + '/client_id'
+OUTBOUND = ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT, CLIENT_ID)
+ZEROS_OUTBOUND = ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT)
+
+
+def identity_files():
+    """The identity directory as a finished link leaves it."""
+    return {WARP_DIR + '/account.toml': ACCOUNT,
+            WARP_DIR + '/warp0.conf': ws.sanitize_warp_profile(RAW_PROFILE),
+            CLIENT_PATH: CLIENT_FILE}
 
 
 def plain_config():
@@ -129,6 +143,8 @@ class FakeHost:
         self.fail_unbind_write = False
         self.host_identity = True
         self.fail_host_rm = False
+        self.client_id = CLIENT_ID    # what Cloudflare tells about the account
+        self.api_status = 200         # the status it answers with
 
     # -- transport ------------------------------------------------------------
     def run_sudo_command(self, command, timeout=60):
@@ -146,6 +162,8 @@ class FakeHost:
             return self._read(shlex.split(body)[1], inside)
         if body.startswith('curl -s -m '):
             return self._probe(body)
+        if 'api.cloudflareclient.com/v0a1922/reg/' in body:
+            return self._client_id()
         return self._shell(body, inside)
 
     def run_sudo_script(self, script, timeout=120):
@@ -204,6 +222,10 @@ class FakeHost:
             for path in [p for p in self.files if p == target or p.startswith(target + '/')]:
                 del self.files[path]
             return '', '', 0
+        if script.startswith('rm -f '):
+            for path in shlex.split(script)[2:]:
+                self.files.pop(path, None)
+            return '', '', 0
         if 'wgcf register' in script:
             if self.register_code:
                 return '', 'TLS handshake failed', self.register_code
@@ -221,6 +243,20 @@ class FakeHost:
                 digest = hashlib.sha256(self.files.get(target, '').encode()).hexdigest()
             return '%s  %s\n' % (digest, target), '', 0
         return '', '', 0
+
+    def _client_id(self):
+        """What the lookup script answers in the container: the file first,
+        when it is the account's; then Cloudflare, whose answer is kept."""
+        self.files.setdefault(WARP_DIR, '')
+        kept = (self.files.get(CLIENT_PATH) or '').split('\n')
+        if len(kept) == 3 and kept[0] == DEVICE_ID:
+            return 'device=%s\nclient_id=%s\n' % (DEVICE_ID, kept[1]), '', 0
+        if 'access_token' not in (self.files.get(WARP_DIR + '/account.toml') or ''):
+            return 'account.toml has no token or no device id\n', '', 0
+        if not self.client_id:
+            return 'Cloudflare told no client id (http %s)\n' % self.api_status, '', 0
+        self.files[CLIENT_PATH] = '%s\n%s\n' % (DEVICE_ID, self.client_id)
+        return 'device=%s\nclient_id=%s\n' % (DEVICE_ID, self.client_id), '', 0
 
     def _trace(self, key):
         if key in self.alive:
@@ -287,7 +323,7 @@ class _FakeLock:
 
 class WarpOutboundTests(unittest.TestCase):
     def test_outbound_is_built_from_the_identity(self):
-        outbound = ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT)
+        outbound = ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT, CLIENT_ID)
         self.assertEqual(outbound['tag'], 'warp-out')
         self.assertEqual(outbound['protocol'], 'wireguard')
         settings = outbound['settings']
@@ -299,34 +335,44 @@ class WarpOutboundTests(unittest.TestCase):
             'endpoint': 'engage.cloudflareclient.com:2408',
             'keepAlive': 25,
         }])
-        # the first three bytes of the device id, without which no handshake
-        self.assertEqual(settings['reserved'], [0x1e, 0x5d, 0x7e])
+        # the bytes of the registration's client id, without which no handshake
+        self.assertEqual(settings['reserved'], [1, 165, 214])
         self.assertTrue(settings['noKernelTun'])
         self.assertEqual(settings['mtu'], 1280)
         # a name with A and AAAA records, on an IPv4 host
         self.assertEqual(outbound['streamSettings'], {'sockopt': {'domainStrategy': 'UseIPv4'}})
 
-    def test_reserved_comes_from_the_device_id_only(self):
-        # Single quotes are what wgcf writes; reading the double-quoted form
-        # alone refused every registered identity on the first two servers.
-        for quoted in ("device_id = 'ABCDEF00-1'\n", 'device_id = "ABCDEF00-1"\n'):
-            self.assertEqual(ws.warp_reserved(quoted), [0xab, 0xcd, 0xef])
-        for other in ("license_key = ''\n", 'license_key = ""\n', ''):
-            with self.subTest(account=other):
+    def test_reserved_comes_from_the_client_id_and_from_nothing_else(self):
+        # The first servers had bytes taken from the device id -- a UUID, and
+        # not the client id -- and no handshake was ever answered.
+        self.assertEqual(ws.warp_reserved(CLIENT_ID), [1, 165, 214])
+        self.assertEqual(ws.warp_reserved(' %s\n' % CLIENT_ID), [1, 165, 214])
+        # padded, as some tools write it, and in the other alphabet
+        self.assertEqual(ws.warp_reserved(CLIENT_ID + '=='), [1, 165, 214])
+        self.assertEqual(ws.warp_reserved('Aa_W'), [1, 175, 214])
+        self.assertEqual(OUTBOUND['settings']['reserved'], [1, 165, 214])
+        # not known: zeros, which the kernel implementation and wgcf's own
+        # users send
+        for unknown in ('', None, '  '):
+            self.assertEqual(ws.warp_reserved(unknown), [0, 0, 0])
+        self.assertEqual(ZEROS_OUTBOUND['settings']['reserved'], [0, 0, 0])
+        for broken in ('zz', CLIENT_ID + CLIENT_ID, 'AaXW!', 'not base64 at all'):
+            with self.subTest(client_id=broken):
                 with self.assertRaises(ws.SrvWarpError) as ctx:
-                    ws.warp_reserved(other)
+                    ws.warp_reserved(broken)
                 self.assertEqual(ctx.exception.code, 'srv_warp_profile_invalid')
 
     def test_the_identity_exactly_as_wgcf_leaves_it(self):
         # Pinned to the quoting go-toml uses, so that tidying the fixture
         # into double quotes cannot hide what failed on the first servers.
         self.assertNotIn('"', ACCOUNT)
-        self.assertEqual(ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT),
+        self.assertEqual(ws.warp_outbound(ws.sanitize_warp_profile(RAW_PROFILE), ACCOUNT,
+                                         CLIENT_ID),
                          OUTBOUND)
 
     def test_defaults_and_the_port_of_a_bare_endpoint(self):
         profile = ws.sanitize_warp_profile(RAW_PROFILE.replace(':2408', ''))
-        outbound = ws.warp_outbound(profile, ACCOUNT)
+        outbound = ws.warp_outbound(profile, ACCOUNT, CLIENT_ID)
         self.assertEqual(outbound['settings']['peers'][0]['endpoint'],
                          'engage.cloudflareclient.com:2408')
         # the sanitizer strips wgcf's keepalive: the outbound decides
@@ -343,16 +389,20 @@ class WarpOutboundTests(unittest.TestCase):
         ):
             with self.subTest(broken=broken[:40]):
                 with self.assertRaises(ws.SrvWarpError) as ctx:
-                    ws.warp_outbound(broken, ACCOUNT)
+                    ws.warp_outbound(broken, ACCOUNT, CLIENT_ID)
                 self.assertEqual(ctx.exception.code, 'srv_warp_profile_invalid')
-        with self.assertRaises(ws.SrvWarpError):
-            ws.warp_outbound(good, 'device_id = "zz"')
+        # an account that names no device: not the one the profile was issued to
+        for account in ('device_id = "zz"', "license_key = ''\n", ''):
+            with self.subTest(account=account):
+                with self.assertRaises(ws.SrvWarpError) as ctx:
+                    ws.warp_outbound(good, account, CLIENT_ID)
+                self.assertEqual(ctx.exception.code, 'srv_warp_profile_invalid')
 
     def test_keys_in_hex_and_a_preshared_key_pass_through(self):
         hex_key = PRIVATE_KEY[:-2] and base64.b64decode(PRIVATE_KEY).hex()
         profile = RAW_PROFILE.replace(PRIVATE_KEY, hex_key) \
             .replace('AllowedIPs = 0.0.0.0/0', 'PresharedKey = %s\nAllowedIPs = 0.0.0.0/0' % PEER_KEY)
-        outbound = ws.warp_outbound(ws.sanitize_warp_profile(profile), ACCOUNT)
+        outbound = ws.warp_outbound(ws.sanitize_warp_profile(profile), ACCOUNT, CLIENT_ID)
         self.assertEqual(outbound['settings']['secretKey'], hex_key)
         self.assertEqual(outbound['settings']['peers'][0]['preSharedKey'], PEER_KEY)
 
@@ -452,8 +502,7 @@ class XrayManagerWarpTests(unittest.TestCase):
         self.host.files[CONFIG_PATH] = json.dumps(data)
 
     def with_identity(self, alive=True):
-        self.host.files[WARP_DIR + '/account.toml'] = ACCOUNT
-        self.host.files[WARP_DIR + '/warp0.conf'] = ws.sanitize_warp_profile(RAW_PROFILE)
+        self.host.files.update(identity_files())
         if alive:
             self.host.alive.add(PRIVATE_KEY)
 
@@ -535,6 +584,65 @@ class XrayManagerWarpTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             self.manager.warp_forget_identity()
         self.assertIn('Permission denied', str(ctx.exception))
+
+    # The client id of the registration, which the reserved bytes are made
+    # of: wgcf keeps nowhere, so the panel asks Cloudflare for it, once, and
+    # only when the link needs it.
+    def test_only_the_link_asks_for_the_client_id_and_asks_once(self):
+        self.with_identity()
+        del self.host.files[CLIENT_PATH]
+        # a status read builds the outbound from what is on disk: zeros, and
+        # no request to Cloudflare
+        self.assertEqual(self.manager.warp_outbound(), ZEROS_OUTBOUND)
+        self.assertFalse(self.lookups())
+        self.assertEqual(self.manager.warp_client_id(), CLIENT_ID)
+        (lookup,) = self.lookups()
+        # wgcf's own request to read a device back; the id comes from the file
+        self.assertIn('https://api.cloudflareclient.com/v0a1922/reg/$id', lookup)
+        # the token goes from the file into the request, never onto a command line
+        self.assertNotIn('Bearer tok', lookup)
+        self.assertNotIn("'tok'", lookup)
+        self.assertEqual(self.host.files[CLIENT_PATH], CLIENT_FILE)
+        self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
+        self.assertEqual(self.manager.warp_client_id(), CLIENT_ID)
+        self.assertEqual(len(self.lookups()), 1)
+
+    def test_a_client_id_kept_with_the_identity_is_not_asked_for(self):
+        self.with_identity()
+        self.assertEqual(self.manager.warp_client_id(), CLIENT_ID)
+        self.assertEqual(len(self.lookups()), 1)       # the file answers
+
+    def test_the_client_id_of_another_account_is_not_sent(self):
+        # A profile imported over an earlier identity, or an account put
+        # back by hand: the client id on disk belongs to nobody.
+        self.with_identity()
+        self.host.files[CLIENT_PATH] = '00000000-0000-4000-8000-000000000000\n%s\n' % CLIENT_ID
+        self.assertEqual(self.manager.warp_outbound(), ZEROS_OUTBOUND)
+        self.assertEqual(self.manager.warp_client_id(), CLIENT_ID)
+        self.assertEqual(self.host.files[CLIENT_PATH], CLIENT_FILE)
+
+    def test_no_client_id_means_zeros_and_the_log_says_what_cloudflare_answered(self):
+        self.with_identity()
+        del self.host.files[CLIENT_PATH]
+        self.host.client_id, self.host.api_status = '', 403
+        with self.assertLogs('managers.xray_manager', level='WARNING') as logs:
+            self.assertEqual(self.manager.warp_client_id(), '')
+        self.assertIn('no client id: Cloudflare told no client id (http 403)', logs.output[0])
+        self.assertNotIn(CLIENT_PATH, self.host.files)
+        self.assertEqual(self.manager.warp_outbound(), ZEROS_OUTBOUND)
+        self.assertEqual(len(self.lookups()), 1)
+
+    def test_a_container_that_keeps_its_own_copy_gets_its_client_id_too(self):
+        self.with_identity()
+        del self.host.files[CLIENT_PATH]
+        self.host.host_identity = False
+        self.assertEqual(self.manager.warp_client_id(), CLIENT_ID)
+        self.assertEqual(self.manager.warp_outbound(), OUTBOUND)
+        self.assertTrue(all(c.startswith('docker exec amnezia-xray ') for c in self.host.commands))
+
+    def lookups(self):
+        return [c for c in self.host.commands if 'api.cloudflareclient.com' in c]
+
 
     def test_stale_means_the_configuration_no_longer_matches_the_identity(self):
         self.assertFalse(self.manager.warp_bound())
@@ -620,9 +728,11 @@ class XrayManagerWarpTests(unittest.TestCase):
         self.host.alive.clear()
         proof = self.manager.warp_prove_identity(OUTBOUND, timeout=3)
         self.assertFalse(proof['ok'])
-        # what the next step depends on: curl's exit, the endpoint, the core's log
+        # what the next step depends on: what was sent, curl's exit, the
+        # endpoint, the core's log
         self.assertTrue(proof['detail'].startswith(
-            'curl=28 core=running endpoint=162.159.192.1 162.159.193.1'), proof['detail'])
+            'reserved=[1, 165, 214] curl=28 core=running endpoint=162.159.192.1 162.159.193.1'),
+            proof['detail'])
         self.assertIn('direct=warp=off', proof['detail'])
         self.assertIn('Handshake did not complete after 5 seconds', proof['detail'])
         # the lines that say nothing, and the stamps before those that do
@@ -631,11 +741,12 @@ class XrayManagerWarpTests(unittest.TestCase):
         self.assertNotIn(PRIVATE_KEY, proof['detail'])
 
     def test_identity_proof_keeps_the_facts_whatever_the_core_logged(self):
+        self.host.alive.add(PRIVATE_KEY)
         self.host.proof_log = ''.join(
             '[Debug] line %d\n' % at for at in range(400))
         proof = self.manager.warp_prove_identity(OUTBOUND)
         facts, _, core = proof['detail'].partition(' | ')
-        self.assertTrue(facts.startswith('curl=28 '), proof['detail'])
+        self.assertTrue(facts.startswith('reserved=[1, 165, 214] curl=0 '), proof['detail'])
         self.assertIn('direct=warp=off', facts)
         self.assertLessEqual(len(core), 1000)
         self.assertIn('line 399', core)
@@ -681,6 +792,106 @@ class XrayManagerWarpTests(unittest.TestCase):
         self.addCleanup(os.remove, handle.name)
         result = __import__('subprocess').run(['bash', '-n', handle.name], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which('bash'), 'bash not available')
+    def test_client_id_lookup_runs_under_a_shell_as_wgcf_would_ask(self):
+        """The lookup as the container runs it, with a curl that answers
+        like Cloudflare and tells on what it was asked."""
+        import subprocess
+        from managers.xray_manager import XrayManager
+        tmp = tempfile.mkdtemp().replace('\\', '/')
+        self.addCleanup(shutil.rmtree, tmp, True)
+        warp, capture = tmp + '/warp', tmp + '/capture'
+        os.mkdir(warp)
+        account, kept = warp + '/account.toml', warp + '/client_id'
+        answer_file = tmp + '/device.json'
+        harness = '''set -eu
+umask 077
+curl() {
+  printf '%s\\n' "$@" > "$CAPTURE"
+  out=""
+  while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift;; esac; shift; done
+  printf '%s' "$ANSWER" > "$out"
+  printf '%s' "$STATUS"
+}
+__SCRIPT__
+'''.replace('__SCRIPT__', XrayManager._WARP_CLIENT_ID
+            .replace('__DIR__', shlex.quote(warp))
+            .replace('/tmp/.warp-device.json', answer_file))
+
+        def prepare(account_text=ACCOUNT):
+            """The identity directory before a lookup: account.toml as
+            given, no client id kept, nothing asked yet."""
+            for path in (kept, capture, answer_file):
+                if os.path.exists(path):
+                    os.remove(path)
+            with open(account, 'w', newline='\n') as handle:
+                handle.write(account_text)
+
+        def run(answer, status='200'):
+            """One lookup against an identity as it stands."""
+            for path in (capture, answer_file):
+                if os.path.exists(path):
+                    os.remove(path)
+            env = dict(os.environ, CAPTURE=capture, ANSWER=answer, STATUS=status)
+            result = subprocess.run(['bash', '-c', harness], capture_output=True,
+                                    text=True, env=env, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(os.path.exists(answer_file))      # nothing of the answer stays
+            self.assertNotIn('tok\n', result.stdout)            # nor the token
+            return result.stdout
+
+        def asked():
+            if not os.path.exists(capture):
+                return []
+            with open(capture, encoding='utf-8') as handle:
+                return handle.read().rstrip('\n').split('\n')
+
+        def kept_text():
+            with open(kept, encoding='utf-8') as handle:
+                return handle.read()
+
+        told = 'device=%s\nclient_id=%s\n' % (DEVICE_ID, CLIENT_ID)
+        # wgcf's request to read a device back, headers and all
+        for spacing in ('', ' '):
+            answer = '{"id":"%s","token":"other","config":{"client_id":%s"%s", "peers":[]}}' \
+                % (DEVICE_ID, spacing, CLIENT_ID)
+            with self.subTest(spacing=spacing or 'none'):
+                prepare()
+                self.assertEqual(run(answer), told)
+                self.assertEqual(asked(), [
+                    '-s', '-m', '20', '--http1.1', '--tlsv1.2', '--tls-max', '1.2',
+                    '-o', answer_file, '-w', '%{http_code}',
+                    '-H', 'Authorization: Bearer tok',
+                    '-H', 'User-Agent: okhttp/3.12.1',
+                    '-H', 'CF-Client-Version: a-6.3-1922',
+                    'https://api.cloudflareclient.com/v0a1922/reg/' + DEVICE_ID])
+                self.assertEqual(kept_text(), CLIENT_FILE)
+                if os.name != 'nt':                   # kept to the account's owner
+                    self.assertEqual(oct(os.stat(kept).st_mode & 0o777), '0o600')
+                # kept: the next lookup reads the file and asks nothing
+                self.assertEqual(run(''), told)
+                self.assertEqual(asked(), [])
+        # the file names another device: asked again, and replaced
+        prepare()
+        with open(kept, 'w', newline='\n') as handle:
+            handle.write('00000000-0000-4000-8000-000000000000\nAAAA\n')
+        self.assertEqual(run('{"config":{"client_id":"%s"}}' % CLIENT_ID), told)
+        self.assertNotEqual(asked(), [])
+        self.assertEqual(kept_text(), CLIENT_FILE)
+        # Cloudflare refuses the token, or has nothing to say: no file, and
+        # the status is what the log gets
+        prepare()
+        self.assertEqual(run('', '403'), 'Cloudflare told no client id (http 403)\n')
+        self.assertFalse(os.path.exists(kept))
+        prepare()
+        self.assertEqual(run('{"config":{"client_id":""}}'),
+                         'Cloudflare told no client id (http 200)\n')
+        self.assertFalse(os.path.exists(kept))
+        # no token, no device: nothing is asked
+        prepare("license_key = ''\n")
+        self.assertEqual(run(''), 'account.toml has no token or no device id\n')
+        self.assertEqual(asked(), [])
 
 
 # --- the runtime: jobs on an Xray instance --------------------------------------
@@ -733,8 +944,7 @@ class XrayRuntimeTests(unittest.TestCase):
         return ws.proto_record(self.store.load(), 'srv-1', protocol)
 
     def with_identity(self, alive=True):
-        self.host.files[WARP_DIR + '/account.toml'] = ACCOUNT
-        self.host.files[WARP_DIR + '/warp0.conf'] = ws.sanitize_warp_profile(RAW_PROFILE)
+        self.host.files.update(identity_files())
         if alive:
             self.host.alive.add(PRIVATE_KEY)
 
@@ -745,6 +955,9 @@ class XrayRuntimeTests(unittest.TestCase):
         """Every server-side event in order, by kind and text."""
         return [(kind, text if isinstance(text, str) else 'config')
                 for kind, text in self.host.log]
+
+    def lookups(self):
+        return [c for c in self.host.commands if 'api.cloudflareclient.com' in c]
 
     def test_xray_instances_are_targets_and_their_manager_serves_one(self):
         server = {'protocols': {'xray': {}, 'xray__2': {}, 'awg': {}, 'awg_legacy': {}}}
@@ -965,7 +1178,38 @@ class XrayRuntimeTests(unittest.TestCase):
         self.assertEqual(self.record()['warp']['repair_state'],
                          {'state': 'error', 'last_error': 'srv_warp_profile_invalid',
                           'queue_reason': None})
-        self.assertIn('account.toml cannot be read: empty; empty', logs.output[0])
+        self.assertTrue(any('account.toml cannot be read: empty; empty' in line
+                            for line in logs.output), logs.output)
+
+    # The client id of the registration: the servers that refused the link
+    # had identities registered by a build that did not write it down.
+    def test_link_finds_the_client_id_of_an_identity_registered_earlier(self):
+        self.with_identity()
+        del self.host.files[CLIENT_PATH]
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual(len(self.lookups()), 1)
+        self.assertEqual(self.host.files[CLIENT_PATH], CLIENT_FILE)
+        (written,) = self.host.writes
+        self.assertEqual(written['outbounds'][0], OUTBOUND)
+        self.assertTrue(self.record()['warp_link']['active'])
+        # nothing was registered again for it
+        self.assertNotIn('wgcf register', ' '.join(self.host.commands))
+
+    def test_link_goes_through_with_zeros_when_cloudflare_tells_no_client_id(self):
+        self.with_identity()
+        del self.host.files[CLIENT_PATH]
+        self.host.client_id = ''
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        (written,) = self.host.writes
+        self.assertEqual(written['outbounds'][0], ZEROS_OUTBOUND)
+        self.assertTrue(self.record()['warp_link']['active'])
+
+    def test_a_registered_instance_that_is_not_linked_asks_nothing(self):
+        self.with_identity()
+        del self.host.files[CLIENT_PATH]
+        self.host.commands.clear()
+        run_coro(self.runtime.repair(0, 'srv-1', 'xray'))
+        self.assertEqual(self.lookups(), [])
 
     def test_link_refuses_a_stopped_container(self):
         self.with_identity()

@@ -1011,6 +1011,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         if not _is_xray(protocol):
             return self._handshake_probe(manager, protocol)
         try:
+            manager.warp_client_id()
             proof = manager.warp_prove_identity(manager.warp_outbound())
         except Exception:
             logger.exception("warp identity probe failed for %s", protocol)
@@ -1613,6 +1614,9 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         traffic. ``bound`` and ``stale`` are what ``warp_stale`` said;
         ``on_write`` is called right before the live configuration changes."""
         if not bound or stale:
+            # Before the outbound is built: an identity the panel did not
+            # write a client id for gets it here, or learns there is none.
+            await asyncio.to_thread(manager.warp_client_id)
             outbound = await asyncio.to_thread(manager.warp_outbound)
             proof = await asyncio.to_thread(manager.warp_prove_identity, outbound)
             if not proof['ok']:
