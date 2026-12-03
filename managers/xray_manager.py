@@ -2028,10 +2028,10 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         return {'ok': through, 'ip': ip, 'detail': self._probe_detail(out, err, code)}
 
     @staticmethod
-    def _probe_detail(out, err, code):
-        """Why a probe said no, in a form that is safe to log: the end of
-        what came back, without the address the request arrived from."""
-        text = (out or err or '').strip()
+    def _probe_detail(text, err='', code=0):
+        """Why a probe said no, in a form that is safe to log: what came back
+        without the address the request arrived from, its end first."""
+        text = (text or err or '').strip()
         if not text:
             return 'no answer (curl exit %s)' % code
         return '; '.join(line for line in text.splitlines()
@@ -2039,29 +2039,64 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
 
     # A throwaway container from the instance's own image runs a core with
     # that one outbound and nothing else; one request goes through its
-    # tunnel; the container is gone. The configuration arrives on a quoted
-    # heredoc of a script that ``run_sudo_script`` uploads over SFTP.
-    _WARP_IDENTITY_PROBE = """docker run --rm -i --entrypoint="" __IMAGE__ sh -c '
+    # tunnel; the container is gone. It runs on the instance's own network
+    # stack, where the live core runs: what a proof finds there is what the
+    # live core will find. The first server answered "no handshake" from a
+    # container on the default bridge, while a tunnel of the instance's own
+    # worked on that host. The core logs at debug level, since a WireGuard
+    # handshake that is not answered says nothing at any other; the lines
+    # of its worker routines are left out of the detail. The configuration
+    # arrives on a quoted heredoc of a script that ``run_sudo_script``
+    # uploads over SFTP. The key never reaches a command line, and the log
+    # never carries a key: the core does not print one.
+    WARP_PROOF_LOG_LINES = 30
+    WARP_PROOF_DETAIL_CHARS = 1000
+    # The stamp before every line of the core's log: some 27 characters
+    # each, which the lines that say something need more.
+    _LOG_STAMP = re.compile(r'^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d+ ')
+
+    _WARP_IDENTITY_PROBE = """docker run --rm -i --network container:__CONTAINER__ --entrypoint="" __IMAGE__ sh -c '
 umask 077
 cat > /tmp/.warp-probe.json
 /usr/bin/xray run -c /tmp/.warp-probe.json -format json >/tmp/.warp-probe.log 2>&1 &
 core=$!
 i=0
+code=0
 while [ "$i" -lt __TRIES__ ]; do
-  if curl -s -m __CURL__ -x http://127.0.0.1:__PORT__ __URL__ > /tmp/.warp-trace 2>/dev/null; then
-    break
-  fi
+  curl -s -m __CURL__ -x http://127.0.0.1:__PORT__ __URL__ > /tmp/.warp-trace 2>/dev/null && break
+  code=$?
   sleep 1
   i=$((i+1))
 done
+echo __WARP_TRACE__
 cat /tmp/.warp-trace 2>/dev/null
-echo
-tail -n 8 /tmp/.warp-probe.log 2>/dev/null || true
+echo __WARP_FACTS__
+echo "curl=$code"
+echo "core=$(kill -0 "$core" 2>/dev/null && echo running || echo dead)"
+echo "endpoint=$(nslookup __HOST__ 2>/dev/null | grep -E "^Address:" | grep -v ":53$" | sed -E "s/^Address:[[:space:]]*//" | tr "\\n" " ")"
+echo "resolv=$(grep -E "^nameserver" /etc/resolv.conf 2>/dev/null | tr "\\n" " ")"
+echo "direct=$(curl -s -m 5 __URL__ 2>/dev/null | grep -E "^(warp|colo|loc)=" | tr "\\n" " ")"
+echo __WARP_CORE__
+tail -n __LINES__ /tmp/.warp-probe.log 2>/dev/null
+echo __WARP_END__
 kill "$core" 2>/dev/null
 ' <<'__WARP_PROBE_CONFIG__'
 __CONFIG__
 __WARP_PROBE_CONFIG__
 """
+
+    @classmethod
+    def _proof_sections(cls, text):
+        """What the proof script printed, by the marker lines it put between
+        the parts."""
+        sections, name = {}, None
+        for line in str(text or '').splitlines():
+            if line.startswith('__WARP_') and line.endswith('__'):
+                name = line[7:-2].lower()
+                sections.setdefault(name, [])
+            elif name:
+                sections[name].append(line)
+        return {key: '\n'.join(lines) for key, lines in sections.items()}
 
     def warp_prove_identity(self, outbound, timeout=None):
         """Prove an identity works before the live configuration changes.
@@ -2071,23 +2106,40 @@ __WARP_PROBE_CONFIG__
         link was undone. ``warp-out`` from a freshly registered or imported
         identity is the argument. The live core does its own handshake with
         the same identity afterwards.
+
+        ``detail`` is what a refusal has to go on: the address the endpoint
+        resolved to, whether the container reaches Cloudflare without the
+        tunnel, and the end of the core's own log.
         """
         tries = int(timeout or self.WARP_PROBE_TRIES)
         attempt = self.WARP_PROBE_ATTEMPT
-        probe = {'log': {'loglevel': 'warning'}, 'inbounds': [],
+        probe = {'log': {'loglevel': 'debug', 'access': 'none'}, 'inbounds': [],
                  'outbounds': [], 'routing': {'rules': []}}
-        ws.apply_warp_binding(probe, outbound)
+        ws.apply_warp_binding(probe, outbound, probe_port=ws.WARP_PROOF_PORT)
+        endpoint = outbound['settings']['peers'][0]['endpoint']
         script = (self._WARP_IDENTITY_PROBE
+                  .replace('__CONTAINER__', shlex.quote(self.container_name))
                   .replace('__IMAGE__', shlex.quote(self.image_name))
                   .replace('__TRIES__', str(max(1, tries)))
                   .replace('__CURL__', str(attempt))
-                  .replace('__PORT__', str(ws.WARP_PROBE_PORT))
+                  .replace('__PORT__', str(ws.WARP_PROOF_PORT))
                   .replace('__URL__', shlex.quote(ws.WARP_PROBE_URL))
+                  # what the tunnel's endpoint is a name of
+                  .replace('__HOST__', shlex.quote(endpoint.rsplit(':', 1)[0]))
+                  .replace('__LINES__', str(self.WARP_PROOF_LOG_LINES))
                   # the line on its own: the heredoc delimiter must stay
                   .replace('__CONFIG__\n', json.dumps(probe) + '\n'))
         out, err, code = self.ssh.run_sudo_script(
             script, timeout=tries * (attempt + 1) + 30)
-        # The trace ends with an empty line; what follows is the core's log.
-        through, ip = ws.warp_probe_verdict((out or '').split('\n\n', 1)[0])
-        return {'ok': through, 'ip': ip,
-                'detail': self._probe_detail(out, err, code)}
+        sections = self._proof_sections(out)
+        through, ip = ws.warp_probe_verdict(sections.get('trace', ''))
+        # The facts stay whole; the core's log is what is cut, at its start.
+        facts = ' '.join(sections.get('facts', '').split())
+        core = '; '.join(
+            line for line in (self._LOG_STAMP.sub('', item.strip())
+                              for item in sections.get('core', '').splitlines())
+            if line and 'Routine:' not in line
+            and not line.startswith('ip='))[-self.WARP_PROOF_DETAIL_CHARS:]
+        detail = ' | '.join(part for part in (facts, core) if part) \
+            or self._probe_detail(out, err, code)
+        return {'ok': through, 'ip': ip, 'detail': detail}

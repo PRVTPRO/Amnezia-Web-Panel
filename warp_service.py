@@ -720,6 +720,9 @@ WARP_PROBE_TAG = 'warp-probe'
 # built with SOCKS.
 WARP_PROBE_PORT = 10809
 WARP_PROBE_URL = 'https://1.1.1.1/cdn-cgi/trace'
+# The identity proof runs a second core where the live one runs, so it shares
+# the live core's loopback and must not have its proxy on the live port.
+WARP_PROOF_PORT = WARP_PROBE_PORT + 1
 # Outbound tags that drop traffic. Rules leading to them stay ahead of the
 # tunnel, so an instance that blocks something keeps blocking it.
 WARP_BLOCK_TAGS = ('block', 'blackhole')
@@ -870,7 +873,7 @@ def _warp_route_position(config, rules):
     return position
 
 
-def apply_warp_binding(config, outbound):
+def apply_warp_binding(config, outbound, probe_port=WARP_PROBE_PORT):
     """Make an instance egress through ``outbound``, and keep it provable.
 
     ``outbound`` goes first, which makes it the core's default: whatever no
@@ -882,6 +885,8 @@ def apply_warp_binding(config, outbound):
 
     A proxy on loopback, reachable only inside the container, lets the
     panel send one request through the live tunnel. Idempotent.
+    ``probe_port`` is that proxy's port: the live one, or another for a
+    core that runs beside the live one.
     """
     config['outbounds'] = [outbound] + [
         item for item in config.get('outbounds') or [] if not is_warp_outbound(item)]
@@ -889,7 +894,7 @@ def apply_warp_binding(config, outbound):
     inbounds[:] = [item for item in inbounds if item.get('tag') != WARP_PROBE_TAG]
     inbounds.append({
         'listen': '127.0.0.1',
-        'port': WARP_PROBE_PORT,
+        'port': probe_port,
         'protocol': 'http',
         'tag': WARP_PROBE_TAG,
     })

@@ -124,6 +124,8 @@ class FakeHost:
         self.register_code = 0
         self.container_state = (True, True)
         self.probe_trace = None      # fixed answer of the live probe
+        self.proof_log = ''          # extra lines of the proof core's log
+        self.script_failure = None   # what a script gets instead of running
         self.fail_unbind_write = False
         self.host_identity = True
         self.fail_host_rm = False
@@ -150,6 +152,8 @@ class FakeHost:
         self.scripts.append(script)
         self.log.append(('script', script))
         self.script_timeouts.append(timeout)
+        if self.script_failure:
+            return self.script_failure
         heredoc = re.search(r"<<'([A-Z_]+)'\n(.*)\n\1\n?$", script, re.S)
         if heredoc:
             payload = heredoc.group(2)
@@ -231,10 +235,25 @@ class FakeHost:
         return (trace, '', 0) if trace else ('', '', 28)
 
     def _prove(self, payload):
+        """What the proof script prints, between its marker lines: the trace
+        through the tunnel, the facts about the container, the core's log."""
         config = json.loads(payload)
         trace = self._trace(live_secret(config))
-        # what the probe script prints: the trace, an empty line, the core log
-        return (trace + '\nXray 26.11.9 started\n') if trace else '\nfailed to dial\n', '', 0
+        log = ('Xray 26.11.9 started\n'
+               '2026/12/03 19:51:02.094037 [Debug] Routine: handshake worker 16 - started\n'
+               '2026/12/03 19:51:02.234090 [Debug] peer(bmXO...fgyo) - Sending handshake initiation\n'
+               + ('2026/12/03 19:51:03.000001 [Debug] peer(bmXO...fgyo) - Received handshake response\n'
+                  if trace else
+                  '2026/12/03 19:51:07.234090 [Debug] peer(bmXO...fgyo) - Handshake did not complete '
+                  'after 5 seconds, retrying (try 2)\n')
+               + self.proof_log)
+        return ('__WARP_TRACE__\n%s\n__WARP_FACTS__\n'
+                'curl=%s\ncore=running\n'
+                'endpoint=162.159.192.1 162.159.193.1 \n'
+                'resolv=127.0.0.11 \n'
+                'direct=warp=off colo=ARN loc=SE \n'
+                '__WARP_CORE__\n%s__WARP_END__\n'
+                % (trace, '0' if trace else '28', log)), '', 0
 
     def written_configs(self):
         return self.writes
@@ -567,13 +586,17 @@ class XrayManagerWarpTests(unittest.TestCase):
         detail = self.manager._probe_detail('ip=1.2.3.4\nwarp=off\n', '', 0)
         self.assertEqual(detail, 'warp=off')
 
-    def test_identity_proof_runs_a_throwaway_core_and_keeps_the_key_off_the_command_line(self):
+    def test_identity_proof_runs_a_core_beside_the_live_one_and_keeps_the_key_off_the_command_line(self):
         self.host.alive.add(PRIVATE_KEY)
         proof = self.manager.warp_prove_identity(OUTBOUND)
         self.assertEqual((proof['ok'], proof['ip']), (True, EGRESS))
+        self.assertIn('Received handshake response', proof['detail'])
         (script,) = self.host.scripts
         self.assertEqual(self.host.commands, [])
-        self.assertTrue(script.startswith('docker run --rm -i --entrypoint="" amneziavpn/amnezia-xray sh -c \''), script[:90])
+        # on the instance's own network stack, from the instance's own image
+        self.assertTrue(script.startswith(
+            'docker run --rm -i --network container:amnezia-xray --entrypoint="" '
+            'amneziavpn/amnezia-xray sh -c \''), script[:110])
         self.assertIn("<<'__WARP_PROBE_CONFIG__'", script)
         head, _, body = script.partition("<<'__WARP_PROBE_CONFIG__'\n")
         # the key travels in the heredoc the SFTP upload carries, nowhere else
@@ -584,20 +607,62 @@ class XrayManagerWarpTests(unittest.TestCase):
         probe_config = json.loads([line for line in body.splitlines() if line.startswith('{')][0])
         self.assertEqual([item['tag'] for item in probe_config['inbounds']], ['warp-probe'])
         self.assertEqual([item['tag'] for item in probe_config['outbounds']], ['warp-out'])
+        # the same loopback as the live core: not the same port
+        self.assertEqual(probe_config['inbounds'][0]['port'], 10810)
+        self.assertEqual(ws.WARP_PROBE_PORT, 10809)
+        self.assertIn('-x http://127.0.0.1:10810 ', script)
+        # a handshake nobody answers says nothing below debug
+        self.assertEqual(probe_config['log'], {'loglevel': 'debug', 'access': 'none'})
         # attempts x (bounded attempt + a second), and room for the core to start
         self.assertEqual(self.host.script_timeouts, [8 * 7 + 30])
 
-    def test_identity_proof_times_out_as_a_refusal(self):
+    def test_identity_proof_refusal_says_what_it_found(self):
         self.host.alive.clear()
         proof = self.manager.warp_prove_identity(OUTBOUND, timeout=3)
         self.assertFalse(proof['ok'])
-        self.assertIn('failed to dial', proof['detail'])
+        # what the next step depends on: curl's exit, the endpoint, the core's log
+        self.assertTrue(proof['detail'].startswith(
+            'curl=28 core=running endpoint=162.159.192.1 162.159.193.1'), proof['detail'])
+        self.assertIn('direct=warp=off', proof['detail'])
+        self.assertIn('Handshake did not complete after 5 seconds', proof['detail'])
+        # the lines that say nothing, and the stamps before those that do
+        self.assertNotIn('Routine:', proof['detail'])
+        self.assertNotIn('2026/12/03', proof['detail'])
+        self.assertNotIn(PRIVATE_KEY, proof['detail'])
+
+    def test_identity_proof_keeps_the_facts_whatever_the_core_logged(self):
+        self.host.proof_log = ''.join(
+            '[Debug] line %d\n' % at for at in range(400))
+        proof = self.manager.warp_prove_identity(OUTBOUND)
+        facts, _, core = proof['detail'].partition(' | ')
+        self.assertTrue(facts.startswith('curl=28 '), proof['detail'])
+        self.assertIn('direct=warp=off', facts)
+        self.assertLessEqual(len(core), 1000)
+        self.assertIn('line 399', core)
+
+    def test_identity_proof_that_never_ran_says_why(self):
+        self.host.script_failure = ('', 'sudo: a password is required', 1)
+        proof = self.manager.warp_prove_identity(OUTBOUND)
+        self.assertEqual((proof['ok'], proof['detail']), (False, 'sudo: a password is required'))
+
+    def test_proof_output_is_split_by_its_markers(self):
+        split = self.manager._proof_sections
+        self.assertEqual(
+            split('__WARP_TRACE__\nwarp=on\n__WARP_FACTS__\ncurl=0\n'
+                  '__WARP_CORE__\nlog\n__WARP_END__\n'),
+            {'trace': 'warp=on', 'facts': 'curl=0', 'core': 'log', 'end': ''})
+        self.assertEqual(split(''), {})
+        self.assertEqual(split('the container would not start'), {})
 
     @unittest.skipUnless(shutil.which('bash'), 'bash not available')
     def test_identity_proof_script_is_valid_bash(self):
-        script = self.manager._WARP_IDENTITY_PROBE.replace('__IMAGE__', 'img') \
-            .replace('__TRIES__', '8').replace('__CURL__', '6').replace('__PORT__', '10809') \
-            .replace('__URL__', 'url').replace('__CONFIG__\n', '{}\n')
+        script = self.manager._WARP_IDENTITY_PROBE.replace('__CONTAINER__', 'c') \
+            .replace('__IMAGE__', 'img').replace('__TRIES__', '8').replace('__CURL__', '6') \
+            .replace('__PORT__', '10810').replace('__URL__', 'url').replace('__HOST__', 'host') \
+            .replace('__LINES__', '30').replace('__CONFIG__\n', '{}\n')
+        for left in ('__CONTAINER__', '__IMAGE__', '__TRIES__', '__CURL__', '__PORT__',
+                     '__URL__', '__HOST__', '__LINES__', '__CONFIG__'):
+            self.assertNotIn(left, script)
         with tempfile.NamedTemporaryFile('w', suffix='.sh', delete=False) as handle:
             handle.write(script)
         self.addCleanup(os.remove, handle.name)
