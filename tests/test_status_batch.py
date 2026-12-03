@@ -130,7 +130,7 @@ class PrefetchAwgStateTest(unittest.TestCase):
 
     def test_poisoned_batch_entry_is_detected_and_reread_directly(self):
         """A mixed batch entry (config of container A + clientsTable of
-        container B, observed on NATA) must not be trusted: the table
+        container B, observed on host-a) must not be trusted: the table
         pubkeys are absent from the entry's own config, so the entry is
         dropped and the table is read directly."""
         ssh = FakeSSH()
@@ -155,7 +155,7 @@ class PrefetchAwgStateTest(unittest.TestCase):
 
     def test_glued_markers_still_split_sections(self):
         """A dump file without a trailing newline glues the next marker
-        onto the payload's last line (observed on FIRSTBYTE: three
+        onto the payload's last line (observed on host-c: three
         containers merged into one awg2 section and the card counted
         ~119 union peers instead of 67). The parser must still split
         sections at embedded markers."""

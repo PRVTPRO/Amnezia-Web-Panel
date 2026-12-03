@@ -322,7 +322,7 @@ COPY_INSTANCE_KEYS = {
     "copy_instance_running", "copy_instance_step", "copy_instance_success",
     "copy_instance_failed", "copy_instance_cancelled", "copy_instance_cancel",
     "copy_instance_close", "copy_instance_log", "copy_instance_connections",
-    "copy_instance_disk_low",
+    "copy_instance_disk_low", "copy_instance_endpoint_conflict",
 }
 PANEL_ACCESS_KEYS = {
     'panel_access_title',
@@ -385,6 +385,11 @@ IPV4_POLICY_KEYS = {
 
 # Lazy CodeMirror loader (P6): the one user-visible failure message.
 LAZY_EDITOR_KEYS = {'editor_load_failed'}
+CONFIG_NAME_KEYS = {
+    'config_name_title', 'config_name_for', 'config_name_template_label',
+    'config_name_placeholders_hint', 'config_name_preview_client',
+    'config_name_preview_file', 'config_name_hint', 'config_name_reset',
+}
 
 # Xray egress through WARP (#398): a restored instance with a tunnel and no
 # identity, and the address Cloudflare saw.
@@ -497,6 +502,17 @@ RELEASE_1811_KEYS = {
 SMARTROUTE_TIMER_KEYS = {
     'smartroute_timer_warn', 'smartroute_timer_age', 'smartroute_timer_never',
     'smartroute_timer_stale', 'smartroute_timer_armed', 'smartroute_card_warn',
+}
+
+# Smart Route v2 (aggregated RU base + expert direct/exit lists): new keys and
+# the existing keys whose text changed in v2, declared here so the frozen
+# catalogue hash keeps guarding the rest of the original keys.
+SMARTROUTE_V2_KEYS = {
+    'smartroute_expert_title', 'smartroute_expert_hint',
+    'smartroute_exit_subnets', 'smartroute_exit_subnets_hint',
+    'smartroute_dns_conflict', 'smartroute_list_not_ready',
+    'smartroute_disable_ru_exit_warning',
+    'exit_dns_smartroute_hint', 'exit_dns_smartroute_confirm',
 }
 
 # Per-instance WARP exit (cloud button + popup): a later addition, declared
@@ -749,10 +765,11 @@ class TestC6Translations(unittest.TestCase):
                                     - LIFECYCLE_FENCE_KEYS - STORAGE_KEYS
                                     - SUBSCRIPTION_KEYS - CLOSE_KEYS
                                     - SSH_HELP_KEYS - SMARTROUTE_TIMER_KEYS
+                                    - SMARTROUTE_V2_KEYS
                                     - IPV4_POLICY_KEYS - SRV_CARD_CONTAINER_KEYS
                                     - SELF_SERVICE_DELETE_KEYS - PROXY_KEYS
                                     - SRV_WARP_INSTANCE_KEYS - LAZY_EDITOR_KEYS
-                                    - XRAY_WARP_EGRESS_KEYS))
+                                    - XRAY_WARP_EGRESS_KEYS - CONFIG_NAME_KEYS))
         self.assertEqual(hashlib.sha256(previous.encode('utf-8')).hexdigest(),
                          PRE_PANEL_ACCESS_KEYS_SHA256,
                          'Existing catalogue changed outside the declared additions')
@@ -763,12 +780,12 @@ class TestC6Translations(unittest.TestCase):
             for key in (NEW_KEYS | PANEL_ACCESS_KEYS | PROTOCOL_UNINSTALL_KEYS
                         | TORRENT_GUARD_KEYS | TORRENT_PLUGIN_KEYS | AWG_I1_KEYS | USER_LIMIT_KEYS | TELEGRAM_ACCOUNT_KEYS
                         | LIFECYCLE_FENCE_KEYS | SUBSCRIPTION_KEYS | CLOSE_KEYS
-                        | SMARTROUTE_TIMER_KEYS | IPV4_POLICY_KEYS
+                        | SMARTROUTE_TIMER_KEYS | SMARTROUTE_V2_KEYS | IPV4_POLICY_KEYS
                         | SRV_WARP_INSTANCE_KEYS | SRV_WARP_IMPORT_KEYS
                         | LAZY_EDITOR_KEYS | SRV_CARD_CONTAINER_KEYS
                         | SRV_WARP_INSTANCE_KEYS | SRV_CARD_CONTAINER_KEYS
                         | SELF_SERVICE_DELETE_KEYS | PROXY_KEYS | LAZY_EDITOR_KEYS
-                        | XRAY_WARP_EGRESS_KEYS):
+                        | XRAY_WARP_EGRESS_KEYS | CONFIG_NAME_KEYS):
                 self.assertIn(key, data)
                 self.assertTrue(str(data[key]).strip(), "%s empty in %s" % (key, locale))
 

@@ -30,6 +30,15 @@ def _random_range(low_min, low_max, span_min, span_max):
     return f"{low}-{low + random.randint(span_min, span_max)}"
 
 
+def _shifted_range(low, high, span_min, span_max):
+    """A "low-high" range string hovering around the given bounds: each
+    bound is shifted independently by ±(span_min..span_max)."""
+    def shifted(base):
+        return base + random.choice((-1, 1)) * random.randint(span_min, span_max)
+    a, b = sorted((shifted(low), shifted(high)))
+    return f"{a}-{b}"
+
+
 def _xhttp_extra():
     """XHTTP tuning per the current classic anti-DPI profile (mode
     stream-one), proven on weak mobile clients: the wide maxConcurrency
@@ -47,16 +56,17 @@ def _xhttp_extra():
     stream cap (mux.go caps only when the value is positive) - the
     profile is reuse-heavy, not serial. hKeepAlivePeriod stays absent
     too: that is the core default keepalive, exactly what an explicit
-    0 meant. The remaining knobs are ranges with bounds shifted per
-    install so servers do not share one padding/muxing profile."""
+    0 meant. The reuse knobs hover around their profile numbers, each
+    bound shifted ± its own span per install, so servers do not share
+    one padding/muxing profile."""
     return {
         "xPaddingBytes": _random_range(50, 300, 500, 1200),
         "scStreamUpServerSecs": _random_range(10, 30, 40, 60),
         "xmux": {
             "maxConnections": "1-2",
-            "cMaxReuseTimes": _random_range(64, 128, 10, 20),
-            "hMaxRequestTimes": _random_range(400, 600, 50, 100),
-            "hMaxReusableSecs": _random_range(1200, 1800, 150, 350),
+            "cMaxReuseTimes": _shifted_range(64, 128, 10, 20),
+            "hMaxRequestTimes": _shifted_range(400, 600, 50, 100),
+            "hMaxReusableSecs": _shifted_range(1200, 1800, 150, 350),
         },
     }
 

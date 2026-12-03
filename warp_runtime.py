@@ -1451,7 +1451,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             # the link was active. Prepare the profile first, announce the
             # link second. A working neighbour on this server is preferred:
             # Cloudflare registration is often blocked by SNI filtering while
-            # the WARP dataplane itself works fine (MRAK, 2026-11-24).
+            # the WARP dataplane itself works fine (host-d, 2026-11-24).
             if not await asyncio.to_thread(
                     self._conf_present, manager, protocol):
                 sibling = await self._sibling_warp_source(

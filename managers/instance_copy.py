@@ -106,6 +106,33 @@ def parse_used_ports(*outputs):
     return ports
 
 
+def parse_forwarded_ports(*outputs):
+    """External UDP ports claimed by NAT rules (`iptables -t nat -S` output).
+
+    A DNAT/REDIRECT rule owns the external port of a public endpoint without
+    binding a host socket, so neither `ss -lun` nor `docker ps` shows it: the
+    copy could otherwise pick a port an existing forward already answers on.
+    Only UDP rules count (an instance copy is UDP-only); both the matched
+    external port (`--dport`) and a REDIRECT target (`--to-ports`) are taken,
+    ranges expanded.
+    """
+    ports = set()
+    for output in outputs:
+        for line in (output or '').splitlines():
+            if not re.search(r'(^|\s)-p\s+udp(\s|$)', line):
+                continue
+            for match in re.finditer(r'--(?:dport|to-ports) (\d{2,5}):(\d{2,5})(?!\d)', line):
+                low, high = int(match.group(1)), int(match.group(2))
+                if low <= high:
+                    ports.update(port for port in range(low, high + 1)
+                                 if MIN_PORT <= port <= MAX_PORT)
+            for match in re.finditer(r'--(?:dport|to-ports) (\d{2,5})(?!\d)', line):
+                port = int(match.group(1))
+                if MIN_PORT <= port <= MAX_PORT:
+                    ports.add(port)
+    return ports
+
+
 def pick_port(source_port, used):
     """Prefer the source port; otherwise the first free port at or above it."""
     if source_port and int(source_port) not in used:
@@ -155,6 +182,20 @@ class InstanceCopier:
             "docker ps --format '{{.Ports}}' 2>/dev/null",
         )
         return parse_used_ports(ss_out, ps_out)
+
+    def forwarded_udp_ports(self):
+        """External UDP ports already claimed by NAT rules on the target.
+
+        Fail-open, exactly like `used_udp_ports`: a host without iptables (or
+        with a locked/failed one) simply reports no forwards and the copy
+        proceeds unchanged.
+        """
+        out, _, _ = self._sudo(
+            self.target_ssh,
+            'iptables -w 5 -t nat -S PREROUTING 2>/dev/null; '
+            'iptables -w 5 -t nat -S DOCKER 2>/dev/null; true',
+        )
+        return parse_forwarded_ports(out)
 
     def inspect_container(self, ssh, container):
         # --type container matters: `docker inspect amnezia-awg3` also matches the
@@ -225,6 +266,7 @@ class InstanceCopier:
             raise InstanceCopyError('state_unreadable', 'Cannot count the source peers')
 
         used = self.used_udp_ports()
+        forwarded = self.forwarded_udp_ports()
         port = pick_port(source_port, used)
         index = next_instance(target_protocols, base)
         target_container = container_name(base, index)
@@ -250,6 +292,12 @@ class InstanceCopier:
         warnings = []
         if port != source_port:
             warnings.append('port_in_use')
+        if port in forwarded:
+            # The port is free as a socket but an existing NAT rule already
+            # answers on it: the copy would come up healthy yet stay
+            # unreachable, and the public-forward setup would refuse the very
+            # same port afterwards. Report it before anything is created.
+            warnings.append('endpoint_conflict')
         disk_free_mb = self.disk_free_mb()
         if not image_present:
             warnings.append('image_transfer')

@@ -21,6 +21,7 @@ from managers.instance_copy import (
     InstanceCopyError,
     container_name,
     next_instance,
+    parse_forwarded_ports,
     parse_listen_port,
     parse_used_ports,
     patch_listen_port,
@@ -144,6 +145,35 @@ class CopyHelperTests(unittest.TestCase):
         self.assertNotIn(0, ports)
         self.assertNotIn(150000, ports)
 
+    def test_parse_forwarded_ports_reads_udp_nat_rules(self):
+        """A NAT rule claims its external port without a host socket."""
+        prerouting = (
+            "-P PREROUTING ACCEPT\n"
+            "-A PREROUTING -p udp -m udp --dport 60002 -m comment --comment amnezia-pf:x"
+            " -j DNAT --to-destination 10.8.0.2:51820\n"
+            "-A PREROUTING -p tcp -m tcp --dport 443 -j REDIRECT --to-ports 8443\n"
+        )
+        docker = (
+            "-A DOCKER -d 192.0.2.10/32 -p udp --dport 51821"
+            " -j DNAT --to-destination 172.17.0.3:51821\n"
+        )
+        ports = parse_forwarded_ports(prerouting, docker)
+        # The panel-forward external port and the Docker publication are
+        # claimed; the internal to-destination port is a container port, not a
+        # host claim, and the TCP rule is out of scope (a copy is UDP-only).
+        self.assertEqual(ports, {60002, 51821})
+        self.assertNotIn(443, ports)
+        self.assertNotIn(51820, ports)
+
+    def test_parse_forwarded_ports_expands_ranges_and_ignores_tcp(self):
+        nat = (
+            "-A PREROUTING -p udp -m udp --dport 60000:60003 -j DNAT"
+            " --to-destination 10.8.0.2:6000\n"
+            "-A PREROUTING -p tcp -m tcp --dport 60000:60003 -j REDIRECT --to-ports 8443\n"
+        )
+        ports = parse_forwarded_ports(nat)
+        self.assertEqual(ports, set(range(60000, 60004)))
+
     def test_port_override_rewrites_only_the_port_mapping(self):
         from managers.awg_manager import AWGManager
         info = {
@@ -250,6 +280,71 @@ class CopyArchiveTests(unittest.TestCase):
         self.assertIn('image_transfer', plan['warnings'])
         self.assertIn('disk_low', plan['warnings'])
         self.assertEqual(plan['disk_free_mb'], 100)
+
+    def test_plan_warns_when_the_port_is_forwarded_on_the_target(self):
+        """A NAT rule claims the port without a socket: ss/docker ps miss it."""
+        inspect_json = json.dumps([{
+            'State': {'Running': True},
+            'Config': {'Image': 'amnezia-awg3'},
+            'HostConfig': {},
+        }])
+
+        def source_handler(command):
+            if 'docker inspect --type container' in command:
+                return (inspect_json, '', 0)
+            if 'docker exec' in command and 'cat' in command:
+                return (SERVER_CONFIG, '', 0)
+            if 'grep -c' in command:
+                return ('2', '', 0)
+            return ('', '', 0)
+
+        def target_handler(command):
+            if 'iptables' in command:
+                return (
+                    "-A PREROUTING -p udp -m udp --dport 55424 -m comment"
+                    " --comment amnezia-pf:x -j DNAT"
+                    " --to-destination 10.8.0.2:51820\n",
+                    '', 0)
+            return ('', '', 0)
+
+        copier = InstanceCopier(FakeSSH(source_handler), FakeSSH(target_handler))
+        plan = copier.plan('awg3', 'amnezia-awg3', {})
+        # The port choice itself is unchanged (compatibility): only a warning
+        # is added, and it must reach the caller through the plan.
+        self.assertEqual(plan['port'], 55424)
+        self.assertEqual(plan['source_port'], 55424)
+        self.assertIn('endpoint_conflict', plan['warnings'])
+        self.assertTrue(any('iptables' in command
+                            for command in copier.target_ssh.commands))
+
+    def test_plan_has_no_endpoint_conflict_without_nat_rules(self):
+        """Fail-open: a host without iptables reports no forwards."""
+        inspect_json = json.dumps([{
+            'State': {'Running': True},
+            'Config': {'Image': 'amnezia-awg3'},
+            'HostConfig': {},
+        }])
+
+        def source_handler(command):
+            if 'docker inspect --type container' in command:
+                return (inspect_json, '', 0)
+            if 'docker exec' in command and 'cat' in command:
+                return (SERVER_CONFIG, '', 0)
+            if 'grep -c' in command:
+                return ('2', '', 0)
+            return ('', '', 0)
+
+        def target_handler(command):
+            if 'docker inspect --type container' in command:
+                return ('', '', 1)
+            if 'docker image inspect' in command:
+                return ('', '', 0)
+            return ('', '', 0)
+
+        copier = InstanceCopier(FakeSSH(source_handler), FakeSSH(target_handler))
+        plan = copier.plan('awg3', 'amnezia-awg3', {})
+        self.assertNotIn('endpoint_conflict', plan['warnings'])
+        self.assertEqual(plan['port'], 55424)
 
     def test_inspect_container_is_limited_to_containers(self):
         """An image with the same name must not look like a container."""
@@ -455,23 +550,23 @@ class PanelMergeTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.data_path = os.path.join(self.tmp.name, 'data.json')
         source = {
-            'name': 'NATA',
+            'name': 'host-a',
             'host': '192.0.2.10',
             'protocols': {
                 'awg3': {
                     'base_protocol': 'awg3',
                     'container_name': 'amnezia-awg3',
                     'instance': 1,
-                    'port': '55424',
-                    'awg_params': {'port': '55424', 'junk_packet_count': '2',
+                    'port': '51820',
+                    'awg_params': {'port': '51820', 'junk_packet_count': '2',
                                    'i1': '<r 2><b 0xDEADBEEF>'},
                     'public_host': 'old.example.org',
-                    'public_port': '60001',
+                    'public_port': '443',
                     'display_name': 'AmneziaWG 3.1',
                 },
             },
         }
-        target = {'name': 'MAMKAM', 'host': '192.0.2.20', 'protocols': {}}
+        target = {'name': 'host-b', 'host': '192.0.2.20', 'protocols': {}}
         connections = [
             {'id': 'c1', 'user_id': 'u1', 'server_id': 0, 'protocol': 'awg3',
              'client_id': 'key1=', 'name': 'phone', 'created_at': '2026-01-01T00:00:00',

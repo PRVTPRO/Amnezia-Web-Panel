@@ -209,6 +209,8 @@ class ApplyTransitParamsTests(unittest.TestCase):
         mgr._host_awg_module_version = lambda: module
         mgr._module_supports_awg3 = lambda v: str(v).startswith('3.')
         mgr.transit_backend = lambda: 'kernel'
+        mgr.invalidated = []
+        mgr._invalidate_config_cache = lambda p: mgr.invalidated.append(p)
         return mgr
 
     def test_switch_keeps_peers_via_configure(self):
@@ -235,6 +237,29 @@ class ApplyTransitParamsTests(unittest.TestCase):
         result = mgr.apply_transit_params(awg3=False)
         self.assertEqual(result['applied'], 'recreate')
         self.assertEqual(mgr.restarted, 1)
+
+    def test_switch_drops_the_cached_config_before_reading_the_result(self):
+        mgr = self._manager()
+        state = {'version': '2.0', 'mtu': 1420}
+
+        def get_info():
+            return {'port': '55520', 'subnet': '10.9.0.0/24',
+                    'awg_params': generate_transit_params(awg3=state['version'] == '3.1'),
+                    'mtu': state['mtu'], 'protocol_version': state['version']}
+
+        def configure(port, net, params):
+            mgr.written.append((port, str(net), params))
+            state['version'] = '3.1' if is_awg31_params(params) else '2.0'
+            state['mtu'] = transit_mtu(params)
+
+        mgr.get_info = get_info
+        mgr._configure_exit_container = configure
+        result = mgr.apply_transit_params(awg3=True)
+        # A warmed config cache must not leak the pre-write parameter set into
+        # the result the caller persists in data.json.
+        self.assertEqual(result['protocol_version'], '3.1')
+        self.assertEqual(result['mtu'], 1400)
+        self.assertEqual(mgr.invalidated, ['exit'])
 
 
 class FakeExitMgr:
