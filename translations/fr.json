@@ -1931,5 +1931,8 @@
   "worker_setup_intro": "Choisissez d’installer Worker via SSH ou de vous connecter à un Worker existant.",
   "worker_mode_label": "Mode de configuration de Worker",
   "worker_install_mode": "Installation via SSH",
-  "worker_connect_mode": "Connexion à un Worker existant"
+  "worker_connect_mode": "Connexion à un Worker existant",
+  "user_conns_live_updating": "Mise à jour du statut en direct…",
+  "user_conns_live_failed": "Impossible de mettre à jour le statut en direct. Les données enregistrées sont affichées.",
+  "user_conns_state_unknown": "État en cours de vérification"
 }
