@@ -883,6 +883,18 @@ def config_warp_bound(config):
                for outbound in (config or {}).get('outbounds') or [])
 
 
+def config_warp_managed(config):
+    """Whether a configuration carries what only the panel's binding leaves:
+    its loopback probe, among the inbounds or named by a rule. A WireGuard
+    outbound under the tunnel's tag alone may be the operator's own."""
+    config = config or {}
+    if any((item or {}).get('tag') == WARP_PROBE_TAG
+           for item in config.get('inbounds') or []):
+        return True
+    return any(WARP_PROBE_TAG in (rule.get('inboundTag') or [])
+               for rule in (config.get('routing') or {}).get('rules') or [])
+
+
 def _warp_route_position(config, rules):
     """Where the panel's rules go: past the rules that stay in charge.
 

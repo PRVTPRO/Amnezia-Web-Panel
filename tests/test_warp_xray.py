@@ -500,6 +500,24 @@ class WarpBindingTests(unittest.TestCase):
         self.assertEqual(live_secret(config), PRIVATE_KEY)
         self.assertEqual(len([o for o in config['outbounds'] if ws.is_warp_outbound(o)]), 1)
 
+    def test_whose_tunnel_a_configuration_carries(self):
+        self.assertFalse(ws.config_warp_managed(plain_config()))
+        self.assertTrue(ws.config_warp_managed(bound_config()))
+        self.assertFalse(ws.config_warp_managed(None))
+        # The outbound under the panel's tag and a rule of the operator's own
+        # sending traffic into it: bound, and none of the panel's.
+        own = plain_config()
+        own['outbounds'].insert(0, copy.deepcopy(OUTBOUND))
+        own['routing']['rules'].append(
+            {'type': 'field', 'inboundTag': ['proxy'], 'outboundTag': 'warp-out'})
+        self.assertTrue(ws.config_warp_bound(own))
+        self.assertFalse(ws.config_warp_managed(own))
+        # the probe gone from the inbounds, its rule left behind
+        edited = bound_config()
+        edited['inbounds'] = [item for item in edited['inbounds']
+                              if item['tag'] != 'warp-probe']
+        self.assertTrue(ws.config_warp_managed(edited))
+
     def test_throwaway_and_trace_verdict(self):
         key = ws.warp_throwaway_key()
         self.assertEqual(len(base64.b64decode(key)), 32)
@@ -1259,6 +1277,19 @@ class XrayRuntimeTests(unittest.TestCase):
         self.host.files[CONFIG_PATH] = json.dumps(own)
         return own
 
+    def hand_made_tunnel(self):
+        """A tunnel the operator wired in by hand: the outbound under the
+        panel's tag and a rule of their own sending one inbound through it,
+        with nothing of the panel's in it."""
+        own = plain_config()
+        outbound = copy.deepcopy(OUTBOUND)
+        outbound['settings']['secretKey'] = self.OWN_KEY
+        own['outbounds'].insert(0, outbound)
+        own['routing']['rules'].append(
+            {'type': 'field', 'inboundTag': ['proxy'], 'outboundTag': 'warp-out'})
+        self.host.files[CONFIG_PATH] = json.dumps(own)
+        return own
+
     def test_a_refused_link_leaves_a_tunnel_of_the_instance_s_own_alone(self):
         own = self.own_tunnel()
         self.with_identity(alive=False)
@@ -1433,7 +1464,10 @@ class XrayRuntimeTests(unittest.TestCase):
         self.host.container_state = (True, False)
         run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
         self.assertNotIn(WARP_DIR + '/account.toml', self.host.files)
+        # the configuration is looked at first, on the host for a container
+        # that is stopped: direct, so there is no tunnel to take out
         self.assertEqual(self.host.commands, [
+            'docker exec amnezia-xray cat %s' % CONFIG_PATH, 'cat %s' % CONFIG_PATH,
             'rm -rf %s' % WARP_DIR, 'docker exec amnezia-xray rm -rf %s' % WARP_DIR])
         record = self.record()
         self.assertFalse(record['warp']['registered'])
@@ -1455,6 +1489,77 @@ class XrayRuntimeTests(unittest.TestCase):
         self.assertEqual(self.live(), plain_config())
         self.assertNotIn(WARP_DIR + '/account.toml', self.host.files)
         self.assertFalse(self.record()['warp']['registered'])
+
+    # Deleting WARP has to take the panel's tunnel out of the configuration
+    # before the identity goes: an instance left inside it is cut off, and
+    # nothing on the card would say so.
+    def restored(self):
+        """What a restore leaves an instance whose backup carried the tunnel:
+        the tunnel with a key that belongs to nobody, no identity, no link --
+        only the flag."""
+        self.host.files[CONFIG_PATH] = json.dumps(bound_config(key=ws.warp_throwaway_key()))
+        def mark(state):
+            ws.proto_record(state, 'srv-1', 'xray')['warp']['needs_rebind'] = True
+        self.store.mutate(mark)
+
+    def test_uninstall_takes_the_tunnel_out_of_an_instance_a_restore_cut_off(self):
+        self.restored()
+        run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
+        self.assertEqual(self.live(), plain_config())
+        record = self.record()
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertIsNone(ws.warp_link(record))
+        self.assertFalse(record['warp']['registered'])
+
+    def test_uninstall_that_cannot_take_the_tunnel_out_keeps_what_it_knew(self):
+        # The identity too: the instance is still cut off, and a later unlink
+        # or repair has something to take out or bind.
+        self.with_identity()
+        self.restored()
+        self.host.fail_unbind_write = True
+        with self.assertLogs('warp_runtime', level='ERROR') as logs:
+            run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
+        self.assertIn('the tunnel stayed in the configuration of xray', logs.output[0])
+        self.assertTrue(ws.config_warp_bound(self.live()))
+        self.assertTrue(self.record()['warp']['needs_rebind'])
+        self.assertIn(WARP_DIR + '/account.toml', self.host.files)
+
+    def test_uninstall_that_cannot_unlink_keeps_the_link_recorded(self):
+        self.link()
+        self.host.fail_unbind_write = True
+        with self.assertLogs('warp_runtime', level='ERROR'):
+            run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
+        self.assertTrue(ws.config_warp_bound(self.live()))
+        record = self.record()
+        self.assertTrue(ws.warp_link(record)['active'])
+        self.assertTrue(record['warp']['registered'])
+        self.assertIn(WARP_DIR + '/account.toml', self.host.files)
+
+    def test_uninstall_takes_the_panel_s_binding_out_even_with_no_record(self):
+        # A link interrupted after the configuration changed, under the build
+        # that left no note of it, or a state file lost: the marks its binding
+        # leaves say whose tunnel it is.
+        self.host.files[CONFIG_PATH] = json.dumps(bound_config())
+        run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
+        self.assertEqual(self.live(), plain_config())
+
+    def test_uninstall_leaves_a_tunnel_of_the_instance_s_own_alone(self):
+        own = self.hand_made_tunnel()
+        self.with_identity()
+        run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
+        self.assertEqual(self.live(), own)
+        self.assertEqual(self.host.writes, [])
+
+    def test_uninstall_of_a_gone_instance_clears_its_cut_off_record(self):
+        # Deleted as a protocol while cut off: nothing is left to take the
+        # tunnel out of, and the record must not stay behind as a phantom.
+        def mark(state):
+            ws.proto_record(state, 'srv-1', 'xray__2')['warp']['needs_rebind'] = True
+        self.store.mutate(mark)
+        run_coro(self.runtime.uninstall(0, 'srv-1'))
+        self.assertFalse(ws.proto_record(
+            self.store.load(), 'srv-1', 'xray__2')['warp']['needs_rebind'])
+        self.assertEqual(self.host.writes, [])
 
     # -- repair ----------------------------------------------------------------
     def test_repair_adopts_a_bound_configuration_of_a_registered_instance(self):

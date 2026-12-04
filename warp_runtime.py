@@ -1183,6 +1183,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             if idx is None:
                 raise ws.SrvWarpError('srv_warp_identity_mismatch', 409)
             protocols = self._targets(server, protocol)
+            present = set(protocols)
             if protocol is None:
                 # A record can outlive its instance (deleted as a protocol while
                 # unlinked). Uninstall must still be able to clear it, or the
@@ -1199,6 +1200,15 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 proto: bool(ws.warp_link(ws.proto_record(state, uid, proto)))
                 for proto in protocols
             }
+            # An Xray instance a restored backup left inside a dead tunnel has
+            # no link; its configuration carries the tunnel all the same.
+            cut_off = {
+                proto: bool(ws.proto_record(state, uid, proto)['warp'].get('needs_rebind'))
+                for proto in protocols
+            }
+            # Xray instances whose tunnel could not be taken out of the
+            # configuration: the record stays with it.
+            kept = []
 
             # A live link must be dropped from state before the warp-less
             # start.sh is rendered, otherwise it would re-add the warp block.
@@ -1219,8 +1229,13 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                         # The endpoint refuses this while an instance is
                         # linked; a link that appeared after that check is
                         # still taken back here.
-                        if active.get(proto):
-                            await asyncio.to_thread(manager.warp_unbind)
+                        if await self._xray_unbind(
+                                manager, proto in present,
+                                active.get(proto) or cut_off.get(proto)):
+                            # The configuration still carries the tunnel: the
+                            # identity stays with it, and so does the record.
+                            kept.append(proto)
+                            continue
                         # Removed on the host, which needs no running
                         # container, and inside one that keeps its own copy.
                         await asyncio.to_thread(manager.warp_forget_identity)
@@ -1244,6 +1259,8 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
             def clear(state):
                 for proto in protocols:
+                    if proto in kept:
+                        continue
                     rec = ws.proto_record(state, uid, proto)
                     rec['warp']['registered'] = False
                     rec['warp']['conf_hash'] = None
@@ -1260,6 +1277,37 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             logger.exception("warp uninstall failed for %s", uid)
         finally:
             self._finish(uid, job_id)
+
+    async def _xray_unbind(self, manager, present, recorded):
+        """Take the panel's tunnel out of the Xray configuration ``manager``
+        serves before its identity goes. True when the tunnel stayed in it.
+
+        What counts as the panel's: a link or a cut-off instance on record,
+        or -- a record can be lost -- the marks its binding leaves, which a
+        tunnel of the operator's own under the same tag never has. That one
+        is left alone. An instance that is gone has no configuration left to
+        take anything out of, whatever its record says.
+        """
+        live = None
+        if present:
+            try:
+                live = await asyncio.to_thread(manager.live_config)
+            except Exception:
+                logger.warning("warp uninstall: the live configuration of %s "
+                               "cannot be read", manager.protocol)
+        mine = bool(recorded) or (live is not None and ws.config_warp_bound(live)
+                                  and ws.config_warp_managed(live))
+        if not mine or (live is None and not present):
+            return False
+        try:
+            await asyncio.to_thread(manager.warp_unbind)
+        except Exception:
+            # To clear the record now would be to say WARP is gone from an
+            # instance its tunnel still has.
+            logger.exception("warp uninstall: the tunnel stayed in the "
+                             "configuration of %s", manager.protocol)
+            return True
+        return False
 
     @staticmethod
     def _clear_link_fields(state, uid, protocols):
