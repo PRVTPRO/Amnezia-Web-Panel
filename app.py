@@ -8017,24 +8017,36 @@ def _forget_xray_identity(ssh, protocol):
         logger.exception("Failed to remove the WARP identity of %s", protocol)
 
 
-def _warp_note_restored(server, protocol):
-    """Record that a restored Xray instance egresses through a tunnel it has
-    no identity for. Never fails the restore."""
+def _warp_note_restored(server, protocol, bound):
+    """Record what a restore left an Xray instance egressing through.
+
+    The archive owns the whole configuration directory and never carries the
+    identity, so the link and the registration the panel remembered went
+    with the directory: a restored tunnel cuts the instance off until it is
+    bound again, and without one the instance is merely unlinked, whatever
+    the card said of it before. Never fails the restore."""
     try:
         def note(state):
             record = proto_record(state, server.get('uid'), protocol)
-            record['warp']['needs_rebind'] = True
-            record['warp']['registered'] = False
-            record['warp']['repair_state'] = {
-                'state': 'error',
-                'last_error': 'srv_warp_needs_rebind',
-                'queue_reason': None,
-            }
+            warp = record['warp']
+            if not (bound or warp_link(record) or warp.get('registered')
+                    or warp.get('needs_rebind')):
+                # Nothing remembered is nothing to invalidate.
+                return SKIP_SAVE
+            warp['registered'] = False
+            warp['conf_hash'] = None
+            warp['needs_rebind'] = bool(bound)
+            # An earlier reason was about a tunnel that is gone with the rest
+            warp['repair_state'] = (
+                {'state': 'error', 'last_error': 'srv_warp_needs_rebind',
+                 'queue_reason': None} if bound else None)
             record['warp_link'] = None
+            record['client_mtu_warp'] = None
+            record['warp_egress_regen'] = {}
 
         warp_state_store.mutate(note)
     except Exception:
-        logger.exception("Failed to note the restored WARP outbound of %s", protocol)
+        logger.exception("Failed to note what a restore left %s on", protocol)
 
 
 def _drop_warp_instance_state(uid, protocol, ssh=None):
@@ -13277,12 +13289,14 @@ async def api_protocol_backup_restore(request: Request, server_id: int, req: Bac
             return JSONResponse({'error': result.get('message', 'Failed to restore backup')}, status_code=500)
         ssh.disconnect()
         ssh = None
-        if result.get('warp_outbound'):
-            # The archive carries the tunnel's outbound with a key that
-            # belongs to nobody and never the identity itself (see
-            # BackupManager): the restored Xray instance is cut off until it
-            # is bound again, and the card has to say so.
-            _warp_note_restored(server, req.protocol)
+        if protocol_base(req.protocol) == 'xray':
+            # The archive owns the configuration directory and never carries
+            # the identity, whatever configuration it holds (see
+            # BackupManager): what the panel remembered of a link or of a
+            # registration went with the directory, and a restored tunnel
+            # cuts the instance off until it is bound again.
+            _warp_note_restored(server, req.protocol,
+                                bool(result.get('warp_outbound')))
         # The archive owns the files an exit link lives in, so the restored
         # container and data.json can now disagree. Never fails the restore.
         try:

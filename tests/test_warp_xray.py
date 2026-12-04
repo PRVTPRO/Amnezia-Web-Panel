@@ -1852,7 +1852,7 @@ class XrayWarpApiTests(unittest.TestCase):
         self.assertTrue(xray['dns_via_warp'])
         self.assertFalse(xray['client_mtu'])
 
-        self.panel._warp_note_restored({'uid': 'srv-uid'}, 'xray')
+        self.panel._warp_note_restored({'uid': 'srv-uid'}, 'xray', True)
         xray = self.status()['xray']
         self.assertEqual(xray['state'], 'error')
         self.assertTrue(xray['needs_rebind'])
@@ -1861,6 +1861,29 @@ class XrayWarpApiTests(unittest.TestCase):
         self.assertEqual(xray['last_error'], 'srv_warp_needs_rebind')
         # the card keeps its buttons: the instance is cut off, not absent
         self.assertEqual(self.client.get('/api/servers/0/warp/status?server_uid=srv-uid').json()['aggregate'], 'degraded')
+
+    def restore(self, warp_outbound=False):
+        """The restore endpoint, the server answering as little as it can."""
+        with mock.patch.object(self.panel, 'get_ssh', return_value=mock.Mock()), \
+             mock.patch.object(self.panel, 'BackupManager') as manager, \
+             mock.patch.object(self.panel.exit_link_svc, 'reconcile_after_restore',
+                               mock.AsyncMock(return_value={})):
+            result = {'status': 'success', 'protocol': 'xray', 'filename': 'x-1.tar.gz'}
+            if warp_outbound:
+                result['warp_outbound'] = True
+            manager.return_value.restore_backup.return_value = result
+            response = self.client.post('/api/servers/0/backups/restore',
+                                        json={'protocol': 'xray', 'filename': 'x-1.tar.gz'})
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def linked(self):
+        def mark(state):
+            rec = ws.proto_record(state, 'srv-uid', 'xray')
+            rec['warp'].update(registered=True, needs_rebind=False, repair_state={
+                'state': 'ok', 'last_error': None, 'queue_reason': None})
+            rec['warp_link'] = {'active': True, 'dataplane_ok': True}
+            rec['client_mtu_warp'] = 1280
+        self.panel.warp_state_store.mutate(mark)
 
     def test_named_protocol_accepts_xray_and_no_other_newcomer(self):
         server = self.panel.load_data()['servers'][0]
@@ -1889,17 +1912,63 @@ class XrayWarpApiTests(unittest.TestCase):
         self.assertIsNone(ws.warp_link(record))
         self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
 
-    def test_restored_backup_without_a_tunnel_leaves_the_record_alone(self):
-        with mock.patch.object(self.panel, 'get_ssh', return_value=mock.Mock()), \
-             mock.patch.object(self.panel, 'BackupManager') as manager, \
-             mock.patch.object(self.panel.exit_link_svc, 'reconcile_after_restore',
-                               mock.AsyncMock(return_value={})):
-            manager.return_value.restore_backup.return_value = {
-                'status': 'success', 'protocol': 'xray', 'filename': 'x-1.tar.gz'}
-            response = self.client.post('/api/servers/0/backups/restore',
-                                        json={'protocol': 'xray', 'filename': 'x-1.tar.gz'})
-        self.assertEqual(response.status_code, 200, response.text)
+    # The archive owns the configuration directory and never carries the
+    # identity: whatever configuration it holds, the link and the registration
+    # the panel remembered are gone with it.
+    def test_restored_direct_backup_takes_the_link_off_the_record(self):
+        # Linked and registered, and then an older direct configuration put
+        # back: the identity went with the directory and client traffic is on
+        # the server's own address, where the card still said Connected.
+        self.linked()
+        self.assertEqual(self.status()['xray']['state'], 'connected')
+        self.restore()
+        record = self.record()
+        self.assertIsNone(ws.warp_link(record))
+        self.assertFalse(record['warp']['registered'])
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertIsNone(record['warp']['repair_state'])
+        self.assertIsNone(record['client_mtu_warp'])
+        self.assertEqual(self.status()['xray']['state'], 'not_installed')
+
+    def test_restored_direct_backup_clears_the_cut_off_flag_and_its_error(self):
+        self.panel._warp_note_restored({'uid': 'srv-uid'}, 'xray', True)
+        self.restore()
+        record = self.record()
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertIsNone(record['warp']['repair_state'])
+        self.assertEqual(self.status()['xray']['state'], 'not_installed')
+
+    def test_restored_direct_backup_writes_nothing_for_an_instance_warp_never_touched(self):
+        self.restore()
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'state.json')))
         self.assertFalse(self.record()['warp'].get('needs_rebind'))
+
+    def test_restored_tunnel_over_a_link_leaves_no_link_behind(self):
+        self.linked()
+        self.restore(warp_outbound=True)
+        record = self.record()
+        self.assertIsNone(ws.warp_link(record))
+        self.assertFalse(record['warp']['registered'])
+        self.assertTrue(record['warp']['needs_rebind'])
+        self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
+        self.assertEqual(self.status()['xray']['state'], 'error')
+
+    def test_config_editor_no_longer_reasserts_a_tunnel_the_restore_removed(self):
+        # With the link left on record, every save through the editor put the
+        # tunnel back into the configuration the operator had just restored.
+        from managers.xray_manager import XrayManager
+        self.linked()
+        self.restore()
+        kept = []
+        with mock.patch.object(self.panel, 'get_ssh', return_value=mock.Mock()), \
+             mock.patch.object(XrayManager, 'warp_keep_bound',
+                               lambda mgr, config: kept.append('tunnel')), \
+             mock.patch.object(XrayManager, '_save_server_json',
+                               lambda mgr, data: kept.append('saved')):
+            response = self.client.post('/api/servers/0/server_config/save?server_uid=srv-uid',
+                                        json={'protocol': 'xray', 'config': json.dumps(plain_config())})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(kept, ['saved'])
 
     def test_deleting_the_instance_takes_its_identity_along(self):
         ssh = mock.Mock()
