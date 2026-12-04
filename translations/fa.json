@@ -1931,5 +1931,8 @@
   "worker_setup_intro": "انتخاب کنید Worker را از طریق SSH نصب کنید یا به Worker موجود متصل شوید.",
   "worker_mode_label": "حالت راه‌اندازی Worker",
   "worker_install_mode": "نصب از طریق SSH",
-  "worker_connect_mode": "اتصال به Worker موجود"
+  "worker_connect_mode": "اتصال به Worker موجود",
+  "peer_queue_error_uncertain": "نتیجه مشخص نیست — ممکن است عملیات اعمال شده باشد. بعداً دوباره تلاش کنید.",
+  "peer_queue_state_uncertain": "نامشخص",
+  "owner_change_cancelled": "اتصال تغییر نام داد؛ مالک تغییر نکرد."
 }

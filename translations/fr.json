@@ -1931,5 +1931,8 @@
   "worker_setup_intro": "Choisissez d’installer Worker via SSH ou de vous connecter à un Worker existant.",
   "worker_mode_label": "Mode de configuration de Worker",
   "worker_install_mode": "Installation via SSH",
-  "worker_connect_mode": "Connexion à un Worker existant"
+  "worker_connect_mode": "Connexion à un Worker existant",
+  "peer_queue_error_uncertain": "Résultat inconnu — l'opération a peut-être été appliquée. Réessayez plus tard.",
+  "peer_queue_state_uncertain": "Incertain",
+  "owner_change_cancelled": "Connexion renommée ; le propriétaire n'a pas été modifié."
 }
