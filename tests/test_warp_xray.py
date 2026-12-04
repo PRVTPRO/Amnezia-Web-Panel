@@ -975,6 +975,7 @@ class XrayManagerWarpTests(unittest.TestCase):
         tmp = tempfile.mkdtemp().replace('\\', '/')
         self.addCleanup(shutil.rmtree, tmp, True)
         warp, capture = tmp + '/warp', tmp + '/capture'
+        stdin = tmp + '/stdin'
         os.mkdir(warp)
         account, kept = warp + '/account.toml', warp + '/client_id'
         answer_file = tmp + '/device.json'
@@ -983,6 +984,7 @@ class XrayManagerWarpTests(unittest.TestCase):
             return '''set -eu
 umask 077
 curl() {
+  cat > "$STDIN"
   printf '%s\\n' "$@" > "$CAPTURE"
   out=""
   while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift;; esac; shift; done
@@ -1009,10 +1011,11 @@ __SCRIPT__
 
         def run(answer, status='200', mode='ask'):
             """The script once, in ``mode``, against an identity as it stands."""
-            for path in (capture, answer_file):
+            for path in (capture, answer_file, stdin):
                 if os.path.exists(path):
                     os.remove(path)
-            env = dict(os.environ, CAPTURE=capture, ANSWER=answer, STATUS=status)
+            env = dict(os.environ, CAPTURE=capture, ANSWER=answer, STATUS=status,
+                       STDIN=stdin)
             result = subprocess.run(['bash', '-c', harness(mode)], capture_output=True,
                                     text=True, env=env, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -1026,6 +1029,13 @@ __SCRIPT__
                 return []
             with open(capture, encoding='utf-8') as handle:
                 return handle.read().rstrip('\n').split('\n')
+
+        def fed():
+            """What curl was read on its stdin; None when it was not asked."""
+            if not os.path.exists(stdin):
+                return None
+            with open(stdin, encoding='utf-8') as handle:
+                return handle.read()
 
         def kept_text():
             with open(kept, encoding='utf-8') as handle:
@@ -1042,10 +1052,14 @@ __SCRIPT__
                 self.assertEqual(asked(), [
                     '-s', '-m', '20', '--http1.1', '--tlsv1.2', '--tls-max', '1.2',
                     '-o', answer_file, '-w', '%{http_code}',
-                    '-H', 'Authorization: Bearer tok',
+                    # a config read on stdin carries the one header that
+                    # must not be the argument of a process
+                    '-K', '-',
                     '-H', 'User-Agent: okhttp/3.12.1',
                     '-H', 'CF-Client-Version: a-6.3-1922',
                     'https://api.cloudflareclient.com/v0a1922/reg/' + DEVICE_ID])
+                self.assertEqual(fed(), 'header = "Authorization: Bearer tok"\n')
+                self.assertNotIn('tok', ' '.join(asked()))
                 self.assertEqual(kept_text(), CLIENT_FILE)
                 if os.name != 'nt':                   # kept to the account's owner
                     self.assertEqual(oct(os.stat(kept).st_mode & 0o777), '0o600')
