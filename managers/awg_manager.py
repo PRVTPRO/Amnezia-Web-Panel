@@ -4977,6 +4977,8 @@ done < "$BW"
             ip6 = ud.get('clientIpv6') or ''
             if ip4:
                 ud['allowedIps'] = f'{ip4}/32' + (f', {ip6}/128' if ip6 else '')
+            elif ip6:
+                ud['allowedIps'] = f'{ip6}/128'
         return clients_table
 
     def get_clients(self, protocol_type):

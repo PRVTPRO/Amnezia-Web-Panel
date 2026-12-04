@@ -107,3 +107,85 @@ class DBFirstConnectionsTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SecretAWG(FakeAWG):
+    def get_clients_basic(self, protocol):
+        return [{
+            'clientId': 'peer1', 'name': 'key one',
+            'userData': {
+                'clientName': 'key one', 'enabled': True,
+                'allowedIps': '10.8.0.2/32', 'maxSpeed': 0,
+                'clientPrivateKey': 'SECRET-PRIV',
+                'presharedKey': 'SECRET-PSK',
+                'customConfig': 'SECRET-CONFIG',
+            },
+        }]
+
+
+class SecurityAndDegradationTests(unittest.TestCase):
+    def _login(self, client):
+        resp = client.post('/api/auth/login',
+                           json={'username': 'u1', 'password': 'pw', 'captcha': None})
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+    def test_live_one_degrades_when_ssh_fails(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(app, 'DATA_FILE', str(Path(tmp) / 'data.json')), \
+                patch.object(app, 'get_ssh', side_effect=RuntimeError('host down')):
+            seed(Path(tmp) / 'data.json')
+            with TestClient(app.app) as client:
+                self._login(client)
+                resp = client.get('/api/users/u1/connections?live=1')
+                self.assertEqual(resp.status_code, 200, resp.text)
+                body = resp.json()
+                self.assertFalse(body['live_complete'])
+                self.assertEqual(body['connections'][0]['name'], 'key one')
+
+    def test_private_keys_never_reach_the_client(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(app, 'DATA_FILE', str(Path(tmp) / 'data.json')), \
+                patch.object(app, 'get_ssh', return_value=FakeSSH()), \
+                patch.object(app, 'get_protocol_manager',
+                             side_effect=lambda ssh, proto: SecretAWG()):
+            seed(Path(tmp) / 'data.json')
+            with TestClient(app.app) as client:
+                self._login(client)
+                for query in ('live=0', 'live=1'):
+                    resp = client.get(f'/api/users/u1/connections?{query}')
+                    self.assertEqual(resp.status_code, 200, resp.text)
+                    self.assertNotIn('SECRET', resp.text)
+                    self.assertNotIn('clientPrivateKey', resp.text)
+
+    def test_missing_peer_gets_empty_usage_fields(self):
+        class EmptyAWG(FakeAWG):
+            def get_clients_basic(self, protocol):
+                return []
+
+            def get_clients(self, protocol):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(app, 'DATA_FILE', str(Path(tmp) / 'data.json')), \
+                patch.object(app, 'get_ssh', return_value=FakeSSH()), \
+                patch.object(app, 'get_protocol_manager',
+                             side_effect=lambda ssh, proto: EmptyAWG()):
+            seed(Path(tmp) / 'data.json')
+            with TestClient(app.app) as client:
+                self._login(client)
+                resp = client.get('/api/users/u1/connections?live=1')
+                self.assertEqual(resp.status_code, 200, resp.text)
+                row = resp.json()['connections'][0]
+                self.assertEqual(row['data_sent'], '')
+                self.assertEqual(row['latest_handshake'], '')
+
+    def test_get_clients_basic_fills_an_ipv6_only_address(self):
+        from managers.awg_manager import AWGManager
+        fake = type('Fake', (), {
+            '_get_clients_table': lambda self, protocol: [{
+                'clientId': 'peer1',
+                'userData': {'clientIpv6': 'fd00::2'},
+            }],
+        })()
+        rows = AWGManager.get_clients_basic(fake, 'awg')
+        self.assertEqual(rows[0]['userData']['allowedIps'], 'fd00::2/128')
