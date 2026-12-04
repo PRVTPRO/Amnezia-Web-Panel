@@ -10,8 +10,8 @@ class CreateOperationUI(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'node is required')
     def test_timeout_reuses_operation_and_success_starts_new_intent(self):
         source = (Path(__file__).resolve().parents[1] / 'templates/users.html').read_text(encoding='utf-8')
-        function = 'async function doAddUserConnection()' + source.split(
-            'async function doAddUserConnection()', 1)[1].split('\n    // var on purpose:', 1)[0]
+        tail = source.split('async function doAddUserConnection()', 1)[1]
+        function = 'async function doAddUserConnection()' + tail.split('\n    async function ', 1)[0]
         script = r'''
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
