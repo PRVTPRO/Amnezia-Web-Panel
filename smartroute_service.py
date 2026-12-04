@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 
 from managers.awg_manager import AWG_DEFAULTS
 from managers.smartroute_manager import (
+    SMARTR_MIN_PREFIXES,
     SmartRouteManager, normalize_cidrs, validate_custom_routes)
 
 logger = logging.getLogger(__name__)
@@ -1000,6 +1001,25 @@ class SmartRouteService:
                 host_error = f'host status unreadable: {err}'
             if not isinstance(host, dict):
                 host = {}
+
+            if not host_error:
+                prefix_status = (host.get('status')
+                                 if isinstance(host.get('status'), dict) else host)
+                try:
+                    list_error = host.get('error')
+                    list_count = int(prefix_status.get('prefixes_v4') or 0)
+                except (TypeError, ValueError):
+                    list_error, list_count = 'invalid prefix count', 0
+                self._remember_prefix_list(uid, list_error, list_count)
+                if list_count < SMARTR_MIN_PREFIXES:
+                    logger.warning(
+                        "smartroute: reconcile of %s skipped - prefix list is not "
+                        "usable (v4=%s error=%s)", label, list_count, list_error or 'none')
+                    report.append({'server': label, 'protocol': '-',
+                                   'skipped': 'prefix-list',
+                                   'prefixes_v4': list_count, 'error': list_error})
+                    continue
+
 
             expected, expected_known = self._known_count(host, 'merged_v4')
             expected_exit, expected_exit_known = self._known_count(host, 'forced_exit_v4')
