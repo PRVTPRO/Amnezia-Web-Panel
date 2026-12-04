@@ -1931,5 +1931,8 @@
   "worker_setup_intro": "Выберите, установить Worker по SSH или подключиться к уже установленному Worker.",
   "worker_mode_label": "Режим настройки Worker",
   "worker_install_mode": "Установка по SSH",
-  "worker_connect_mode": "Подключение к существующему"
+  "worker_connect_mode": "Подключение к существующему",
+  "user_conns_live_updating": "Обновление live-статуса…",
+  "user_conns_live_failed": "Не удалось обновить live-статус. Показаны сохранённые данные.",
+  "user_conns_state_unknown": "Состояние уточняется"
 }

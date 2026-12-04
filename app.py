@@ -16217,14 +16217,19 @@ async def api_unlink_user_connection(request: Request, user_id: str, req: Unlink
 
 
 @app.get('/api/users/{user_id}/connections', tags=["Users"])
-def api_get_user_connections(request: Request, user_id: str):
+def api_get_user_connections(request: Request, user_id: str, live: str = '1'):
     user = _request_user(request)
     if not user:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     # Users can only see their own, admin/support can see all
     if user['role'] in ('user', 'none') and user['id'] != user_id:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    if live not in (0, 1, '0', '1'):
+        return JSONResponse({'error': 'live must be 0 or 1'}, status_code=400)
+
     data = load_data()
+    db_fields = ('id', 'user_id', 'server_id', 'protocol', 'client_id',
+                 'name', 'created_at')
     conns = []
     for c in data.get('user_connections', []):
         if c['user_id'] != user_id:
@@ -16233,60 +16238,166 @@ def api_get_user_connections(request: Request, user_id: str):
         # Skip links to uninstalled instances: the peer is gone with the
         # container, and every action on such a phantom ends in
         # 'Client not found'. (Uninstall purges them; this is the belt.)
-        if sid < len(data['servers']):
+        if 0 <= sid < len(data['servers']):
             srv = data['servers'][sid]
             if c.get('protocol') not in (srv.get('protocols') or {}):
                 continue
-        conns.append(c)
-    for c in conns:
-        sid = c.get('server_id', 0)
-        if sid < len(data['servers']):
-            c['server_name'] = data['servers'][sid].get('name', '')
-            c['protocol_name'] = server_protocol_names(data['servers'][sid]).get(c.get('protocol', 'awg'), '')
+        row = {field: c[field] for field in db_fields if field in c}
+        if 0 <= sid < len(data['servers']):
+            row['server_name'] = data['servers'][sid].get('name', '')
+            row['protocol_name'] = server_protocol_names(
+                data['servers'][sid]).get(c.get('protocol', 'awg'), '')
+        conns.append(row)
 
-    # Enrich with live peer data (IP, enabled, handshake, transfer, speed
-    # limit) from each server the user has connections on. One SSH session
-    # per (server, protocol) group; unreachable servers degrade gracefully —
-    # the DB fields above are still returned.
+    if str(live) == '0':
+        return {'connections': conns, 'live_pending': True}
+
+    def apply_fields(c, cl, live):
+        ud = cl.get('userData', {}) or {}
+        c['peer_name'] = ud.get('clientName') or cl.get('name', '')
+        enabled = cl.get('enabled', ud.get('enabled', True))
+        c['enabled'] = enabled if enabled is not None else True
+        c['allowed_ips'] = ud.get('allowedIps', '')
+        c['latest_handshake'] = ud.get('latestHandshake', '') if live else ''
+        c['data_received'] = ud.get('dataReceived', '') if live else ''
+        c['data_sent'] = ud.get('dataSent', '') if live else ''
+        c['max_speed'] = ud.get('maxSpeed', 0) or 0
+
+    # One pooled session and one AWG manager per server. AWG state for the
+    # protocols this user actually has is prefetched once; the key list then
+    # reads clientsTable from that batch without wg show/connection probes.
     from collections import defaultdict
-    groups = defaultdict(list)
+    by_server = defaultdict(lambda: defaultdict(list))
     for c in conns:
-        groups[(c.get('server_id', 0), c.get('protocol', 'awg'))].append(c)
-    for (sid, proto), items in groups.items():
+        by_server[c.get('server_id', 0)][c.get('protocol', 'awg')].append(c)
+
+    complete = True
+    for sid, proto_groups in by_server.items():
+        if not (0 <= sid < len(data['servers'])):
+            continue
+        server = data['servers'][sid]
+        ssh = None
         try:
-            if sid >= len(data['servers']):
-                continue
-            server = data['servers'][sid]
             ssh = get_ssh(server)
             ssh.connect()
-            try:
-                manager = get_protocol_manager(ssh, proto)
-                clients = _manager_call(manager, 'get_clients', proto)
-            finally:
-                ssh.disconnect()
-        except Exception as e:
-            logger.warning(f"Could not enrich connections from server {sid}/{proto}: {e}")
-            continue
-        by_id = {cl.get('clientId'): cl for cl in clients}
-        for c in items:
-            cl = by_id.get(c.get('client_id'))
-            if not cl:
-                continue
-            ud = cl.get('userData', {}) or {}
-            # Peer names live in userData.clientName (same place the server
-            # page reads them); fall back to a top-level key just in case.
-            c['peer_name'] = ud.get('clientName') or cl.get('name', '')
-            # Managers store the flag in userData.enabled; fall back to the
-            # top-level key just in case another manager sets it there.
-            enabled = cl.get('enabled', ud.get('enabled', True))
-            c['enabled'] = enabled if enabled is not None else True
-            c['allowed_ips'] = ud.get('allowedIps', '')
-            c['latest_handshake'] = ud.get('latestHandshake', '')
-            c['data_received'] = ud.get('dataReceived', '')
-            c['data_sent'] = ud.get('dataSent', '')
-            c['max_speed'] = ud.get('maxSpeed', 0) or 0
-    return {'connections': conns}
+            awg_protos = [p for p in proto_groups if protocol_base(p) in AWG_PROTOCOLS]
+            awg_manager = None
+            usage_cache = None
+            if awg_protos:
+                awg_manager = get_protocol_manager(ssh, awg_protos[0])
+                prefetch_protos = []
+                seen_containers = set()
+                for proto in awg_protos:
+                    # The prefetch composite only reads awg0.conf; legacy
+                    # instances use wg0.conf and read their table directly.
+                    if protocol_base(proto) == 'awg_legacy':
+                        continue
+                    container = protocol_container_name(proto) or proto
+                    if container in seen_containers:
+                        continue
+                    seen_containers.add(container)
+                    prefetch_protos.append(proto)
+                if prefetch_protos:
+                    try:
+                        awg_manager.prefetch_awg_state(prefetch_protos)
+                    except Exception as e:
+                        logger.warning(
+                            f"Could not prefetch AWG state for server {sid}: {e}")
+                # Usage (handshake/transfer) for the light rows: one composite
+                # `show all` per server instead of one round trip per instance.
+                try:
+                    usage_cache = awg_manager.prefetch_awg_usage(awg_protos)
+                    if usage_cache is None:
+                        # The composite failed internally (SSH/exec/timeout).
+                        # Without this check the rows would keep empty usage
+                        # while live_complete stayed true: a false success.
+                        complete = False
+                except Exception as e:
+                    complete = False
+                    logger.warning(
+                        f"Could not prefetch AWG usage for server {sid}: {e}")
 
+            for proto, items in proto_groups.items():
+                try:
+                    base = protocol_base(proto)
+                    if base in AWG_PROTOCOLS and awg_manager is not None:
+                        basic = awg_manager.get_clients_basic(proto)
+                        basic_by_id = {cl.get('clientId'): cl for cl in basic}
+                        missing = [c.get('client_id') for c in items
+                                   if c.get('client_id') not in basic_by_id]
+                        heavy_by_id = {}
+                        # A non-empty table with a missing linked ID means a
+                        # conf-only/native peer: one heavy fallback for this
+                        # group only. Empty tables (stopped/absent containers)
+                        # never trigger wg show or conn-monitor.
+                        if basic and missing:
+                            try:
+                                heavy = _manager_call(awg_manager, 'get_clients', proto)
+                                heavy_by_id = {cl.get('clientId'): cl for cl in heavy}
+                            except Exception as e:
+                                complete = False
+                                logger.warning(
+                                    f"Could not enrich missing peers on {sid}/{proto}: {e}")
+                        # `show all` was prefetched once per server; the per-peer
+                        # usage is merged into the light row before applying, so
+                        # the key list carries handshake/transfer again.
+                        usage, usage_rc = awg_manager.usage_for(proto, usage_cache)
+                        if usage_rc not in (0, None):
+                            complete = False
+                            logger.warning(
+                                f"AWG usage dump failed for {sid}/{proto} "
+                                f"(exit {usage_rc})")
+                        # A non-zero exit code means the dump is not trustworthy;
+                        # rows keep the empty usage and the UI shows "—".
+                        usable_usage = usage if usage_rc == 0 else None
+                        for c in items:
+                            cid = c.get('client_id')
+                            if cid in basic_by_id:
+                                row = basic_by_id[cid]
+                                show = (usable_usage or {}).get(cid)
+                                if show:
+                                    row = dict(row)
+                                    user_data = dict(row.get('userData') or {})
+                                    user_data.update(show)
+                                    row['userData'] = user_data
+                                apply_fields(c, row, live=bool(show))
+                            elif cid in heavy_by_id:
+                                apply_fields(c, heavy_by_id[cid], live=True)
+                            else:
+                                # Stopped/absent instance or a peer removed since
+                                # the DB snapshot: nothing live to show is not a
+                                # failure, but the usage fields must still exist
+                                # so the UI renders "—" instead of an endless
+                                # skeleton.
+                                c['data_sent'] = ''
+                                c['data_received'] = ''
+                                c['latest_handshake'] = ''
+                    else:
+                        manager = get_protocol_manager(ssh, proto)
+                        clients = _manager_call(manager, 'get_clients', proto)
+                        by_id = {cl.get('clientId'): cl for cl in clients}
+                        for c in items:
+                            cl = by_id.get(c.get('client_id'))
+                            if cl:
+                                apply_fields(c, cl, live=True)
+                            else:
+                                c['data_sent'] = ''
+                                c['data_received'] = ''
+                                c['latest_handshake'] = ''
+                except Exception as e:
+                    complete = False
+                    logger.warning(f"Could not enrich connections from server {sid}/{proto}: {e}")
+                    continue
+        except Exception as e:
+            complete = False
+            logger.warning(f"Could not enrich connections from server {sid}: {e}")
+        finally:
+            if ssh:
+                try:
+                    ssh.disconnect()
+                except Exception:
+                    pass
+    return {'connections': conns, 'live_complete': complete}
 
 # ======================== MY CONNECTIONS API (for user role) ========================
 
