@@ -4,6 +4,21 @@
 {% block page_class %}page page--users{% endblock %}
 
 {% block content %}
+<style>
+    .conn-skeleton-block {
+        background: linear-gradient(90deg, var(--border) 25%, rgba(255, 255, 255, 0.10) 37%, var(--border) 63%);
+        background-size: 400% 100%;
+        animation: connSkeleton 1.2s ease infinite;
+        border-radius: 4px;
+    }
+    @keyframes connSkeleton {
+        0% { background-position: 100% 50%; }
+        100% { background-position: 0 50%; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+        .conn-skeleton-block { animation: none; }
+    }
+</style>
 <section>
     <div class="page-header page-header--with-search">
         <h1 class="section-title page-header__title">
@@ -368,6 +383,9 @@
             <h2 class="modal-title" id="userConnsTitle">{{ _('user_conns_title') }}</h2>
             <button class="modal-close" onclick="closeModal('userConnsModal')">×</button>
         </div>
+        <div id="userConnsLiveStatus" class="client-meta text-muted" hidden></div>
+        <button id="userConnsLiveRetry" class="btn btn-secondary btn-sm" hidden
+                onclick="startUserConnsLive()">{{ _('server_load_retry') }}</button>
         <div id="userConnsList" style="max-height:700px; overflow-y:auto;"></div>
     </div>
 </div>
@@ -1138,7 +1156,7 @@
                 refreshUsersList();
                 const connsModal = document.getElementById('userConnsModal');
                 if (connsModal.classList.contains('active') && currentConnsUserId === currentUserId) {
-                    viewUserConnections(currentConnsUserId, currentConnsUsername);
+                    viewUserConnections(currentConnsUserId, currentConnsUsername, true);
                 }
                 return;
             }
@@ -1197,10 +1215,11 @@
         }
     }
 
-    // var on purpose: #167 declares the same globals; var redeclaration is
-    // legal either merge order, a duplicate let would be a SyntaxError.
-    var currentConnsUserId = null;
-    var currentConnsUsername = '';
+    const userConnsView = {
+        seq: 0, userId: null, rows: [], rendered: false,
+        liveTask: null, liveDirty: false, mutationEpoch: 0,
+        touched: new Map(), observer: null,
+    };
 
     function formatConnDate(iso) {
         if (!iso) return '';
@@ -1209,81 +1228,329 @@
         return d.toLocaleDateString();
     }
 
-    async function viewUserConnections(userId, username) {
+    function connKey(c) {
+        return `${c.server_id}:${c.protocol || 'awg'}:${c.client_id}`;
+    }
+
+    function setLiveStatus(text, isError) {
+        const el = document.getElementById('userConnsLiveStatus');
+        const retry = document.getElementById('userConnsLiveRetry');
+        if (el) {
+            el.textContent = text || '';
+            el.hidden = !text;
+            el.classList.toggle('text-danger', !!isError);
+        }
+        if (retry) retry.hidden = !isError;
+    }
+
+    function userConnRow(enabled) {
+        const knownEnabled = typeof enabled === 'boolean' ? enabled : null;
+        const toggleCls = knownEnabled === false ? 'peer-toggle peer-toggle-off' : 'peer-toggle';
+        const toggleTitle = knownEnabled === null ? _('user_conns_state_unknown')
+            : (knownEnabled ? _('stop_peer_title') : _('start_peer_title'));
+        const toggleDisabled = knownEnabled === null ? ' disabled' : '';
+        const disabledStyle = knownEnabled === false ? 'opacity:0.5;' : '';
+        return { knownEnabled, toggleCls, toggleTitle, toggleDisabled, disabledStyle };
+    }
+
+    // "2 hours, 29 minutes, 55 seconds ago" / "Now" -> compact "2h 29m ago".
+    // Local copy: users.html is a separate page and must not rely on globals
+    // declared in server.html (the uiIcon incident).
+    function parseHandshakeAgo(str) {
+        if (!str) return null;
+        const s = String(str).toLowerCase().trim();
+        if (s.startsWith('now')) return 0;
+        let total = 0, matched = false, m;
+        const mult = { day: 86400, hour: 3600, minute: 60, second: 1 };
+        const re = /(\d+)\s*(day|hour|minute|second)s?/g;
+        while ((m = re.exec(s)) !== null) {
+            matched = true;
+            total += parseInt(m[1], 10) * mult[m[2]];
+        }
+        return matched ? total : null;
+    }
+
+    function formatHandshakeCompact(str) {
+        const sec = parseHandshakeAgo(str);
+        if (sec === null) return str;
+        if (sec < 60) return sec + 's';
+        if (sec < 3600) return Math.floor(sec / 60) + 'm ' + (sec % 60) + 's';
+        if (sec < 86400) return Math.floor(sec / 3600) + 'h ' + Math.floor((sec % 3600) / 60) + 'm';
+        return Math.floor(sec / 86400) + 'd ' + Math.floor((sec % 86400) / 3600) + 'h';
+    }
+
+    function buildConnSkeletons(count) {
+        return Array.from({ length: count || 4 }).map(() => `
+            <div class="client-item" aria-hidden="true">
+                <div class="client-info">
+                    <div class="client-avatar conn-skeleton-block" style="border-radius:50%;"></div>
+                    <div style="flex:1;">
+                        <div class="conn-skeleton-block" style="height:12px;width:45%;margin-bottom:8px;"></div>
+                        <div class="conn-skeleton-block" style="height:10px;width:70%;"></div>
+                    </div>
+                </div>
+            </div>`).join('');
+    }
+
+    function buildUserConnRow(c) {
+        const sid = Number(c.server_id) || 0;
+        const proto = c.protocol || 'awg';
+        const name = c.peer_name || c.name || 'Connection';
+        const state = userConnRow(c.enabled);
+        const ip = typeof c.allowed_ips === 'string' && c.allowed_ips
+            ? c.allowed_ips.split(',')[0].split('/')[0].trim() : '';
+        const maxSpeed = typeof c.max_speed === 'number' && Number.isFinite(c.max_speed)
+            ? c.max_speed : null;
+        const dateStr = formatConnDate(c.created_at);
+        // Использование ключа: пока live-фаза не ответила, поля вообще нет
+        // (DB-ответ live=0 их не содержит) — рисуем skeleton, а не «0».
+        // После live поля есть всегда, в том числе пустые: пустое значение
+        // означает «данных нет» (пир ещё не подключался) и рисуется как «—».
+        const usageKnown = ('data_sent' in c) || ('data_received' in c);
+        const usageHtml = usageKnown
+            ? ((c.data_sent || c.data_received)
+                ? (c.data_sent ? `<span class="traffic-badge traffic-down">↓ ${escapeHtml(c.data_sent)}</span>` : '')
+                  + (c.data_received ? `<span class="traffic-badge traffic-up">↑ ${escapeHtml(c.data_received)}</span>` : '')
+                : `<span class="traffic-badge" title="${_('no_data')}">—</span>`)
+            : `<span class="traffic-badge conn-skeleton-block" aria-hidden="true" style="width:42px;height:12px;">&nbsp;</span>`;
+        const handshakeHtml = ('latest_handshake' in c)
+            ? (c.latest_handshake
+                ? `<span class="traffic-badge" title="${escapeHtml(c.latest_handshake)}">🕒 ${escapeHtml(formatHandshakeCompact(c.latest_handshake))}</span>`
+                : `<span class="traffic-badge" title="${_('no_data')}">—</span>`)
+            : '';
+        const serverLink = `/server/${sid}?protocol=${encodeURIComponent(proto)}&highlight=${encodeURIComponent(c.client_id)}`;
+        return `
+            <div class="client-item" data-conn-id="${escapeHtml(c.id || '')}" data-live-state="${state.knownEnabled === null ? 'unknown' : 'known'}" data-maxspeed="${maxSpeed === null ? '' : maxSpeed}" data-server-id="${sid}" data-protocol="${escapeHtml(proto)}" data-client-id="${escapeHtml(c.client_id)}" data-peer-name="${escapeHtml(name)}">
+                <div class="client-info" style="${state.disabledStyle}">
+                    <div class="client-avatar">${escapeHtml((name[0] || '🔗').toUpperCase())}</div>
+                    <div>
+                        <div class="client-name">${escapeHtml(name)}${ip ? ` <span class="client-ip">${escapeHtml(ip)}</span>` : ''}</div>
+                        <div class="client-meta">
+                            <span>🖥 <a href="${serverLink}" target="_blank" rel="noopener" style="color:var(--primary); text-decoration:underline;">${escapeHtml(c.server_name || '')}</a></span>
+                            <span>${escapeHtml(c.protocol_name || (protocolLabels[sid] || {})[proto] || proto)}</span>
+                            ${dateStr ? `<span>📅 ${dateStr}</span>` : ''}
+                            <span class="traffic-badge traffic-limit" title="${_('max_speed')}">${maxSpeed === null ? '…' : (maxSpeed > 0 ? '🐢 ' + maxSpeed + ' Mbps' : '⚡<span style="font-size:1.25em; line-height:0;">∞</span>')}</span>
+                            ${usageHtml}
+                            ${handshakeHtml}
+                        </div>
+                    </div>
+                </div>
+                <div class="client-actions">
+                    <button class="btn btn-secondary btn-sm btn-icon" onclick="renameUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${_('rename')}">${ICON_PENCIL}</button>
+                    <button class="btn btn-secondary btn-sm btn-icon" onclick="showUserConnectionConfig(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${_('config')}">📄</button>
+                    <button class="btn btn-secondary btn-sm btn-icon ${state.toggleCls}" onclick="toggleUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', ${state.knownEnabled === false ? 'true' : 'false'}, this)" title="${state.toggleTitle}"${state.toggleDisabled}>💡</button>
+                    <button class="btn btn-secondary btn-sm btn-icon" onclick="unlinkUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${_('unlink_key_title').replace('{}', name).replace('{}', currentConnsUsername)}">✂️</button>
+                    <button class="btn btn-danger btn-sm btn-icon" onclick="removeUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${_('delete')}">${ICON_TRASH}</button>
+                </div>
+            </div>`;
+    }
+
+    function renderUserConns(rows) {
+        const listEl = document.getElementById('userConnsList');
+        userConnsView.rows = rows;
+        userConnsView.rendered = true;
+        listEl.removeAttribute('aria-busy');
+        if (!rows.length) {
+            listEl.innerHTML = `<div style="text-align:center;padding:var(--space-lg);color:var(--text-muted);">${_('no_connections')}</div>`;
+            setLiveStatus('');
+            return;
+        }
+        listEl.innerHTML = rows.map(buildUserConnRow).join('');
+        PeerQueue.reapplyRowStates();
+    }
+
+    function findUserConnRow(c) {
+        return Array.from(document.querySelectorAll('#userConnsList .client-item')).find(row =>
+            row.dataset.serverId === String(c.server_id) &&
+            row.dataset.protocol === String(c.protocol || 'awg') &&
+            (row.dataset.connId === String(c.id || '') ||
+             row.dataset.clientId === String(c.client_id)));
+    }
+
+    function dropUserConnRow(serverId, clientId, proto) {
+        const key = `${serverId}:${proto}:${clientId}`;
+        userConnsView.touched.set(key, ++userConnsView.mutationEpoch);
+        const el = findUserConnRow({server_id: serverId, client_id: clientId, protocol: proto});
+        if (el) el.remove();
+        userConnsView.rows = userConnsView.rows.filter(row => connKey(row) !== key);
+        if (!userConnsView.rows.length) renderUserConns([]);
+        PeerQueue.reapplyRowStates();
+    }
+
+    function mergeLiveRow(dbRow, liveRow) {
+        const merged = Object.assign({}, dbRow);
+        ['peer_name', 'enabled', 'allowed_ips', 'max_speed',
+         'data_sent', 'data_received', 'latest_handshake'].forEach(field => {
+            if (field in liveRow) merged[field] = liveRow[field];
+        });
+        return merged;
+    }
+
+    function applyLiveRows(rows, liveEpoch) {
+        const byId = new Map();
+        const byKey = new Map();
+        rows.forEach(row => {
+            byId.set(String(row.id || ''), row);
+            byKey.set(connKey(row), row);
+        });
+        userConnsView.rows.forEach(dbRow => {
+            const key = connKey(dbRow);
+            if ((userConnsView.touched.get(key) || 0) > liveEpoch) return;
+            const live = byId.get(String(dbRow.id || '')) || byKey.get(key);
+            if (!live) return;
+            const merged = mergeLiveRow(dbRow, live);
+            const el = findUserConnRow(dbRow);
+            if (el) el.outerHTML = buildUserConnRow(merged);
+            Object.assign(dbRow, merged);
+        });
+        userConnsView.rows.forEach(row => {
+            // Строка без данных из live-ответа (остановленный/удалённый инстанс
+            // или пропущенная запись) тоже должна выйти из состояния загрузки:
+            // backend уже выставляет пустые usage-поля, а этот второй проход
+            // защищает от ответа, где поле отсутствовало целиком.
+            if (!('data_sent' in row) && !('data_received' in row)) {
+                row.data_sent = '';
+                row.data_received = '';
+                if (!('latest_handshake' in row)) row.latest_handshake = '';
+                const el = findUserConnRow(row);
+                if (el) el.outerHTML = buildUserConnRow(row);
+            }
+            if (row.enabled === undefined) {
+                const el = findUserConnRow(row);
+                if (el) el.querySelectorAll('button[onclick^="toggleUserConnection("]')
+                    .forEach(btn => { btn.disabled = true; btn.title = _('user_conns_state_unknown'); });
+            }
+        });
+        PeerQueue.reapplyRowStates();
+    }
+
+    function startUserConnsLive() {
+        const modal = document.getElementById('userConnsModal');
+        if (!userConnsView.rendered || !userConnsView.rows.length || !userConnsView.userId ||
+            !modal || !modal.classList.contains('active')) return;
+        if (userConnsView.liveTask) {
+            userConnsView.liveDirty = true;
+            return;
+        }
+        const seq = userConnsView.seq;
+        const userId = userConnsView.userId;
+        const liveEpoch = userConnsView.mutationEpoch;
+        setLiveStatus(_('user_conns_live_updating'));
+        const task = (async () => {
+            try {
+                const data = await apiCall(`/api/users/${userId}/connections?live=1`);
+                if (seq !== userConnsView.seq || userId !== userConnsView.userId ||
+                    !modal.classList.contains('active')) return;
+                applyLiveRows(data.connections || [], liveEpoch);
+                if (data.live_complete === false) {
+                    setLiveStatus(_('user_conns_live_failed'), true);
+                } else {
+                    setLiveStatus('');
+                }
+            } catch (err) {
+                if (seq !== userConnsView.seq || userId !== userConnsView.userId ||
+                    !modal.classList.contains('active')) return;
+                if (err && /Session expired/.test(err.message || '')) return;
+                setLiveStatus(_('user_conns_live_failed'), true);
+            } finally {
+                if (userConnsView.liveTask === task) {
+                    userConnsView.liveTask = null;
+                    if (userConnsView.liveDirty && seq === userConnsView.seq &&
+                        modal.classList.contains('active')) {
+                        userConnsView.liveDirty = false;
+                        startUserConnsLive();
+                    }
+                }
+            }
+        })();
+        userConnsView.liveTask = task;
+    }
+
+    function closeUserConnsView() {
+        if (userConnsView.userId === null) return;
+        userConnsView.userId = null;
+        userConnsView.seq++;
+        userConnsView.rows = [];
+        userConnsView.rendered = false;
+        userConnsView.liveTask = null;
+        userConnsView.liveDirty = false;
+        userConnsView.touched.clear();
+        currentConnsUserId = null;
+        currentConnsUsername = '';
+        setLiveStatus('');
+    }
+
+    function observeUserConnsModal() {
+        const modal = document.getElementById('userConnsModal');
+        if (!modal || userConnsView.observer) return;
+        userConnsView.observer = new MutationObserver(() => {
+            if (!modal.classList.contains('active')) closeUserConnsView();
+        });
+        userConnsView.observer.observe(modal, { attributes: true, attributeFilter: ['class'] });
+    }
+
+    async function viewUserConnections(userId, username, forceDb) {
+        observeUserConnsModal();
+        const modal = document.getElementById('userConnsModal');
+        if (!forceDb && modal.classList.contains('active') &&
+            userConnsView.userId === userId && userConnsView.rendered) {
+            currentConnsUsername = username;
+            document.getElementById('userConnsTitle').textContent = `${_('connections')} — ${username}`;
+            startUserConnsLive();
+            return;
+        }
+        const seq = ++userConnsView.seq;
+        userConnsView.userId = userId;
+        userConnsView.rows = [];
+        userConnsView.rendered = false;
+        userConnsView.liveTask = null;
+        userConnsView.liveDirty = false;
+        userConnsView.touched.clear();
+        userConnsView.mutationEpoch++;
         currentConnsUserId = userId;
         currentConnsUsername = username;
         document.getElementById('userConnsTitle').textContent = `${_('connections')} — ${username}`;
         const listEl = document.getElementById('userConnsList');
-        listEl.innerHTML = `<div style="text-align:center;padding:var(--space-lg);color:var(--text-muted);">${_('loading')}</div>`;
+        listEl.innerHTML = buildConnSkeletons(4);
+        listEl.setAttribute('aria-busy', 'true');
+        setLiveStatus('');
         openModal('userConnsModal');
         try {
-            const data = await apiCall(`/api/users/${userId}/connections`);
-            if (!data.connections || data.connections.length === 0) {
-                listEl.innerHTML = `<div style="text-align:center;padding:var(--space-lg);color:var(--text-muted);">${_('no_connections')}</div>`;
-                return;
-            }
-            listEl.innerHTML = '';
-            data.connections.forEach(c => {
-                const sid = Number(c.server_id) || 0;
-                const proto = c.protocol || 'awg';
-                // Show the live peer name from the instance (matched by client
-                // id / IP) — the panel-side record name is just a label.
-                const name = c.peer_name || c.name || 'Connection';
-                const enabled = c.enabled !== false;
-                const ip = (c.allowed_ips || '').split(',')[0].split('/')[0].trim();
-                const maxSpeed = parseFloat(c.max_speed || 0) || 0;
-                const dateStr = formatConnDate(c.created_at);
-                const toggleCls = enabled ? 'peer-toggle' : 'peer-toggle peer-toggle-off';
-                const toggleTitle = enabled ? _('stop_peer_title') : _('start_peer_title');
-                const disabledStyle = enabled ? '' : 'opacity:0.5;';
-                // Deep link: opens the server page on the right instance and
-                // frames this peer's card there.
-                const serverLink = `/server/${sid}?protocol=${encodeURIComponent(proto)}&highlight=${encodeURIComponent(c.client_id)}`;
-                listEl.innerHTML += `
-                    <div class="client-item" data-maxspeed="${maxSpeed}" data-server-id="${sid}" data-protocol="${escapeHtml(proto)}" data-client-id="${escapeHtml(c.client_id)}" data-peer-name="${escapeHtml(name)}">
-                        <div class="client-info" style="${disabledStyle}">
-                            <div class="client-avatar">${escapeHtml((name[0] || '🔗').toUpperCase())}</div>
-                            <div>
-                                <div class="client-name">${escapeHtml(name)}${ip ? ` <span class="client-ip">${escapeHtml(ip)}</span>` : ''}</div>
-                                <div class="client-meta">
-                                    <span>🖥 <a href="${serverLink}" target="_blank" rel="noopener" style="color:var(--primary); text-decoration:underline;">${escapeHtml(c.server_name || '')}</a></span>
-                                    <span>${escapeHtml(c.protocol_name || (protocolLabels[sid] || {})[proto] || proto)}</span>
-                                    ${dateStr ? `<span>📅 ${dateStr}</span>` : ''}
-                                    <span class="traffic-badge traffic-limit" title="${_('max_speed')}">${maxSpeed > 0 ? '🐢 ' + maxSpeed + ' Mbps' : '⚡<span style="font-size:1.25em; line-height:0;">∞</span>'}</span>
-                                    ${c.data_sent ? `<span class="traffic-badge traffic-down">↓ ${escapeHtml(c.data_sent)}</span>` : ''}
-                                    ${c.data_received ? `<span class="traffic-badge traffic-up">↑ ${escapeHtml(c.data_received)}</span>` : ''}
-                                </div>
-                            </div>
-                        </div>
-                        <div class="client-actions">
-                            <button class="btn btn-secondary btn-sm btn-icon" onclick="renameUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${_('rename')}">${ICON_PENCIL}</button>
-                            <button class="btn btn-secondary btn-sm btn-icon" onclick="showUserConnectionConfig(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${_('config')}">📄</button>
-                            <button class="btn btn-secondary btn-sm btn-icon ${toggleCls}" onclick="toggleUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', ${!enabled}, this)" title="${toggleTitle}">💡</button>
-                            <button class="btn btn-secondary btn-sm btn-icon" onclick="unlinkUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}', ${enabled})" title="${escapeHtml(_('unlink_key_title').replace('{}', name).replace('{}', currentConnsUsername))}">✂️</button>
-                            <button class="btn btn-danger btn-sm btn-icon" onclick="removeUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}', ${enabled})" title="${_('delete')}">${ICON_TRASH}</button>
-                        </div>
-                    </div>
-                `;
-            });
-            PeerQueue.reapplyRowStates();
+            const data = await apiCall(`/api/users/${userId}/connections?live=0`);
+            if (seq !== userConnsView.seq || userId !== userConnsView.userId ||
+                !modal.classList.contains('active')) return;
+            const rows = data.connections || [];
+            renderUserConns(rows);
+            if (rows.length && data.live_pending === true) startUserConnsLive();
         } catch (err) {
-            listEl.innerHTML = `<div style="color:#ef4444;padding:var(--space-md);">${_('error')}: ${escapeHtml(err.message)}</div>`;
+            if (seq !== userConnsView.seq || userId !== userConnsView.userId) return;
+            userConnsView.rendered = false;
+            listEl.removeAttribute('aria-busy');
+            if (!(err && /Session expired/.test(err.message || ''))) {
+                listEl.innerHTML = `<div style="color:#ef4444;padding:var(--space-md);">${_('error')}: ${escapeHtml(err.message)}</div>`;
+            }
         }
     }
 
     window.peerQueueOnIdle = function () {
-        if (currentConnsUserId !== null) viewUserConnections(currentConnsUserId, currentConnsUsername);
+        const modal = document.getElementById('userConnsModal');
+        if (currentConnsUserId === null || !userConnsView.rendered ||
+            !modal || !modal.classList.contains('active')) return;
+        startUserConnsLive();
     };
 
-    async function unlinkUserConnection(serverId, clientId, proto, name, enabled) {
+    async function unlinkUserConnection(serverId, clientId, proto, name) {
         if (!confirm(_('unlink_confirm'))) return;
+        const viewerId = currentConnsUserId;
         const payload = {
             server_id: serverId, protocol: proto, client_id: clientId,
         };
         try {
-            await apiCall(`/api/users/${currentConnsUserId}/connections/unlink`, 'POST', payload);
-            showToast(_('conn_unlinked'), 'success');
-            viewUserConnections(currentConnsUserId, currentConnsUsername);
+            await apiCall(`/api/users/${viewerId}/connections/unlink`, 'POST', payload);
+            if (currentConnsUserId === viewerId) {
+                showToast(_('conn_unlinked'), 'success');
+                dropUserConnRow(serverId, clientId, proto);
+            }
         } catch (err) {
             const code = err.payload && err.payload.code;
             if (code === 'peer_active_stop_required' && err.payload.can_stop) {
@@ -1297,13 +1564,32 @@
                 return;
             }
             try {
-                await apiCall(`/api/users/${currentConnsUserId}/connections/unlink`, 'POST', payload);
-                showToast(_('conn_unlinked'), 'success');
-                viewUserConnections(currentConnsUserId, currentConnsUsername);
+                await apiCall(`/api/users/${viewerId}/connections/unlink`, 'POST', payload);
+                if (currentConnsUserId === viewerId) {
+                    showToast(_('conn_unlinked'), 'success');
+                    dropUserConnRow(serverId, clientId, proto);
+                }
             } catch (retryErr) {
                 showToast(`${_('error')}: ` + retryErr.message, 'error');
             }
         }
+    }
+
+    function patchConnectionAfterMutation(serverId, clientId, proto, updates) {
+        const key = `${serverId}:${proto}:${clientId}`;
+        userConnsView.touched.set(key, ++userConnsView.mutationEpoch);
+        if (userConnsView.liveTask) userConnsView.liveDirty = true;
+        const row = userConnsView.rows.find(r =>
+            String(r.server_id) === String(serverId) &&
+            String(r.protocol || 'awg') === String(proto) &&
+            String(r.client_id) === String(clientId));
+        if (!row) return;
+        const merged = Object.assign({}, row, updates);
+        const oldRow = findUserConnRow(row);
+        if (oldRow) oldRow.outerHTML = buildUserConnRow(merged);
+        const index = userConnsView.rows.indexOf(row);
+        if (index >= 0) userConnsView.rows[index] = merged;
+        PeerQueue.reapplyRowStates();
     }
 
     function toggleUserConnection(serverId, clientId, proto, enable, btn) {
@@ -1312,6 +1598,14 @@
             serverId: serverId, protocol: proto, clientId: clientId,
             peerName: row ? row.dataset.peerName : clientId,
             action: enable ? 'enable' : 'disable',
+            onResult: function (result) {
+                const enabled = result && typeof result.enabled === 'boolean'
+                    ? result.enabled : !!enable;
+                patchConnectionAfterMutation(serverId, clientId, proto, { enabled: enabled });
+            },
+            onError: function (err, t) {
+                if (t && t.uncertain) setLiveStatus(_('user_conns_live_failed'), true);
+            },
         });
     }
 
@@ -1319,21 +1613,26 @@
         const newName = prompt(_('rename'), oldName);
         if (!newName || newName.trim() === '' || newName === oldName) return;
         try {
-            await apiCall(`/api/servers/${serverId}/connections/rename`, 'POST', {
+            const result = await apiCall(`/api/servers/${serverId}/connections/rename`, 'POST', {
                 protocol: proto, client_id: clientId, new_name: newName.trim(),
             });
+            patchConnectionAfterMutation(serverId, clientId, proto, {
+                client_id: (result && result.client_id) || clientId,
+                name: (result && result.name) || newName.trim(),
+                peer_name: (result && result.name) || newName.trim(),
+            });
             showToast(_('success'), 'success');
-            viewUserConnections(currentConnsUserId, currentConnsUsername);
         } catch (err) {
             showToast(`${_('error')}: ` + err.message, 'error');
         }
     }
 
-    function removeUserConnection(serverId, clientId, proto, name, enabled) {
+    function removeUserConnection(serverId, clientId, proto, name) {
         if (!confirm(`${_('delete')}: ${name}?`)) return;
         PeerQueue.enqueue({
             serverId: serverId, protocol: proto, clientId: clientId,
             peerName: name, action: 'delete',
+            onResult: function () { dropUserConnRow(serverId, clientId, proto); },
         });
     }
 

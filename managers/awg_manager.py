@@ -2561,6 +2561,89 @@ docker --version
             return bool(self._parse_exit_link_output(entry.get('exit') or ''))
         return bool(self.exit_link_info(protocol_type))
 
+    def prefetch_awg_usage(self, protocol_types):
+        """Dump `show all` for several instances in ONE remote command.
+
+        The user key list is served by the light path (clientsTable only), so it
+        has no handshake/transfer. One `show` per instance would add a round trip
+        per instance; this composite keeps it at a single command per server.
+        The dump is returned to the caller and never stored on the pooled SSH
+        object: two concurrent requests to the same host would overwrite each
+        other's usage. The per-instance exit code is kept, because an empty dump
+        (no peers) is not a failure while a non-zero code is.
+        """
+        entries = []
+        seen = set()
+        for proto in protocol_types or []:
+            container = self._container_name(proto)
+            if not container or container in seen:
+                continue
+            seen.add(container)
+            # Skip a container known to be stopped, but do NOT force a
+            # `docker ps` just for this check: on a legacy-only cold request
+            # prefetch_awg_state is empty and that would add a second command.
+            ps = getattr(self.ssh, '_docker_ps_cache', None)
+            states = ps[1] if ps else None
+            if states is not None and container in states and states[container] != 'running':
+                continue
+            entries.append((proto, container, self._wg_binary(proto)))
+        cache = {'_ts': time.time(), 'usage': {}}
+        if not entries:
+            return cache
+        marker = '@@USAGE_' + uuid.uuid4().hex + '@@'
+        script = []
+        for proto, container, binary in entries:
+            script.append(f'echo "{marker} {proto}"')
+            script.append(f'docker exec {container} {binary} show all 2>/dev/null')
+            script.append('rc=$?')
+            script.append('echo')
+            script.append(f'echo "@@RC@@ {proto} $rc"')
+        out, err, code = self._run_script('\n'.join(script), timeout=60)
+        if code != 0:
+            logger.warning(
+                "prefetch_awg_usage composite command failed (exit %s): %s",
+                code, err)
+            return None
+        # A marker or a payload can arrive without a trailing newline, so split
+        # on the marker anywhere in the stream instead of only at line start.
+        usage = {}
+        current = None
+        buffer = []
+        for piece in re.split(
+                '(' + re.escape(marker) + r'[^\n]*|@@RC@@ [^\n]+)', out or ''):
+            if piece.startswith(marker):
+                if current is not None:
+                    usage[current]['out'] = '\n'.join(buffer)
+                current = piece[len(marker):].strip()
+                usage[current] = {'out': '', 'rc': None}
+                buffer = []
+            elif piece.startswith('@@RC@@ ') and current is not None:
+                parts = piece.split()
+                if len(parts) == 3 and parts[1] == current:
+                    try:
+                        usage[current]['rc'] = int(parts[2])
+                    except ValueError:
+                        usage[current]['rc'] = None
+            elif current is not None:
+                buffer.append(piece)
+        if current is not None:
+            usage[current]['out'] = '\n'.join(buffer)
+        cache['usage'] = usage
+        return cache
+
+    def usage_for(self, protocol_type, cache=None):
+        """Return (parsed show data, exit code) from a usage dump.
+
+        `cache` is the value returned by `prefetch_awg_usage` for THIS request;
+        looking it up on the SSH object would mix concurrent requests.
+        `None` for the data means the prefetch did not run for this instance;
+        `rc == 0` with empty data means "no peers", not a failure.
+        """
+        entry = ((cache or {}).get('usage') or {}).get(protocol_type)
+        if entry is None:
+            return None, None
+        return self._parse_wg_show(entry.get('out') or ''), entry.get('rc')
+
     def _run_script(self, script, timeout=30):
         """Композитный скрипт на удалённом хосте.
 
@@ -4868,6 +4951,25 @@ done < "$BW"
                                       self._wg_binary(protocol_type),
                                       self._interface_name(protocol_type, path))
 
+    def get_clients_basic(self, protocol_type):
+        """Cheap clientsTable projection for ownership/key lists.
+
+        Reads only clientsTable (normally from a prefetch batch) and fills the
+        display-only allowedIps when legacy rows lack it. It deliberately does
+        not run wg show or connection monitoring. Returned rows still contain
+        private key/psk fields, so callers must project only an allow-list.
+        """
+        clients_table = self._get_clients_table(protocol_type)
+        for client in clients_table:
+            ud = client.setdefault('userData', {})
+            if ud.get('allowedIps'):
+                continue
+            ip4 = ud.get('clientIp') or ''
+            ip6 = ud.get('clientIpv6') or ''
+            if ip4:
+                ud['allowedIps'] = f'{ip4}/32' + (f', {ip6}/128' if ip6 else '')
+        return clients_table
+
     def get_clients(self, protocol_type):
         """Display data with cache fallbacks; accounting uses get_traffic_snapshot."""
         clients_table = self._get_clients_table(protocol_type)
@@ -5199,21 +5301,12 @@ done < "$BW"
             show_cmd='awg show 2>/dev/null || wg show 2>/dev/null',
             host_key=getattr(self.ssh, 'host', '') or '',
         )
-    def _wg_show(self, protocol_type):
-        """Run 'wg show all' and parse output."""
-        container_name = self._container_name(protocol_type)
-        wg_bin = self._wg_binary(protocol_type)
-
-        out, err, code = self.ssh.run_sudo_command(
-            f"docker exec -i {container_name} bash -c '{wg_bin} show all'"
-        )
-        if code != 0 or not out.strip():
-            return {}
-
+    def _parse_wg_show(self, out):
+        """Parse `wg/awg show all` output into {public_key: fields}."""
         result = {}
         current_peer = None
 
-        for line in out.split('\n'):
+        for line in (out or '').split('\n'):
             line = line.strip()
             if line.startswith('peer:'):
                 current_peer = line.split(':', 1)[1].strip()
@@ -5239,6 +5332,18 @@ done < "$BW"
                     result[current_peer]['endpoint'] = '' if value in ('', '(none)') else value
 
         return result
+
+    def _wg_show(self, protocol_type):
+        """Run 'wg show all' and parse output."""
+        container_name = self._container_name(protocol_type)
+        wg_bin = self._wg_binary(protocol_type)
+
+        out, err, code = self.ssh.run_sudo_command(
+            f"docker exec -i {container_name} bash -c '{wg_bin} show all'"
+        )
+        if code != 0 or not out.strip():
+            return {}
+        return self._parse_wg_show(out)
 
     def peer_is_active(self, protocol_type, client_id):
         """Read the live interface, not the clientsTable enabled cache."""
