@@ -1002,16 +1002,37 @@ class SmartRouteService:
             if not isinstance(host, dict):
                 host = {}
 
+            cached_prefix = self._cached_prefix_list(uid)
+            if (cached_prefix is not None and cached_prefix[1] is not None
+                    and 0 < cached_prefix[1] < SMARTR_MIN_PREFIXES):
+                list_error, list_count = cached_prefix
+                logger.warning(
+                    "smartroute: reconcile of %s skipped - prefix list is not "
+                    "usable (v4=%s error=%s)", label, list_count, list_error or 'none')
+                report.append({'server': label, 'protocol': '-',
+                               'skipped': 'prefix-list',
+                               'prefixes_v4': list_count, 'error': list_error})
+                continue
+
             if not host_error:
                 prefix_status = (host.get('status')
                                  if isinstance(host.get('status'), dict) else host)
+                # Консервативная проверка: пропускаем только хост, который сам
+                # прислал счётчик в легаси-поле prefixes_v4, и только когда он
+                # заведомо мал. Пустой/неизвестный счёт (включая хосты без этого
+                # поля — сейчас это норма для агрегатора) не доказательство
+                # сломанной базы, поэтому такой хост не пропускается и self-heal
+                # для него работает как прежде.
+                raw_count = prefix_status.get('prefixes_v4')
+                list_error = host.get('error')
                 try:
-                    list_error = host.get('error')
-                    list_count = int(prefix_status.get('prefixes_v4') or 0)
+                    list_count = int(raw_count)
+                    countable = True
                 except (TypeError, ValueError):
-                    list_error, list_count = 'invalid prefix count', 0
-                self._remember_prefix_list(uid, list_error, list_count)
-                if list_count < SMARTR_MIN_PREFIXES:
+                    list_count, countable = 0, False
+                self._remember_prefix_list(uid, list_error,
+                                           list_count if countable else None)
+                if countable and 0 < list_count < SMARTR_MIN_PREFIXES:
                     logger.warning(
                         "smartroute: reconcile of %s skipped - prefix list is not "
                         "usable (v4=%s error=%s)", label, list_count, list_error or 'none')
@@ -1019,7 +1040,6 @@ class SmartRouteService:
                                    'skipped': 'prefix-list',
                                    'prefixes_v4': list_count, 'error': list_error})
                     continue
-
 
             expected, expected_known = self._known_count(host, 'merged_v4')
             expected_exit, expected_exit_known = self._known_count(host, 'forced_exit_v4')
