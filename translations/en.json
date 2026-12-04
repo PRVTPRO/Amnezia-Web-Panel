@@ -1931,5 +1931,6 @@
   "worker_setup_intro": "Choose whether to install Worker over SSH or connect to an existing Worker.",
   "worker_mode_label": "Worker setup mode",
   "worker_install_mode": "Install via SSH",
-  "worker_connect_mode": "Connect existing"
+  "worker_connect_mode": "Connect existing",
+  "dns_via_exit_disabled_for_smart_route": "Smart Route split owns the client DNS; DNS via the exit was turned off."
 }

@@ -1931,5 +1931,6 @@
   "worker_setup_intro": "选择通过 SSH 安装 Worker，或连接到已有的 Worker。",
   "worker_mode_label": "Worker 设置模式",
   "worker_install_mode": "通过 SSH 安装",
-  "worker_connect_mode": "连接已有 Worker"
+  "worker_connect_mode": "连接已有 Worker",
+  "dns_via_exit_disabled_for_smart_route": "Smart Route 分流负责客户端 DNS；经出口的 DNS 已关闭。"
 }
