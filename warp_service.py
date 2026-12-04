@@ -895,25 +895,29 @@ def config_warp_managed(config):
                for rule in (config.get('routing') or {}).get('rules') or [])
 
 
-def _warp_route_position(config, rules):
-    """Where the panel's rules go: past the rules that stay in charge.
+def _warp_rules_ahead(config, rules, carried):
+    """(the rules that stay ahead of the panel's, the rest), each in order.
 
-    The rule for the API and the block rules that open the list keep working;
-    the first rule that could send client traffic anywhere else is where the
-    tunnel takes over.
+    The rule for the API is one: the core has to stay manageable. So is
+    every block rule that can touch an inbound the tunnel carries, wherever
+    in the list it was written: a block is the one thing of the operator's
+    routing the tunnel must not carry traffic past, and one written below a
+    rule of any other kind was never reached for client traffic. Everything
+    else is left where it is, for the tunnel to bypass.
     """
     blocked = set(WARP_BLOCK_TAGS)
     blocked.update(outbound.get('tag') for outbound in config.get('outbounds') or []
                    if outbound.get('protocol') == 'blackhole')
-    position = 0
+    ahead, rest = [], []
     for rule in rules:
         tags = rule.get('inboundTag') or []
-        if rule.get('outboundTag') in blocked or (
-                tags and all(tag == 'api' for tag in tags)):
-            position += 1
+        if (tags and all(tag == 'api' for tag in tags)) or (
+                rule.get('outboundTag') in blocked
+                and (not tags or carried & set(tags))):
+            ahead.append(rule)
         else:
-            break
-    return position
+            rest.append(rule)
+    return ahead, rest
 
 
 def apply_warp_binding(config, outbound, probe_port=WARP_PROBE_PORT):
@@ -922,9 +926,10 @@ def apply_warp_binding(config, outbound, probe_port=WARP_PROBE_PORT):
     ``outbound`` goes first, which makes it the core's default: whatever no
     rule claims leaves through the tunnel. A rule per inbound tag pins that
     down as well, so a configuration whose first outbound is not the one its
-    traffic takes is covered too. The block rules that open the list stay
-    ahead of the tunnel; every other rule is bypassed for client traffic,
-    which is what keeps a linked instance from ever egressing directly.
+    traffic takes is covered too. Every block rule that can touch a carried
+    inbound is moved ahead of the tunnel, and stays there once the tunnel
+    is taken out; every other rule is bypassed for client traffic, which is
+    what keeps a linked instance from ever egressing directly.
 
     A proxy on loopback, reachable only inside the container, lets the
     panel send one request through the live tunnel. Idempotent.
@@ -950,9 +955,8 @@ def apply_warp_binding(config, outbound, probe_port=WARP_PROBE_PORT):
     if carried:
         mine.append({'type': 'field', 'inboundTag': carried,
                      'outboundTag': WARP_OUTBOUND_TAG})
-    position = _warp_route_position(config, rules)
-    rules[position:position] = mine
-    config.setdefault('routing', {})['rules'] = rules
+    ahead, rest = _warp_rules_ahead(config, rules, set(carried))
+    config.setdefault('routing', {})['rules'] = ahead + mine + rest
     return config
 
 

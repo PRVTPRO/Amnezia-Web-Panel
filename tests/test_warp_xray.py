@@ -467,9 +467,8 @@ class WarpBindingTests(unittest.TestCase):
         ws.apply_warp_binding(config, OUTBOUND)
         tags = [rule.get('outboundTag') or 'balancer' for rule in config['routing']['rules']]
         self.assertEqual(tags, ['api', 'warp-out', 'warp-out', 'balancer'])
-        # A block rule further down does not pull the tunnel past the rule
-        # that precedes it: only the block rules that open the list stay
-        # in charge.
+        # A block rule further down comes ahead of the tunnel with the rest
+        # of them: below, it was never reached for client traffic.
         config = plain_config()
         config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
         config['routing']['rules'] += [
@@ -479,7 +478,48 @@ class WarpBindingTests(unittest.TestCase):
         ]
         ws.apply_warp_binding(config, OUTBOUND)
         tags = [rule.get('outboundTag') for rule in config['routing']['rules']]
-        self.assertEqual(tags, ['api', 'warp-out', 'warp-out', 'direct', 'block'])
+        self.assertEqual(tags, ['api', 'block', 'warp-out', 'warp-out', 'direct'])
+
+    def test_every_block_rule_stays_ahead_of_the_tunnel_wherever_it_was_written(self):
+        # Only the block rules that opened the list used to stay in charge.
+        # A block written below a rule of any other kind, or one for some of
+        # the inbounds only, was bypassed for client traffic just the same.
+        config = plain_config()
+        config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
+        config['inbounds'].append({'port': 8444, 'protocol': 'vless', 'tag': 'other'})
+        config['routing']['rules'] += [
+            {'type': 'field', 'inboundTag': ['proxy'], 'domain': ['geosite:category-ads'],
+             'outboundTag': 'block'},
+            {'type': 'field', 'inboundTag': ['proxy'], 'ip': ['geoip:private'],
+             'outboundTag': 'direct'},
+            {'type': 'field', 'inboundTag': ['proxy', 'other'], 'network': 'udp',
+             'port': '443', 'outboundTag': 'block'},
+            {'type': 'field', 'ip': ['geoip:cn'], 'outboundTag': 'direct'},
+            {'type': 'field', 'network': 'tcp,udp', 'port': '25', 'outboundTag': 'block'},
+            {'type': 'field', 'inboundTag': ['other'], 'ip': ['geoip:private'],
+             'outboundTag': 'direct'},
+        ]
+        before = copy.deepcopy(config)
+        once = ws.apply_warp_binding(copy.deepcopy(config), OUTBOUND)
+        rules = once['routing']['rules']
+        self.assertEqual([rule.get('outboundTag') for rule in rules],
+                         ['api', 'block', 'block', 'block', 'warp-out', 'warp-out',
+                          'direct', 'direct', 'direct'])
+        # in the order they were written, each whole
+        self.assertEqual([rules[i] for i in (1, 2, 3)],
+                         [before['routing']['rules'][i] for i in (1, 3, 5)])
+        self.assertEqual([rules[i] for i in (6, 7, 8)],
+                         [before['routing']['rules'][i] for i in (2, 4, 6)])
+        # both inbounds are carried, the probe goes first
+        self.assertEqual(rules[4]['inboundTag'], ['warp-probe'])
+        self.assertEqual(rules[5]['inboundTag'], ['proxy', 'other'])
+        # binding what is bound moves nothing again
+        self.assertEqual(ws.apply_warp_binding(copy.deepcopy(once), OUTBOUND), once)
+        # Taken out, the operator's rules keep the order the tunnel left them
+        # in: a block stays ahead of the rest.
+        ws.remove_warp_binding(once)
+        self.assertEqual([rule.get('outboundTag') for rule in once['routing']['rules']],
+                         ['api', 'block', 'block', 'block', 'direct', 'direct', 'direct'])
 
     def test_binding_is_idempotent_and_leaves_no_trace_when_removed(self):
         config = plain_config()
