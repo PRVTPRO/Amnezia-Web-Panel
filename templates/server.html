@@ -11187,8 +11187,12 @@
                 closeEditor();
                 const confirmedId = (result && result.client_id) || t.clientId;
                 const confirmedName = (result && result.name) || t.newName;
-                const confirmedSpeed = result && typeof result.max_speed === 'number'
-                    ? result.max_speed : (t.maxSpeed >= 0 ? t.maxSpeed : undefined);
+                // A speed_warning means the requested limit was not applied:
+                // keep the row's previous value instead of showing a lie.
+                const speedApplied = !(result && result.speed_warning);
+                const confirmedSpeed = !speedApplied ? undefined
+                    : (result && typeof result.max_speed === 'number'
+                        ? result.max_speed : (t.maxSpeed >= 0 ? t.maxSpeed : undefined));
                 // Confirmed values land in the store and row immediately; the
                 // poll is fenced by the mutation epoch until this callback ends.
                 patchPeerRow(t.clientId, t.protocol, {
