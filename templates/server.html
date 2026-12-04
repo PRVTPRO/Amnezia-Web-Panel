@@ -189,15 +189,17 @@
     .ssh-trust-dot.is-danger { background: var(--danger); animation: sshTrustPulse .9s infinite; }
     .ssh-trust-dot.is-ok { background: var(--success); }
     @keyframes sshTrustPulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(1.35); } }
-    /* AmneziaWG plugin updates: the green dot is the only thing that pulses,
-       and only while an update is actually available. */
+    /* AmneziaWG plugin updates: the dot mirrors its neighbours — green when
+       everything is up to date, red while an update is actually available.
+       Only the red dot pulses. */
     .awg-plugin-btn { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; }
     .awg-plugin-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); flex: 0 0 auto; }
-    .awg-plugin-btn.is-update { border-color: var(--success-border); background: var(--success-bg); color: var(--success); }
-    .awg-plugin-btn.is-update .awg-plugin-dot { background: var(--success); animation: awgPluginPulse 1.6s infinite; }
+    .awg-plugin-btn.is-ok .awg-plugin-dot { background: var(--success); }
+    .awg-plugin-btn.is-update { border-color: var(--danger-border); background: var(--danger-bg); color: var(--danger); }
+    .awg-plugin-btn.is-update .awg-plugin-dot { background: var(--danger); animation: awgPluginPulse 1.6s infinite; }
     @keyframes awgPluginPulse {
-        0%, 100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, .55); }
-        50% { box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); }
+        0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, .55); }
+        50% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0); }
     }
     @media (prefers-reduced-motion: reduce) {
         .awg-plugin-btn.is-update .awg-plugin-dot { animation: none; }
@@ -460,9 +462,9 @@
     .srv-header .srv-status-btn.is-warn .cheburcheck-dot { background: var(--warning, #d29922); }
     .srv-header .srv-status-btn.is-ok .cheburcheck-dot { background: var(--success, #3fb950); }
     .srv-header .srv-status-btn.is-update {
-        background: var(--success-bg);
-        border-color: var(--success-border);
-        color: var(--success);
+        background: var(--danger-bg);
+        border-color: var(--danger-border);
+        color: var(--danger);
     }
     .srv-header .srv-status-btn.is-urgent {
         background: var(--warning-bg);
@@ -1430,13 +1432,14 @@
         const text = document.getElementById('awgPluginBtnText');
         if (!btn || !text) return;
         btn.removeAttribute('aria-busy');
-        btn.classList.remove('is-update');
+        btn.classList.remove('is-update', 'is-ok');
         btn.dataset.state = state;
         const labels = awgPluginLabel();
         if (state === 'update') {
             btn.classList.add('is-update');
             text.textContent = labels.update;
         } else if (state === 'ok') {
+            btn.classList.add('is-ok');
             text.textContent = labels.ok;
         } else {
             text.textContent = labels.button;
@@ -12630,7 +12633,14 @@
             // (dozens of SSH commands each): the page is already filled in
             // when they land.
             ProbeQueue.background('ip', 90, () => loadIpStatus(), 25000);
-            if (!pluginCacheFresh()) {
+            if (pluginCacheFresh()) {
+                // The probe is skipped, but the cached answer must still paint
+                // the badge. Otherwise a reload within the 12-hour window
+                // leaves the button in its loading state with a grey dot
+                // forever, even though the plugins are up to date.
+                const cached = readAwgPluginCache();
+                if (cached && cached.data) applyAwgPluginStatus(cached.data);
+            } else {
                 ProbeQueue.background('plugin', 95, () => loadAwgPluginStatus(), 30000);
             }
         });
