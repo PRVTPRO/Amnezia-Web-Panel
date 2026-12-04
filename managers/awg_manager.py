@@ -9,6 +9,7 @@ Replicates the logic from:
 """
 
 import json
+import math
 import os
 import secrets
 import struct
@@ -4430,8 +4431,12 @@ x_warp_up() {
                 f"(truncated read or corrupt file)")
         raise RuntimeError(f"clientsTable in {container_name} has an unsupported JSON type")
 
-    def _save_clients_table(self, protocol_type, clients_table):
-        """Save the clients table to the server."""
+    def _save_clients_table(self, protocol_type, clients_table, apply_bw_limits=True):
+        """Save the clients table to the server.
+
+        apply_bw_limits=False persists metadata and invalidates caches but
+        leaves tc/bwlimits untouched (used for a pure rename).
+        """
         container_name = self._container_name(protocol_type)
         clients_table_path = self._clients_table_path()
         try:
@@ -4441,6 +4446,9 @@ x_warp_up() {
             with _awg_batch_lock_of(self.ssh):
                 if getattr(self.ssh, '_awg_batch', None) is not None:
                     self.ssh._awg_batch = None
+
+        if not apply_bw_limits:
+            return None
 
         # Keep per-peer bandwidth limits in sync (best effort)
         try:
@@ -4487,11 +4495,16 @@ while read -r ip4 ip6 mbps; do
 done < "$BW"
 """
 
-    def _apply_bw_limits(self, protocol_type, clients_table):
-        """Write the flat bwlimits file into the container and apply via tc."""
-        container_name = self._container_name(protocol_type)
+    @staticmethod
+    def _canonical_bwlimit_lines(clients_table):
+        """Канонические строки bwlimits для clientsTable.
+
+        Извлечение полностью совпадает с _apply_bw_limits: userData.maxSpeed > 0,
+        clientIp, clientIpv6 или '-', скорость через %g. Сортировка делает
+        результат независимым от порядка пиров, чтобы сравнивать два состояния.
+        """
         lines = []
-        for client in clients_table:
+        for client in clients_table or []:
             ud = client.get('userData', {}) or {}
             try:
                 mbps = float(ud.get('maxSpeed') or 0)
@@ -4504,28 +4517,47 @@ done < "$BW"
             if not ip4:
                 continue
             lines.append(f"{ip4} {ip6} {mbps:g}")
-        content = "\n".join(lines) + ("\n" if lines else "")
-        self.ssh.upload_file(content, "/tmp/_amnz_bwlimits")
-        _, err, code = self.ssh.run_sudo_command(
-            f"docker cp /tmp/_amnz_bwlimits {container_name}:{self._bwlimits_path()}"
-        )
-        self.ssh.run_command("rm -f /tmp/_amnz_bwlimits")
-        if code != 0:
-            raise RuntimeError(f"Failed to save bandwidth limits: {err}")
-        if self.check_container_running(protocol_type):
-            body = self._tc_apply_body(self._bwlimits_path(), self._resolve_config_path(protocol_type))
-            self.ssh.upload_file(body, "/tmp/_amnz_tc.sh")
-            _, err, code = self.ssh.run_sudo_command(
-                f"docker cp /tmp/_amnz_tc.sh {container_name}:/tmp/_amnz_tc.sh && "
-                f"docker exec {container_name} bash /tmp/_amnz_tc.sh",
-                timeout=60
-            )
-            self.ssh.run_command("rm -f /tmp/_amnz_tc.sh")
-            if code != 0:
-                raise RuntimeError(f"Failed to apply bandwidth limits: {err}")
-        else:
-            raise RuntimeError('Bandwidth limits deferred: container is not running')
+        return tuple(sorted(lines))
 
+    def _apply_bw_limits(self, protocol_type, clients_table):
+        """Write the flat bwlimits file into the container and apply via tc."""
+        container_name = self._container_name(protocol_type)
+        lines = self._canonical_bwlimit_lines(clients_table)
+        content = "\n".join(lines) + ("\n" if lines else "")
+        # Per-invocation staging names on the host: concurrent applies must not
+        # clobber each other's host-side files. Inside the container writes are
+        # serialized by _serialized_table_write, so a fixed script path is safe
+        # and avoids leaving one stale temp script per invocation.
+        token = secrets.token_hex(8)
+        bw_tmp = f"/tmp/_amnz_bwlimits.{token}"
+        tc_tmp = f"/tmp/_amnz_tc.sh.{token}"
+        container_tc = "/tmp/_amnz_tc.sh"
+        self.ssh.upload_file(content, bw_tmp)
+        try:
+            _, err, code = self.ssh.run_sudo_command(
+                f"docker cp {bw_tmp} {container_name}:{self._bwlimits_path()}"
+            )
+            if code != 0:
+                raise RuntimeError(f"Failed to save bandwidth limits: {err}")
+            if self.check_container_running(protocol_type):
+                body = self._tc_apply_body(self._bwlimits_path(), self._resolve_config_path(protocol_type))
+                self.ssh.upload_file(body, tc_tmp)
+                _, err, code = self.ssh.run_sudo_command(
+                    f"docker cp {tc_tmp} {container_name}:{container_tc} && "
+                    f"docker exec {container_name} bash {container_tc}",
+                    timeout=60
+                )
+                if code != 0:
+                    raise RuntimeError(f"Failed to apply bandwidth limits: {err}")
+            else:
+                raise RuntimeError('Bandwidth limits deferred: container is not running')
+        finally:
+            # Best effort only: cleanup must never replace the primary error.
+            for path in (bw_tmp, tc_tmp):
+                try:
+                    self.ssh.run_command(f"rm -f {path}")
+                except Exception:
+                    pass
     @_serialized_table_write
     def set_speed_limit(self, protocol_type, client_id, max_speed):
         """Set per-peer bandwidth limit in Mbit/s (0 = unlimited).
@@ -5585,6 +5617,9 @@ PersistentKeepalive = 25
         config_path = self._resolve_config_path(protocol_type)
         iface = self._interface_name(protocol_type, config_path)
         clients_table = self._get_clients_table(protocol_type)
+        # Snapshot before mutations: an unchanged limit set does not
+        # deserve a tc rebuild.
+        limits_before = self._canonical_bwlimit_lines(clients_table)
         table_changed = False
 
         if enable:
@@ -5764,7 +5799,10 @@ PersistentKeepalive = 25
                 table_changed = True
                 break
         if table_changed:
-            self._save_clients_table(protocol_type, clients_table)
+            limits_after = self._canonical_bwlimit_lines(clients_table)
+            self._save_clients_table(
+                protocol_type, clients_table,
+                apply_bw_limits=limits_after != limits_before)
 
     @_serialized_table_write
     def remove_client(self, protocol_type, client_id):
@@ -5819,8 +5857,12 @@ PersistentKeepalive = 25
 
         # Update clients table
         clients_table = self._get_clients_table(protocol_type)
+        limits_before = self._canonical_bwlimit_lines(clients_table)
         clients_table = [c for c in clients_table if c.get('clientId') != client_id]
-        self._save_clients_table(protocol_type, clients_table)
+        limits_after = self._canonical_bwlimit_lines(clients_table)
+        self._save_clients_table(
+            protocol_type, clients_table,
+            apply_bw_limits=limits_after != limits_before)
 
         return True
 
@@ -6215,10 +6257,13 @@ PersistentKeepalive = 25
         return {'status': 'success'}
 
     @_serialized_table_write
-    def rename_client(self, protocol_type, client_id, new_name):
-        """Rename a client. The name lives only in the clientsTable
-        (userData.clientName); keys, IPs and the WireGuard config itself
-        are untouched, so existing configs keep working."""
+    def rename_client(self, protocol_type, client_id, new_name, max_speed=None):
+        """Rename a client, optionally updating its speed in the same write.
+
+        The name lives only in the clientsTable (userData.clientName); keys,
+        IPs and the WireGuard config itself are untouched. tc/bwlimits are
+        re-applied only when the stored speed actually changes.
+        """
         clients_table = self._get_clients_table(protocol_type)
         client = next((c for c in clients_table if c.get('clientId') == client_id), None)
         if client is None:
@@ -6236,11 +6281,44 @@ PersistentKeepalive = 25
                 }
             }
             clients_table.append(client)
-        else:
-            client.setdefault('userData', {})['clientName'] = new_name
-        self._save_clients_table(protocol_type, clients_table)
-        return {'status': 'success', 'name': new_name}
+        ud = client.setdefault('userData', {})
+        ud['clientName'] = new_name
 
+        try:
+            current_speed = round(float(ud.get('maxSpeed') or 0), 1)
+        except (TypeError, ValueError):
+            current_speed = 0.0
+        speed_changed = False
+        if max_speed is not None:
+            try:
+                requested = float(max_speed)
+            except (TypeError, ValueError):
+                raise RuntimeError('max_speed must be finite, 0..1000000 Mbit/s, in steps of 0.1')
+            if (not math.isfinite(requested) or not 0 <= requested <= 1000000
+                    or round(requested, 1) != requested):
+                raise RuntimeError('max_speed must be finite, 0..1000000 Mbit/s, in steps of 0.1')
+            normalized = round(requested, 1)
+            speed_changed = normalized != current_speed
+            if speed_changed:
+                if normalized == 0:
+                    ud.pop('maxSpeed', None)
+                else:
+                    ud['maxSpeed'] = normalized
+            current_speed = normalized
+
+        warning = self._save_clients_table(
+            protocol_type, clients_table, apply_bw_limits=speed_changed)
+        result = {
+            'status': 'partial' if warning else 'success',
+            'name': new_name,
+            'max_speed': current_speed,
+            'limits_applied': False,
+        }
+        if warning:
+            result['speed_warning'] = warning
+        elif speed_changed:
+            result['limits_applied'] = True
+        return result
     def get_server_status(self, protocol_type):
         """Get detailed status of the AWG server."""
         container_name = self._container_name(protocol_type)

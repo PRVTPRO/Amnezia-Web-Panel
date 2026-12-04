@@ -147,7 +147,7 @@ class ClientsTableReadTests(unittest.TestCase):
         mgr._batch_entry = Mock(return_value={'clients': '[]', 'config': ''})
         persisted = copy.deepcopy(TABLE)
         mgr._parse_peers_from_config = Mock(return_value={'synthetic-a': {}})
-        mgr._save_clients_table = Mock(side_effect=lambda _, table: persisted.__setitem__(slice(None), table))
+        mgr._save_clients_table = Mock(side_effect=lambda _, table, **__kw: persisted.__setitem__(slice(None), table))
         rename(mgr, 'awg')
         self.assertEqual(len(persisted), 2)
         self.assertEqual(persisted[0]['userData']['clientPrivateKey'], 'synthetic-private-a')

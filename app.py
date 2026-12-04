@@ -15418,6 +15418,9 @@ async def api_rename_connection(request: Request, server_id: int, req: RenameCon
             return JSONResponse({'error': 'New name is required'}, status_code=400)
         if not req.client_id:
             return JSONResponse({'error': 'Client ID is required'}, status_code=400)
+        if req.protocol not in (server.get('protocols') or {}):
+            return JSONResponse({'error': 'Protocol not installed'}, status_code=404)
+        awg_rename = protocol_base(req.protocol) in AWG_PROTOCOLS
         connection_ids = {
             conn['id'] for conn in data.get('user_connections', [])
             if conn.get('id') and conn.get('client_id') == req.client_id
@@ -15429,6 +15432,13 @@ async def api_rename_connection(request: Request, server_id: int, req: RenameCon
             try:
                 ssh.connect()
                 manager = get_protocol_manager(ssh, req.protocol)
+                if awg_rename and req.max_speed >= 0:
+                    # One serialized table write handles name and speed; a
+                    # second set_speed_limit would race this rename.
+                    result = _manager_call(manager, 'rename_client', req.protocol,
+                                           req.client_id, new_name,
+                                           max_speed=req.max_speed) or {}
+                    return result, result.get('speed_warning')
                 result = _manager_call(manager, 'rename_client', req.protocol, req.client_id, new_name) or {}
                 speed_warning = None
                 if req.max_speed >= 0 and hasattr(manager, 'set_speed_limit'):
@@ -15457,9 +15467,21 @@ async def api_rename_connection(request: Request, server_id: int, req: RenameCon
                     changed = True
             if changed:
                 save_data(current)
-        resp = {'status': 'success', 'name': stored_name, 'client_id': new_client_id}
+        resp = {
+            'status': ('partial' if result.get('status') == 'partial' or speed_warning else 'success'),
+            'name': stored_name,
+            'client_id': new_client_id,
+        }
+        if 'limits_applied' in result:
+            resp['limits_applied'] = bool(result['limits_applied'])
+        elif req.max_speed >= 0 and not awg_rename:
+            resp['limits_applied'] = not bool(speed_warning)
         if speed_warning:
             resp['speed_warning'] = speed_warning
+        if 'max_speed' in result:
+            resp['max_speed'] = result['max_speed']
+        elif req.max_speed >= 0 and not awg_rename and not speed_warning:
+            resp['max_speed'] = req.max_speed
         return resp
     except Exception as e:
         logger.exception("Error renaming connection")
