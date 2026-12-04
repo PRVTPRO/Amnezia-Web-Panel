@@ -1933,5 +1933,6 @@
   "worker_install_mode": "通过 SSH 安装",
   "worker_connect_mode": "连接已有 Worker",
   "peer_queue_error_uncertain": "结果未知——操作可能已生效，请稍后重试。",
-  "peer_queue_state_uncertain": "状态不确定"
+  "peer_queue_state_uncertain": "状态不确定",
+  "owner_change_cancelled": "连接已重命名，所有者未更改。"
 }

@@ -252,7 +252,7 @@
     function enqueue(task) {
         const t = Object.assign({
             serverId: 0, protocol: 'awg', clientId: '', peerName: '', action: 'enable',
-            newName: '', maxSpeed: null, uncertain: false,
+            newName: '', maxSpeed: -1, uncertain: false,
         }, task);
         t.serverId = Number(t.serverId) || 0;
         t.clientId = String(t.clientId || '');

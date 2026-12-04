@@ -373,7 +373,8 @@ SUBSCRIPTION_KEYS = {
 # `close` просят крестики модалок. В каталоге ключа не было, поэтому
 # aria-label/title показывали сырое слово вместо перевода.
 CLOSE_KEYS = {'close'}
-PEER_QUEUE_KEYS = {'peer_queue_error_uncertain', 'peer_queue_state_uncertain'}
+PEER_QUEUE_KEYS = {'peer_queue_error_uncertain', 'peer_queue_state_uncertain',
+                  'owner_change_cancelled'}
 
 # Server IPv4 policy (egress SNAT + ingress binding) in the IP settings modal.
 IPV4_POLICY_KEYS = {

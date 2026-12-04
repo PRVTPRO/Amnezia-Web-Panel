@@ -1933,5 +1933,6 @@
   "worker_install_mode": "Установка по SSH",
   "worker_connect_mode": "Подключение к существующему",
   "peer_queue_error_uncertain": "Исход операции неизвестен — возможно, она была применена. Повторите позже.",
-  "peer_queue_state_uncertain": "Неизвестно"
+  "peer_queue_state_uncertain": "Неизвестно",
+  "owner_change_cancelled": "Соединение переименовано, владелец не изменён."
 }

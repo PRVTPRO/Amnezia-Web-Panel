@@ -11250,7 +11250,9 @@
                     }
                 }
                 let toast;
-                if (ownerError) {
+                if (ownerBlocked) {
+                    toast = [_('owner_change_cancelled'), 'error'];
+                } else if (ownerError) {
                     toast = [peerActionErrorText(ownerError), 'error'];
                 } else if (result && result.speed_warning) {
                     toast = [ _('error') + ': ' + result.speed_warning, 'error' ];
@@ -11394,6 +11396,7 @@
             },
         });
         if (queued) markPeerMutation();
+        else showToast(_('peer_queue_state_failed'), 'error');
     }
 
     // No peerQueueOnIdle full reload here: every confirmed mutation patches

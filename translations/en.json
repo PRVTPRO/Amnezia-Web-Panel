@@ -1933,5 +1933,6 @@
   "worker_install_mode": "Install via SSH",
   "worker_connect_mode": "Connect existing",
   "peer_queue_error_uncertain": "Outcome unknown — the operation may have been applied. Try again later.",
-  "peer_queue_state_uncertain": "Uncertain"
+  "peer_queue_state_uncertain": "Uncertain",
+  "owner_change_cancelled": "Connection renamed; the owner was not changed."
 }
