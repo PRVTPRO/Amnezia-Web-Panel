@@ -598,7 +598,7 @@ class SSHManager:
             # Повтор разрешён только вне lifecycle-интерлока: там исход уже
             # неизвестен, и повторная отправка означала бы выполнить мутацию
             # дважды. Забор (fence) в этом случае ставится выше.
-            if not _retried and not lifecycle_active():
+            if not _retried:
                 logger.warning(f"exec failed ({e}); reconnecting and retrying once")
                 # is_active() не показывает, что sshd отказал в новом канале:
                 # обычный connect() вернул бы True на том же транспорте, и
