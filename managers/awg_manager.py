@@ -2584,8 +2584,17 @@ docker --version
             # prefetch_awg_state is empty and that would add a second command.
             ps = getattr(self.ssh, '_docker_ps_cache', None)
             states = ps[1] if ps else None
-            if states is not None and container in states and states[container] != 'running':
-                continue
+            if states is not None and container in states:
+                if states[container] != 'running':
+                    continue
+            else:
+                # No shared docker ps snapshot (for example a legacy-only
+                # request, where prefetch_awg_state skips the instance): ask
+                # for the state directly. A stopped container makes `show all`
+                # fail, which used to mark the whole light answer incomplete.
+                state = self._snapshot_state(container)
+                if state and not state[1]:
+                    continue
             entries.append((proto, container, self._wg_binary(proto)))
         cache = {'_ts': time.time(), 'usage': {}}
         if not entries:

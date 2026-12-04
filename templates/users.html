@@ -1594,7 +1594,7 @@
 
     function toggleUserConnection(serverId, clientId, proto, enable, btn) {
         const row = btn && btn.closest('.client-item');
-        PeerQueue.enqueue({
+        const queued = PeerQueue.enqueue({
             serverId: serverId, protocol: proto, clientId: clientId,
             peerName: row ? row.dataset.peerName : clientId,
             action: enable ? 'enable' : 'disable',
@@ -1607,6 +1607,7 @@
                 if (t && t.uncertain) setLiveStatus(_('user_conns_live_failed'), true);
             },
         });
+        if (!queued) showToast(_('peer_queue_state_failed'), 'error');
     }
 
     async function renameUserConnection(serverId, clientId, proto, oldName) {
@@ -1629,11 +1630,12 @@
 
     function removeUserConnection(serverId, clientId, proto, name) {
         if (!confirm(`${_('delete')}: ${name}?`)) return;
-        PeerQueue.enqueue({
+        const queued = PeerQueue.enqueue({
             serverId: serverId, protocol: proto, clientId: clientId,
             peerName: name, action: 'delete',
             onResult: function () { dropUserConnRow(serverId, clientId, proto); },
         });
+        if (!queued) showToast(_('peer_queue_state_failed'), 'error');
     }
 
     // Config tabs
