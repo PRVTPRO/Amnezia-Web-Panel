@@ -112,10 +112,11 @@ class WarpImportApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 409, response.text)
         self.assertEqual(response.json()['code'], 'srv_warp_source_not_found')
 
-    def test_import_rejects_non_awg_source_protocol(self):
+    def test_import_rejects_unsupported_source_protocol(self):
+        # wireguard is a real protocol the WARP consumer set does not include.
         response = self.post({'server_uid': 'target-uid',
                               'source_server_uid': 'source-uid',
-                              'source_protocol': 'xray',
+                              'source_protocol': 'wireguard',
                               'accept_tos': True})
         self.assertEqual(response.status_code, 409, response.text)
         self.assertEqual(response.json()['code'],

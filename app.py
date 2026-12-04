@@ -103,6 +103,7 @@ from smartroute_service import SmartRouteError, SmartRouteService, split_instanc
 from warp_service import (
     INSTANCE_STATES,
     SKIP_SAVE,
+    ST_ERROR,
     STATE_VERSION_MARKER,
     SrvWarpError,
     WarpStateStore,
@@ -3133,6 +3134,9 @@ warp_runtime = WarpRuntime(
     awg_manager_factory=lambda ssh: AWGManager(ssh),
     state_store=warp_state_store,
     job_end=_warp_job_end,
+    # An AmneziaWG manager serves every AmneziaWG instance of a server; an
+    # Xray manager serves the one it was made for.
+    xray_manager_factory=lambda ssh, protocol: XrayManager(ssh, protocol),
 )
 
 
@@ -7691,9 +7695,18 @@ async def api_rkn_scans_clear(request: Request, server_id: int, server_uid: str 
 # is queued as one in-memory job per server uid. State lives in the dedicated
 # .srv_warp_state.json store, never in a data.json snapshot.
 
-def _warp_awg_protocols(server):
+# Everything the WARP contour may link to WARP: AmneziaWG instances, whose
+# container runs warp0, and Xray instances, whose core carries the tunnel as
+# an outbound (issue #398).
+WARP_CONSUMER_BASES = ('awg', 'awg2', 'awg3', 'xray')
+
+
+def _warp_consumer_protocols(server):
+    """Instances of this server that may be linked to WARP: AmneziaWG ones,
+    whose container runs warp0, and Xray ones, whose core carries the tunnel
+    as an outbound."""
     return [proto for proto in (server.get('protocols') or {})
-            if protocol_base(proto) in ('awg', 'awg2', 'awg3')]
+            if protocol_base(proto) in WARP_CONSUMER_BASES]
 
 
 def _warp_linked_instances(server, state):
@@ -7705,11 +7718,11 @@ def _warp_linked_instances(server, state):
     """
     uid = server.get('uid') or ''
     linked = []
-    protocols = set(_warp_awg_protocols(server))
+    protocols = set(_warp_consumer_protocols(server))
     protocols.update(((state.get('servers') or {}).get(str(uid), {})
                       .get('protocols') or {}).keys())
     for proto in protocols:
-        if protocol_base(proto) not in ('awg', 'awg2', 'awg3'):
+        if protocol_base(proto) not in WARP_CONSUMER_BASES:
             continue
         if warp_link(proto_record(state, uid, proto)):
             linked.append(proto)
@@ -7719,14 +7732,14 @@ def _warp_linked_instances(server, state):
 def _warp_named_protocol(req, server=None, required=False):
     protocol = (req.protocol or '').strip()
     if not protocol and server is not None:
-        candidates = _warp_awg_protocols(server)
+        candidates = _warp_consumer_protocols(server)
         protocol = candidates[0] if candidates else ''
     if not protocol:
         if required:
             protocol = 'awg'
         else:
             return None
-    if protocol_base(protocol) not in ('awg', 'awg2', 'awg3'):
+    if protocol_base(protocol) not in WARP_CONSUMER_BASES:
         raise SrvWarpError('srv_warp_protocol_unsupported', 409)
     return protocol
 
@@ -7738,10 +7751,10 @@ def _warp_registers(server, state, uid):
 
 def _warp_status_payload(server, state):
     uid = server.get('uid') or ''
-    protocols = list(_warp_awg_protocols(server))
+    protocols = list(_warp_consumer_protocols(server))
     server_state = (state.get('servers') or {}).get(str(uid)) or {}
     for proto in (server_state.get('protocols') or {}):
-        if proto not in protocols and protocol_base(proto) in ('awg', 'awg2', 'awg3'):
+        if proto not in protocols and protocol_base(proto) in WARP_CONSUMER_BASES:
             protocols.append(proto)
 
     registers = _warp_registers(server, state, uid)
@@ -7762,6 +7775,12 @@ def _warp_status_payload(server, state):
         instance_state = classify_instance_state(
             installed=installed, link_active=bool(link),
             rate_limited=rate_limited, handshake_age=handshake_age)
+        # An Xray instance whose configuration egresses through the tunnel
+        # with no working identity behind it: cut off, and nothing else
+        # in this projection says so.
+        needs_rebind = bool(warp_record.get('needs_rebind'))
+        if needs_rebind:
+            instance_state = ST_ERROR
         client_mtu = warp_ctx_for(state, uid, proto)['client_mtu']
         if client_mtu:
             budgets.append(int(client_mtu))
@@ -7776,6 +7795,10 @@ def _warp_status_payload(server, state):
             'dataplane_ok': bool((link or {}).get('dataplane_ok')),
             'quarantine': bool(warp_record.get('quarantine')),
             'state_stale': bool((link or {}).get('stale')),
+            'needs_rebind': needs_rebind,
+            # The address Cloudflare saw the tunnel come from, as of the
+            # last proof; '' when the link was never probed.
+            'egress_ip': (link or {}).get('egress_ip') or '',
             # Repair runs as a background task, so its outcome is only
             # observable here: without this field a failed repair left no
             # trace anywhere the panel could show.
@@ -7819,7 +7842,7 @@ async def _warp_require_tos(server, accept):
 
 def _warp_install_guard(server, uid, protocol):
     state = warp_state_store.load()
-    protocols = [protocol] if protocol else _warp_awg_protocols(server)
+    protocols = [protocol] if protocol else _warp_consumer_protocols(server)
     if not protocol:
         # Status also lists instances that live in the warp store but are gone
         # from data.json (a registered instance could be deleted as a protocol
@@ -7828,7 +7851,7 @@ def _warp_install_guard(server, uid, protocol):
         # leftover record.
         stored = ((state.get('servers') or {}).get(str(uid)) or {}).get('protocols') or {}
         for proto in stored:
-            if protocol_base(proto) in ('awg', 'awg2', 'awg3') and proto not in protocols:
+            if protocol_base(proto) in WARP_CONSUMER_BASES and proto not in protocols:
                 protocols.append(proto)
     for proto in protocols:
         record = proto_record(state, uid, proto)
@@ -7836,20 +7859,57 @@ def _warp_install_guard(server, uid, protocol):
             raise SrvWarpError('srv_warp_registered_unlink_first', 409)
 
 
-def _drop_warp_instance_state(uid, protocol):
-    """Forget the warp record of an instance that was just deleted.
+def _forget_xray_identity(ssh, protocol):
+    """Remove the WARP identity an Xray instance kept beside its
+    configuration, on the host and inside its container. Best-effort: the
+    instance is gone either way."""
+    try:
+        from managers.xray_manager import XrayManager
+        XrayManager(ssh, protocol).warp_forget_identity()
+    except Exception:
+        logger.exception("Failed to remove the WARP identity of %s", protocol)
+
+
+def _warp_note_restored(server, protocol):
+    """Record that a restored Xray instance egresses through a tunnel it has
+    no identity for. Never fails the restore."""
+    try:
+        def note(state):
+            record = proto_record(state, server.get('uid'), protocol)
+            record['warp']['needs_rebind'] = True
+            record['warp']['registered'] = False
+            record['warp']['repair_state'] = {
+                'state': 'error',
+                'last_error': 'srv_warp_needs_rebind',
+                'queue_reason': None,
+            }
+            record['warp_link'] = None
+
+        warp_state_store.mutate(note)
+    except Exception:
+        logger.exception("Failed to note the restored WARP outbound of %s", protocol)
+
+
+def _drop_warp_instance_state(uid, protocol, ssh=None):
+    """Forget the warp record of an instance that was just deleted, and the
+    identity an Xray instance kept beside its configuration.
 
     A leftover record made the WARP card show a phantom "installed" instance
     forever: the status projection merges store-only protocols, while
     ``_targets()`` and uninstall only walk ``server['protocols']``.
     """
-    if not uid or protocol_base(protocol) not in ('awg', 'awg2', 'awg3'):
+    if not uid or protocol_base(protocol) not in WARP_CONSUMER_BASES:
         return
     uid = str(uid)
+    if protocol_base(protocol) == 'xray' and ssh is not None:
+        _forget_xray_identity(ssh, protocol)
 
     def drop(state):
         record = (state.get('servers') or {}).get(uid) or {}
         protocols = record.get('protocols') or {}
+        if protocol not in protocols:
+            # Nothing to forget must not create the state file either.
+            return SKIP_SAVE
         protocols.pop(protocol, None)
 
     try:
@@ -8063,8 +8123,7 @@ async def api_srv_warp_import(request: Request, server_id: int,
             raise SrvWarpError('srv_warp_source_not_found', 409)
         protocol = _warp_named_protocol(req, server=server, required=False)
         source_protocol = (req.source_protocol or '').strip() or None
-        if source_protocol and protocol_base(source_protocol) not in (
-                'awg', 'awg2', 'awg3'):
+        if source_protocol and protocol_base(source_protocol) not in WARP_CONSUMER_BASES:
             raise SrvWarpError('srv_warp_protocol_unsupported', 409)
         await _warp_require_tos(server, bool(req.accept_tos))
         _warp_install_guard(server, uid, protocol)
@@ -12827,12 +12886,13 @@ async def api_uninstall_protocol(request: Request, server_id: int, req: Protocol
                         and c.get('protocol') == req.protocol)
             ]
             save_data(data)
-        ssh.disconnect()
         # The instance is gone, so its warp record must go too. Without this
         # the card kept showing it as installed and a host-level install was
         # allowed to register a second account beside the leftover record.
+        # An Xray instance's identity goes with it, out of its config directory.
         if req.protocol not in (server.get('protocols') or {}):
-            _drop_warp_instance_state(server.get('uid'), req.protocol)
+            _drop_warp_instance_state(server.get('uid'), req.protocol, ssh=ssh)
+        ssh.disconnect()
         if base == 'exit':
             detached = await exit_link_svc.detach_entries_for_exit(server.get('uid'), 'exit_uninstalled')
             return {'status': 'success', 'detached': detached}
@@ -13070,6 +13130,12 @@ async def api_protocol_backup_restore(request: Request, server_id: int, req: Bac
             return JSONResponse({'error': result.get('message', 'Failed to restore backup')}, status_code=500)
         ssh.disconnect()
         ssh = None
+        if result.get('warp_outbound'):
+            # The archive carries the tunnel's outbound with a key that
+            # belongs to nobody and never the identity itself (see
+            # BackupManager): the restored Xray instance is cut off until it
+            # is bound again, and the card has to say so.
+            _warp_note_restored(server, req.protocol)
         # The archive owns the files an exit link lives in, so the restored
         # container and data.json can now disagree. Never fails the restore.
         try:
@@ -14389,8 +14455,12 @@ def api_server_config_save(request: Request, server_id: int, req: ServerConfigSa
         server = data['servers'][server_id]
         if server_uid is not None and server.get('uid') != server_uid:
             return JSONResponse({'error': 'Server identity changed; refresh the inventory'}, status_code=409)
-        if srv_warp_ctx(server, req.protocol).get('active'):
-            # MTU/DNS come from the warp budget while the link is active.
+        # An AmneziaWG instance linked to WARP has its MTU and DNS owned by
+        # the warp budget. An Xray instance keeps its editor: the tunnel is an
+        # outbound of the very configuration being edited, and it is put back
+        # below when an edit dropped it.
+        warp_linked = srv_warp_ctx(server, req.protocol).get('active')
+        if warp_linked and protocol_base(req.protocol) != 'xray':
             raise SrvWarpError('srv_warp_settings_locked', 409)
         base = protocol_base(req.protocol)
         from peer_accounting import _protocol_scope
@@ -14478,8 +14548,10 @@ def api_server_config_save(request: Request, server_id: int, req: ServerConfigSa
         if not protected and any(info.get('exit_link') for key, info in current['servers'][server_id].get('protocols', {}).items()
                                  if _protocol_scope(key) == scope):
             return JSONResponse({'error': 'Exit link changed; refresh the configuration'}, status_code=409)
-        if srv_warp_ctx(current['servers'][server_id], req.protocol).get('active'):
-            # A warp link created while SSH was connecting owns MTU/DNS too.
+        # A warp link created while SSH was connecting owns MTU/DNS too.
+        warp_linked = srv_warp_ctx(
+            current['servers'][server_id], req.protocol).get('active')
+        if warp_linked and protocol_base(req.protocol) != 'xray':
             raise SrvWarpError('srv_warp_settings_locked', 409)
         if protected:
             mgr = get_protocol_manager(ssh, req.protocol)
@@ -14536,6 +14608,12 @@ def api_server_config_save(request: Request, server_id: int, req: ServerConfigSa
                 data_json = _json.loads(req.config)
             except Exception as e:
                 return JSONResponse({'error': f'Invalid JSON format: {str(e)}'}, status_code=400)
+            if warp_linked and isinstance(data_json, dict):
+                # The tunnel is part of this configuration. An edit that
+                # dropped it, an older configuration pasted back for one,
+                # would have put client traffic on the server's own address
+                # while the card still said WARP.
+                mgr.warp_keep_bound(data_json)
             mgr._save_server_json(data_json)
             if protected and owned_rows:
                 # The recreation restarted the core with zeroed counters:

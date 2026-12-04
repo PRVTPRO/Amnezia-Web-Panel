@@ -1,4 +1,5 @@
 import json
+import copy
 import os
 import random
 import uuid
@@ -11,6 +12,8 @@ import threading
 from datetime import datetime
 import urllib.parse
 from managers import docker_image_cleanup
+
+import warp_service as ws
 
 from managers.awg_manager import AWGManager
 
@@ -205,6 +208,10 @@ class XrayManager:
         self.instance = self._instance_index(self.protocol)
         self.container_name = self._container_name(self.protocol)
         self.image_name = self._image_name(self.protocol)
+        # The client id of the WARP identity, and whether Cloudflare has
+        # been asked for it (see warp_client_id).
+        self._client_id = ''
+        self._client_id_asked = False
 
     def _instance_index(self, protocol):
         parts = str(protocol or '').split('__', 1)
@@ -1869,3 +1876,467 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         client.setdefault('userData', {})['clientName'] = new_name
         self._save_clients_table(clients_table)
         return {'status': 'success', 'name': new_name}
+
+    # ----- Cloudflare WARP egress (issue #398, v1) ---------------------------
+    #
+    # The identity lives beside server.json, in <config dir>/warp: the same
+    # account.toml and warp0.conf an AmneziaWG instance keeps, so a profile
+    # registered for one can serve the other. This contour adds client_id to
+    # it, for a device that gets through only with the bytes of its
+    # registration; every other sends zeros, as any WireGuard device does
+    # (see warp_client_id). The tunnel is the core's own WireGuard outbound,
+    # and warp_service says what "bound" makes of a configuration. Nothing
+    # here puts the private key on a command line.
+
+    # Seconds the one request of the live probe may take: the tunnel answers
+    # or it does not.
+    WARP_PROBE_CURL = 12
+    # The identity proof asks a core that has just started: as many attempts
+    # as a fresh identity reasonably gets to complete its first handshake,
+    # each bounded, so a dead one is refuted in under a minute and a half.
+    WARP_PROBE_TRIES = 8
+    WARP_PROBE_ATTEMPT = 6
+
+    def warp_dir(self):
+        return '%s/warp' % self._config_dir()
+
+    def _in_container(self, script, timeout=60):
+        """Run a shell snippet inside the instance container as root."""
+        command = 'docker exec %s sh -c %s' % (
+            shlex.quote(self.container_name), shlex.quote(str(script)))
+        return self.ssh.run_sudo_command(command, timeout=timeout)
+
+    def _identity_file(self, name, quiet=False):
+        """One identity file, '' when it cannot be read.
+
+        Inside the container first: that is where the registration wrote it,
+        and a container that keeps its own copy of the configuration, or a
+        panel user allowed nothing but docker, has no other way to it. Then
+        the host directory, which is there when the container is stopped.
+        A file the container has not got is not looked for on the host: the
+        directory is one and the same, mounted or copied whole. Only the
+        file name reaches the command line; the content comes back over the
+        SSH channel, and nothing of it reaches the log. ``quiet`` for a file
+        that may well be absent: nothing is logged then.
+        """
+        path = shlex.quote('%s/%s' % (self.warp_dir(), name))
+        inside = 'docker exec %s cat %s' % (shlex.quote(self.container_name), path)
+        refused = []
+        for command in (inside, 'cat %s' % path):
+            out, err, code = self.ssh.run_sudo_command(command)
+            if code == 0 and (out or '').strip():
+                return out.strip()
+            # What a refused read leaves: the reason names the file and who
+            # refused it, and is all the log may say about it.
+            refused.append(((err or '').strip()
+                            or ('empty' if code == 0 else 'exit %s' % code))[:120])
+            if 'No such file' in (err or ''):
+                break
+        if not quiet:
+            logger.warning('warp identity of %s: %s cannot be read: %s',
+                           self.protocol, name, '; '.join(refused))
+        return ''
+
+    def warp_identity(self):
+        """(account.toml, warp0.conf) kept for this instance; '' for a file
+        that cannot be read."""
+        return self._identity_file('account.toml'), self._identity_file('warp0.conf')
+
+    def warp_has_identity(self):
+        """True when both credential files can be read."""
+        return all(self._identity_file(name)
+                   for name in ('account.toml', 'warp0.conf'))
+
+    def warp_forget_identity(self):
+        """Remove the identity of this instance: on the host, and inside the
+        container for one that keeps its own copy. One of the two is enough;
+        neither is an error."""
+        target = shlex.quote(self.warp_dir())
+        _, err, host = self.ssh.run_sudo_command('rm -rf %s' % target)
+        # The container refuses for one that is stopped or gone, and then
+        # the directory on the host above is all there was to remove.
+        _, cerr, inner = self.ssh.run_sudo_command(
+            'docker exec %s rm -rf %s' % (shlex.quote(self.container_name), target))
+        if host != 0 and inner != 0:
+            raise RuntimeError('Could not remove the WARP identity: '
+                               + (err or cerr or '').strip()[:200])
+
+    # The client id of the registration, kept in a file of the identity
+    # directory: the device, its client id, and -- once zeros were refused
+    # for the device and the id's bytes carried -- the word ``required``. It
+    # is what the device sends from then on; without that word it sends
+    # zeros, as any WireGuard device does (see warp_service.warp_reserved).
+    #
+    # ``ask`` answers from the file, or from Cloudflare for a device whose id
+    # is not there yet: inside the container, where account.toml is and where
+    # the registration talked to Cloudflare from, with the request wgcf
+    # itself makes to read a device back, headers and TLS 1.2 included, since
+    # the API answers a client it does not recognise with a 403. The token
+    # stays in the container: it goes from the file into the request and
+    # nowhere else, and what comes back is deleted once the one field has
+    # been taken from it. What is kept is kept under the device id it belongs
+    # to, so a client id left by an earlier account is never sent for a new
+    # one. ``required`` and ``zeros`` say which of the two the device sends.
+    _WARP_CLIENT_ID = r'''umask 077
+dir=__DIR__
+tok="$(sed -n "s/^access_token *= *['\"]\([^'\"]*\)['\"].*/\1/p" "$dir/account.toml" 2>/dev/null | head -n 1)"
+id="$(sed -n "s/^device_id *= *['\"]\([^'\"]*\)['\"].*/\1/p" "$dir/account.toml" 2>/dev/null | head -n 1)"
+client=""
+if [ -s "$dir/client_id" ] && [ "$(head -n 1 "$dir/client_id" 2>/dev/null)" = "$id" ]; then
+  client="$(sed -n 2p "$dir/client_id")"
+fi
+if [ "__MODE__" != ask ]; then
+  if [ -z "$client" ]; then echo "no client id is kept for this account"; exit 0; fi
+  printf '%s\n%s\n' "$id" "$client" > "$dir/client_id.new"
+  if [ "__MODE__" = required ]; then echo required >> "$dir/client_id.new"; fi
+  mv -f "$dir/client_id.new" "$dir/client_id"
+  echo "device=$id"
+  echo "client_id=$client"
+  exit 0
+fi
+if [ -n "$client" ]; then echo "device=$id"; echo "client_id=$client"; exit 0; fi
+if [ -z "$tok" ] || [ -z "$id" ]; then echo "account.toml has no token or no device id"; exit 0; fi
+status="$(curl -s -m 20 --http1.1 --tlsv1.2 --tls-max 1.2 -o /tmp/.warp-device.json -w '%{http_code}' -H "Authorization: Bearer $tok" -H 'User-Agent: okhttp/3.12.1' -H 'CF-Client-Version: a-6.3-1922' "https://api.cloudflareclient.com/v0a1922/reg/$id" 2>/dev/null)"
+client="$(grep -o '"client_id": *"[^"]*"' /tmp/.warp-device.json 2>/dev/null | head -n 1 | cut -d'"' -f4)"
+rm -f /tmp/.warp-device.json
+if [ -z "$client" ]; then echo "Cloudflare told no client id (http ${status:-000})"; exit 0; fi
+printf '%s\n%s\n' "$id" "$client" > "$dir/client_id"
+echo "device=$id"
+echo "client_id=$client"
+'''
+
+    def _client_id_run(self, mode):
+        """Run the client id script in ``mode``; the client id it names, ''
+        when it names none. What the script says then carries the reason --
+        the status Cloudflare answered with, or a file that is not the
+        account's -- and never the token the request went with."""
+        script = (self._WARP_CLIENT_ID
+                  .replace('__DIR__', shlex.quote(self.warp_dir()))
+                  .replace('__MODE__', mode))
+        out, err, code = self._in_container(script, timeout=60)
+        device = re.search(r'(?m)^device=(\S+)[ \t]*$', out or '')
+        found = re.search(r'(?m)^client_id=(\S+)[ \t]*$', out or '')
+        if not (device and found):
+            logger.warning('warp identity of %s: %s: %s', self.protocol,
+                           'the client id did not change' if mode != 'ask'
+                           else 'no client id',
+                           self._probe_detail(out, err, code))
+            return ''
+        return found.group(1)
+
+    def _known_client_id(self, account):
+        """The client id whose bytes the device sends, '' when it sends
+        zeros: what is kept with ``account``, under the device id of that
+        account and no other, and only with the word that says zeros were
+        refused. No request to Cloudflare."""
+        kept = (self._identity_file('client_id', quiet=True) or '').split()
+        device = self._device_id(account)
+        # Three words: the device, its client id, ``required``.
+        if len(kept) != 3 or kept[2] != 'required' \
+                or not device or kept[0] != device:
+            return ''
+        return kept[1]
+
+    @staticmethod
+    def _device_id(account):
+        match = re.search(r"(?m)^\s*device_id\s*=\s*['\"]([0-9A-Fa-f-]{36})['\"]",
+                          account or '')
+        return match.group(1) if match else ''
+
+    def warp_client_id(self):
+        """The client id Cloudflare registered this device with; '' when it
+        is not known.
+
+        Kept with the identity, and asked of Cloudflare once per manager
+        when it is not there: an identity registered before the panel began
+        to write it down, or by wgcf alone, has none, and Cloudflare still
+        tells it to whoever holds the account's token. Only a proof that
+        zeros were refused asks: the answer costs a request to Cloudflare,
+        and neither the status nor a tunnel that zeros carry needs it.
+        """
+        if not self._client_id_asked:
+            self._client_id_asked = True
+            self._client_id = self._client_id_run('ask')
+        return self._client_id
+
+    def warp_sends(self, required):
+        """Say what the device sends from now on: the bytes of its
+        registration, when ``required`` is true, or zeros. True when the
+        file could say so; it cannot for a device whose client id is not
+        kept."""
+        return bool(self._client_id_run('required' if required else 'zeros'))
+
+    def warp_outbound(self):
+        """The core's WireGuard outbound for the identity kept here."""
+        account, profile = self.warp_identity()
+        try:
+            return ws.warp_outbound(profile, account,
+                                    self._known_client_id(account))
+        except ws.SrvWarpError:
+            # Which half is missing is all the log may say: never the files.
+            logger.warning('warp identity of %s is unusable: account.toml %s, '
+                           'warp0.conf %s', self.protocol,
+                           'read' if account else 'missing',
+                           'read' if profile else 'missing')
+            raise
+
+    def warp_bound(self):
+        """Whether the live configuration egresses through the tunnel."""
+        return ws.config_warp_bound(self._get_server_json() or {})
+
+    def warp_stale(self):
+        """(bound, stale): whether the live configuration egresses through
+        the tunnel, and whether its outbound no longer is the identity on
+        disk, as after a restore from backup or a new registration."""
+        live = [item for item in (self._get_server_json() or {}).get('outbounds') or []
+                if ws.is_warp_outbound(item)]
+        if not live:
+            return False, False
+        try:
+            return True, live[0] != self.warp_outbound()
+        except ws.SrvWarpError:
+            # No readable identity behind a bound configuration: the tunnel
+            # cannot work until the instance is bound again.
+            return True, True
+
+    def _live_config(self):
+        config = self._get_server_json()
+        if not config:
+            raise RuntimeError('Xray live config is unavailable')
+        return config
+
+    def warp_bind(self):
+        """Egress through the tunnel from now on.
+
+        The configuration is proven with the core, installed and the restart
+        watched before this returns (see _write_server_json); a core that
+        does not come back gets the previous one restored.
+        """
+        config = self._live_config()
+        ws.apply_warp_binding(config, self.warp_outbound())
+        self._write_server_json(config, restart=True)
+
+    def warp_unbind(self):
+        """Egress directly again. False when nothing was bound."""
+        config = self._live_config()
+        if not ws.remove_warp_binding(config):
+            return False
+        self._write_server_json(config, restart=True)
+        return True
+
+    def warp_keep_bound(self, config):
+        """A configuration on its way to the file while the instance is
+        linked: the outbound, probe and rules go back in, whatever an editor
+        did to them. Otherwise a pasted older configuration would drop the
+        tunnel and put client traffic back on the server's own address.
+        """
+        ws.apply_warp_binding(config, self.warp_outbound())
+
+    def warp_probe(self, timeout=None):
+        """Whether the live core's tunnel carries traffic.
+
+        One request through the loopback proxy, answered by Cloudflare's
+        trace: ``warp=on`` only when it arrived through WARP. ``ok`` is False
+        for every other answer, including none at all.
+        """
+        wait = int(timeout or self.WARP_PROBE_CURL)
+        out, err, code = self._in_container(
+            'curl -s -m %d -x http://127.0.0.1:%d %s'
+            % (wait, ws.WARP_PROBE_PORT, ws.WARP_PROBE_URL),
+            timeout=wait + 15)
+        through, ip = ws.warp_probe_verdict(out)
+        return {'ok': through, 'ip': ip, 'detail': self._probe_detail(out, err, code)}
+
+    @staticmethod
+    def _probe_detail(text, err='', code=0):
+        """Why a probe said no, in a form that is safe to log: what came back
+        without the address the request arrived from, its end first."""
+        text = (text or err or '').strip()
+        if not text:
+            return 'no answer (curl exit %s)' % code
+        return '; '.join(line for line in text.splitlines()
+                         if not line.startswith('ip='))[-300:]
+
+    def live_config(self):
+        """A copy of the live configuration, as it is now."""
+        return copy.deepcopy(self._live_config())
+
+    def warp_restore(self, config):
+        """Put ``config`` back as the live configuration. False when it is
+        the live one already, so that a rollback costs no restart."""
+        if self._live_config() == config:
+            return False
+        self._write_server_json(copy.deepcopy(config), restart=True)
+        return True
+
+    # A throwaway container from the instance's own image runs a core with
+    # that one outbound and nothing else; one request goes through its
+    # tunnel; the container is gone. It runs on the instance's own network
+    # stack, where the live core runs: what a proof finds there is what the
+    # live core will find. The first server answered "no handshake" from a
+    # container on the default bridge, while a tunnel of the instance's own
+    # worked on that host. The core logs at debug level, since a WireGuard
+    # handshake that is not answered says nothing at any other; the lines
+    # of its worker routines are left out of the detail. The configuration
+    # arrives on a quoted heredoc of a script that ``run_sudo_script``
+    # uploads over SFTP. The key never reaches a command line, and the log
+    # never carries a key: the core does not print one.
+    WARP_PROOF_LOG_LINES = 30
+    WARP_PROOF_DETAIL_CHARS = 1000
+    # The stamp before every line of the core's log: some 27 characters
+    # each, which the lines that say something need more.
+    _LOG_STAMP = re.compile(r'^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d+ ')
+
+    _WARP_IDENTITY_PROBE = """docker run --rm -i --network container:__CONTAINER__ --entrypoint="" __IMAGE__ sh -c '
+umask 077
+cat > /tmp/.warp-probe.json
+/usr/bin/xray run -c /tmp/.warp-probe.json -format json >/tmp/.warp-probe.log 2>&1 &
+core=$!
+i=0
+code=0
+while [ "$i" -lt __TRIES__ ]; do
+  curl -s -m __CURL__ -x http://127.0.0.1:__PORT__ __URL__ > /tmp/.warp-trace 2>/dev/null && break
+  code=$?
+  sleep 1
+  i=$((i+1))
+done
+echo __WARP_TRACE__
+cat /tmp/.warp-trace 2>/dev/null
+echo __WARP_FACTS__
+echo "curl=$code"
+echo "core=$(kill -0 "$core" 2>/dev/null && echo running || echo dead)"
+echo "endpoint=$(nslookup __HOST__ 2>/dev/null | grep -E "^Address:" | grep -v ":53$" | sed -E "s/^Address:[[:space:]]*//" | tr "\\n" " ")"
+echo "resolv=$(grep -E "^nameserver" /etc/resolv.conf 2>/dev/null | tr "\\n" " ")"
+echo "direct=$(curl -s -m 5 __URL__ 2>/dev/null | grep -E "^(warp|colo|loc)=" | tr "\\n" " ")"
+echo "dial=$(grep -E "(dialing to|replace destination with) udp:" /tmp/.warp-probe.log 2>/dev/null | tail -n 1 | sed -E "s/.*udp://")"
+echo __WARP_CORE__
+tail -n __LINES__ /tmp/.warp-probe.log 2>/dev/null
+echo __WARP_END__
+kill "$core" 2>/dev/null
+' <<'__WARP_PROBE_CONFIG__'
+__CONFIG__
+__WARP_PROBE_CONFIG__
+"""
+
+    @classmethod
+    def _proof_sections(cls, text):
+        """What the proof script printed, by the marker lines it put between
+        the parts."""
+        sections, name = {}, None
+        for line in str(text or '').splitlines():
+            if line.startswith('__WARP_') and line.endswith('__'):
+                name = line[7:-2].lower()
+                sections.setdefault(name, [])
+            elif name:
+                sections[name].append(line)
+        return {key: '\n'.join(lines) for key, lines in sections.items()}
+
+    def warp_prove_identity(self, outbound, timeout=None):
+        """Prove an identity works before the live configuration changes.
+
+        A dead identity fails here and nowhere else: had it gone into the
+        live configuration, the instance would have been cut off until the
+        link was undone. ``warp-out`` from a freshly registered or imported
+        identity is the argument. The live core does its own handshake with
+        the same identity afterwards.
+
+        ``detail`` is what a refusal has to go on: the bytes sent in the
+        reserved field, the address the core dialled, whether the container
+        reaches Cloudflare without the tunnel, and the end of the core's own
+        log.
+
+        The identity is proved as it sends: zeros, as every WireGuard device
+        does, unless zeros were refused for it once and the bytes of its
+        registration carried. Refused, it gets one more chance with the
+        other of the two, and should that carry, it is what the instance
+        sends from then on. The other of zeros is not there for a device
+        whose client id Cloudflare tells of to nobody.
+        """
+        proof = self._prove(outbound, timeout)
+        if proof['ok'] or not proof['ran']:
+            return proof
+        other, required = self._other_bytes(outbound)
+        if other is None:
+            return proof
+        second = self._prove(other, timeout)
+        if not second['ok']:
+            return {'ok': False, 'ip': '',
+                    'detail': '%s | %s' % (proof['detail'], second['detail'])}
+        if self.warp_sends(required):
+            # Said once, where the operator's log has it: the tunnel does
+            # not say which of the two it sends.
+            logger.warning('warp identity of %s: %s; it sends %s from now on',
+                           self.protocol,
+                           'zeros were refused' if required
+                           else 'the bytes of its registration were refused',
+                           'the bytes of its registration' if required
+                           else 'zeros')
+        return second
+
+    def _other_bytes(self, outbound):
+        """The same outbound with the other bytes in the reserved field, and
+        whether those are the bytes of the registration; ``(None, False)``
+        when there are no other bytes to try.
+
+        For a device that sends zeros the others are its registration's,
+        which may cost a request to Cloudflare (see warp_client_id); for
+        one that sends those, they are zeros.
+        """
+        other = copy.deepcopy(outbound)
+        if other['settings'].get('reserved'):
+            del other['settings']['reserved']
+            return other, False
+        client_id = self.warp_client_id()
+        if not client_id:
+            return None, False
+        try:
+            other['settings']['reserved'] = ws.warp_reserved(client_id)
+        except ws.SrvWarpError:
+            # What Cloudflare told is no client id the core can send.
+            logger.warning('warp identity of %s: the client id it was told '
+                           'is not three bytes', self.protocol)
+            return None, False
+        return other, True
+
+    def _prove(self, outbound, timeout=None):
+        """One throwaway core, one request through its tunnel, the verdict."""
+        tries = int(timeout or self.WARP_PROBE_TRIES)
+        attempt = self.WARP_PROBE_ATTEMPT
+        probe = {'log': {'loglevel': 'debug', 'access': 'none'}, 'inbounds': [],
+                 'outbounds': [], 'routing': {'rules': []}}
+        ws.apply_warp_binding(probe, outbound, probe_port=ws.WARP_PROOF_PORT)
+        endpoint = outbound['settings']['peers'][0]['endpoint']
+        script = (self._WARP_IDENTITY_PROBE
+                  .replace('__CONTAINER__', shlex.quote(self.container_name))
+                  .replace('__IMAGE__', shlex.quote(self.image_name))
+                  .replace('__TRIES__', str(max(1, tries)))
+                  .replace('__CURL__', str(attempt))
+                  .replace('__PORT__', str(ws.WARP_PROOF_PORT))
+                  .replace('__URL__', shlex.quote(ws.WARP_PROBE_URL))
+                  # what the tunnel's endpoint is a name of
+                  .replace('__HOST__', shlex.quote(endpoint.rsplit(':', 1)[0]))
+                  .replace('__LINES__', str(self.WARP_PROOF_LOG_LINES))
+                  # the line on its own: the heredoc delimiter must stay
+                  .replace('__CONFIG__\n', json.dumps(probe) + '\n'))
+        out, err, code = self.ssh.run_sudo_script(
+            script, timeout=tries * (attempt + 1) + 30)
+        sections = self._proof_sections(out)
+        # ``ran``: the script printed its markers. Without them nothing was
+        # tried, another attempt would get as far, and the channel's own
+        # words are all there is to say.
+        ran = bool(sections)
+        if not ran:
+            return {'ok': False, 'ip': '', 'ran': False,
+                    'detail': self._probe_detail(out, err, code)}
+        through, ip = ws.warp_probe_verdict(sections.get('trace', ''))
+        # The facts stay whole, and say what was sent; the core's log is
+        # what is cut, at its start.
+        facts = 'reserved=%s %s' % (outbound['settings'].get('reserved') or [0, 0, 0],
+                                    ' '.join(sections.get('facts', '').split()))
+        core = '; '.join(
+            line for line in (self._LOG_STAMP.sub('', item.strip())
+                              for item in sections.get('core', '').splitlines())
+            if line and 'Routine:' not in line
+            and not line.startswith('ip='))[-self.WARP_PROOF_DETAIL_CHARS:]
+        detail = ' | '.join(part for part in (facts, core) if part)
+        return {'ok': through, 'ip': ip, 'detail': detail, 'ran': True}

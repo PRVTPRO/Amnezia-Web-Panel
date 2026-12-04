@@ -12,11 +12,11 @@ State layout (``<DATA_FILE>.srv_warp_state.json``)::
       "servers": {
         "<server_uid>": {
           "protocols": {
-            "<protocol>": {
+            "<protocol>": {              # an AmneziaWG instance, or xray / xray__N
               "warp": {registered, conf_hash, handshake_fails,
                        last_handshake_fail_at, rate_limited_until,
                        repair_state: {...}, quarantine,
-                       first_seen_stopped},
+                       first_seen_stopped, needs_rebind},
               "client_mtu_warp": int | null,
               "warp_link": {active, dns_via_warp, applied_at, stale,
                             dataplane_ok, dataplane_ok_at,
@@ -31,10 +31,12 @@ State layout (``<DATA_FILE>.srv_warp_state.json``)::
     }
 """
 
+import base64
 import ipaddress
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -45,6 +47,8 @@ logger = logging.getLogger(__name__)
 
 WARP_TABLE = 210
 WARP_IFACE_MTU = 1280
+# The WireGuard port Cloudflare's endpoint name answers on.
+WARP_ENDPOINT_PORT = 2408
 # warp0 runs at 1280 and the entry decapsulates the client packet before it
 # reaches warp0, so a full 1280-byte inner packet still fits. Going lower is
 # not an option while the client config advertises ::/0: IPv6 needs 1280
@@ -698,6 +702,283 @@ def merged_registers(server, state, uid):
                 merged.append(entry)
     merged.sort(key=lambda entry: entry['ts'])
     return registers_prune(merged)
+
+
+# --- Xray consumer (issue #398, v1) -------------------------------------------
+#
+# An AmneziaWG instance runs warp0 inside its container and routes with policy
+# rules. An Xray instance has no warp0: the tunnel is a WireGuard outbound of
+# the core itself, in userspace, and "linked" means that outbound is what the
+# instance egresses through. Everything below is pure configuration work, so
+# the panel can prove the result with the core before anything live changes.
+
+WARP_OUTBOUND_TAG = 'warp-out'
+WARP_PROBE_TAG = 'warp-probe'
+# Loopback only, inside the instance container: the panel's own way to send
+# one request through the live tunnel and see whether it carries traffic. An
+# HTTP proxy, because every curl speaks HTTP CONNECT and not every curl is
+# built with SOCKS.
+WARP_PROBE_PORT = 10809
+WARP_PROBE_URL = 'https://1.1.1.1/cdn-cgi/trace'
+# The identity proof runs a second core where the live one runs, so it shares
+# the live core's loopback and must not have its proxy on the live port.
+WARP_PROOF_PORT = WARP_PROBE_PORT + 1
+# Outbound tags that drop traffic. Rules leading to them stay ahead of the
+# tunnel, so an instance that blocks something keeps blocking it.
+WARP_BLOCK_TAGS = ('block', 'blackhole')
+
+
+def _wg_pairs(text):
+    """(section, key, value) of a wg-quick style file, keys lower-cased."""
+    section = ''
+    for raw in str(text or '').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+        line = raw.strip()
+        if not line or line[0] in '#;':
+            continue
+        if line.startswith('[') and line.endswith(']'):
+            section = line[1:-1].strip().lower()
+            continue
+        key, sep, value = line.partition('=')
+        if sep:
+            yield section, key.strip().lower(), value.strip()
+
+
+def warp_reserved(client_id):
+    """The three bytes of a WARP device's registration that can go where a
+    WireGuard packet keeps three bytes for nobody.
+
+    They are the ``client_id`` of the registration, three bytes in base64.
+    Cloudflare's authentication server hands it out and its load balancer
+    hashes it to pick the machine a packet goes to; a standard WireGuard
+    device sends zeros there, and Cloudflare takes those too, by a route of
+    its own. So the bytes are not what makes a handshake succeed. Bytes
+    that are nobody's make it fail though: the first servers sent three
+    bytes of the device id, a UUID, and no handshake was ever answered,
+    with nothing in the logs to say why.
+
+    The answer to ``wgcf register`` carries the client id, and wgcf keeps
+    the rest of the answer and drops that. An identity whose client id is
+    not known sends zeros, as the kernel implementation and wgcf's own
+    users do.
+    """
+    text = str(client_id or '').strip().rstrip('=')
+    if not text:
+        return [0, 0, 0]
+    # Some tools write it without padding, or in the other alphabet, which
+    # spells the same bytes.
+    text += '=' * (-len(text) % 4)
+    for spelled in (text, text.translate(str.maketrans('-_', '+/'))):
+        try:
+            raw = base64.b64decode(spelled, validate=True)
+        except ValueError:
+            continue
+        if len(raw) == 3:
+            return list(raw)
+    raise SrvWarpError('srv_warp_profile_invalid', 502)
+
+
+def warp_outbound(profile_text, account_text, client_id=''):
+    """The core's WireGuard outbound for one WARP identity.
+
+    ``profile_text`` is the sanitized warp0.conf the AWG contour already
+    writes (see sanitize_warp_profile); ``account_text`` is account.toml,
+    which has to name the device the profile was issued to;
+    ``client_id`` is what Cloudflare registered that device with, or ''
+    when the device sends zeros (see warp_reserved). Raises
+    ``srv_warp_profile_invalid`` when any of it cannot be read: a tunnel
+    built from half an identity never comes up, silently.
+    """
+    interface, peer = {}, {}
+    for section, key, value in _wg_pairs(profile_text):
+        if section == 'interface':
+            interface.setdefault(key, value)
+        elif section == 'peer':
+            peer.setdefault(key, value)
+    secret = interface.get('privatekey', '')
+    address = _first_ipv4(interface.get('address'))
+    public = peer.get('publickey', '')
+    endpoint = peer.get('endpoint', '')
+    # Nothing of the account goes into the outbound; a device id that is not
+    # a UUID is not the account the profile was issued to.
+    if not (address and endpoint) or not _is_wg_key(secret) \
+            or not _is_wg_key(public) \
+            or (peer.get('presharedkey') and not _is_wg_key(peer['presharedkey'])) \
+            or not re.search(r"(?m)^\s*device_id\s*=\s*['\"][0-9A-Fa-f-]{36}['\"]",
+                             str(account_text or '')):
+        # The core refuses a key of the wrong length too, but as one line
+        # about a configuration it could not build.
+        raise SrvWarpError('srv_warp_profile_invalid', 502)
+    if ':' not in endpoint.rsplit(']', 1)[-1]:
+        endpoint = '%s:%d' % (endpoint, WARP_ENDPOINT_PORT)
+    try:
+        keep_alive = int(peer.get('persistentkeepalive') or 25)
+        mtu = int(interface.get('mtu') or WARP_IFACE_MTU)
+    except ValueError:
+        raise SrvWarpError('srv_warp_profile_invalid', 502)
+    tunnel = {
+        'publicKey': public,
+        'endpoint': endpoint,
+        'keepAlive': keep_alive,
+    }
+    if peer.get('presharedkey'):
+        tunnel['preSharedKey'] = peer['presharedkey']
+    settings = {
+        'secretKey': secret,
+        # IPv4 only: the tunnel carries no v6, and a v6 address is one
+        # more thing a host without IPv6 cannot use.
+        'address': ['%s/32' % address],
+        'peers': [tunnel],
+        'mtu': mtu,
+        # The core's own TCP/IP stack: no TUN device to create in the
+        # container, nothing left behind when the core exits.
+        'noKernelTun': True,
+    }
+    # Left out, the core sends zeros, as any WireGuard device does, and
+    # Cloudflare routes the tunnel its own way. The bytes of the
+    # registration go in for a device that gets through only with them:
+    # where zeros get through they are the better route. One server had a
+    # tunnel that crawled with the bytes and ran without them.
+    client_bytes = warp_reserved(client_id)
+    if any(client_bytes):
+        settings['reserved'] = client_bytes
+    return {
+        'tag': WARP_OUTBOUND_TAG,
+        'protocol': 'wireguard',
+        'settings': settings,
+        # The endpoint is a name with A and AAAA records and the core picks
+        # one at random: an IPv4-only host then fails half the time.
+        'streamSettings': {'sockopt': {'domainStrategy': 'UseIPv4'}},
+    }
+
+
+def _first_ipv4(value):
+    for token in str(value or '').split(','):
+        ipv4 = _ipv4_token(token)
+        if ipv4:
+            return ipv4
+    return ''
+
+
+def _is_wg_key(text):
+    """A WireGuard key as the core accepts one: 32 bytes in base64 or in hex."""
+    text = str(text or '').strip()
+    if re.fullmatch(r'[0-9A-Fa-f]{64}', text):
+        return True
+    if not re.fullmatch(r'[A-Za-z0-9+/_-]+={0,2}', text):
+        return False
+    try:
+        raw = base64.b64decode(text + '=' * (-len(text) % 4), altchars=b'-_')
+    except (ValueError, TypeError):
+        return False
+    return len(raw) == 32
+
+
+def is_warp_outbound(outbound):
+    return (outbound or {}).get('tag') == WARP_OUTBOUND_TAG
+
+
+def config_warp_bound(config):
+    """Whether a configuration egresses through the panel's warp-out."""
+    return any(is_warp_outbound(outbound)
+               for outbound in (config or {}).get('outbounds') or [])
+
+
+def _warp_route_position(config, rules):
+    """Where the panel's rules go: past the rules that stay in charge.
+
+    The rule for the API and the block rules that open the list keep working;
+    the first rule that could send client traffic anywhere else is where the
+    tunnel takes over.
+    """
+    blocked = set(WARP_BLOCK_TAGS)
+    blocked.update(outbound.get('tag') for outbound in config.get('outbounds') or []
+                   if outbound.get('protocol') == 'blackhole')
+    position = 0
+    for rule in rules:
+        tags = rule.get('inboundTag') or []
+        if rule.get('outboundTag') in blocked or (
+                tags and all(tag == 'api' for tag in tags)):
+            position += 1
+        else:
+            break
+    return position
+
+
+def apply_warp_binding(config, outbound, probe_port=WARP_PROBE_PORT):
+    """Make an instance egress through ``outbound``, and keep it provable.
+
+    ``outbound`` goes first, which makes it the core's default: whatever no
+    rule claims leaves through the tunnel. A rule per inbound tag pins that
+    down as well, so a configuration whose first outbound is not the one its
+    traffic takes is covered too. The block rules that open the list stay
+    ahead of the tunnel; every other rule is bypassed for client traffic,
+    which is what keeps a linked instance from ever egressing directly.
+
+    A proxy on loopback, reachable only inside the container, lets the
+    panel send one request through the live tunnel. Idempotent.
+    ``probe_port`` is that proxy's port: the live one, or another for a
+    core that runs beside the live one.
+    """
+    config['outbounds'] = [outbound] + [
+        item for item in config.get('outbounds') or [] if not is_warp_outbound(item)]
+    inbounds = config.setdefault('inbounds', [])
+    inbounds[:] = [item for item in inbounds if item.get('tag') != WARP_PROBE_TAG]
+    inbounds.append({
+        'listen': '127.0.0.1',
+        'port': probe_port,
+        'protocol': 'http',
+        'tag': WARP_PROBE_TAG,
+    })
+    rules = [rule for rule in (config.get('routing') or {}).get('rules') or []
+             if rule.get('outboundTag') != WARP_OUTBOUND_TAG]
+    mine = [{'type': 'field', 'inboundTag': [WARP_PROBE_TAG],
+             'outboundTag': WARP_OUTBOUND_TAG}]
+    carried = [item['tag'] for item in inbounds
+               if item.get('tag') and item['tag'] not in ('api', WARP_PROBE_TAG)]
+    if carried:
+        mine.append({'type': 'field', 'inboundTag': carried,
+                     'outboundTag': WARP_OUTBOUND_TAG})
+    position = _warp_route_position(config, rules)
+    rules[position:position] = mine
+    config.setdefault('routing', {})['rules'] = rules
+    return config
+
+
+def remove_warp_binding(config):
+    """Take the panel's outbound, probe and rules out of a configuration.
+
+    True when something was there."""
+    changed = False
+    for key, managed in (('outbounds', is_warp_outbound),
+                         ('inbounds', lambda item: item.get('tag') == WARP_PROBE_TAG)):
+        items = (config or {}).get(key) or []
+        kept = [item for item in items if not managed(item)]
+        if len(kept) != len(items):
+            config[key] = kept
+            changed = True
+    routing = config.setdefault('routing', {})
+    rules = routing.get('rules') or []
+    kept = [rule for rule in rules if rule.get('outboundTag') != WARP_OUTBOUND_TAG]
+    if len(kept) != len(rules):
+        routing['rules'] = kept
+        changed = True
+    return changed
+
+
+def warp_throwaway_key():
+    """A key of the right shape that belongs to nobody: what a protocol
+    backup carries in place of the WARP identity."""
+    return base64.b64encode(bytes(range(1, 33))).decode('ascii')
+
+
+def warp_probe_verdict(trace_text):
+    """(through the tunnel, egress address) from Cloudflare's trace."""
+    fields = {}
+    for line in str(trace_text or '').splitlines():
+        key, sep, value = line.partition('=')
+        if sep:
+            fields[key.strip()] = value.strip()
+    return fields.get('warp', '') in ('on', 'plus'), fields.get('ip', '')
 
 
 # --- state classification ----------------------------------------------------
