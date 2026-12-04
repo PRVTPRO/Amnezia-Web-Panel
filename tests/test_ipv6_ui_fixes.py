@@ -373,6 +373,7 @@ SUBSCRIPTION_KEYS = {
 # `close` просят крестики модалок. В каталоге ключа не было, поэтому
 # aria-label/title показывали сырое слово вместо перевода.
 CLOSE_KEYS = {'close'}
+PEER_QUEUE_KEYS = {'peer_queue_error_uncertain', 'peer_queue_state_uncertain'}
 
 # Server IPv4 policy (egress SNAT + ingress binding) in the IP settings modal.
 IPV4_POLICY_KEYS = {
@@ -801,7 +802,7 @@ class TestC6Translations(unittest.TestCase):
                                     - COPY_INSTANCE_KEYS - LATER_FEATURE_KEYS
                                     - RELEASE_1811_KEYS - USER_LIMIT_KEYS - TELEGRAM_ACCOUNT_KEYS
                                     - LIFECYCLE_FENCE_KEYS - STORAGE_KEYS
-                                    - SUBSCRIPTION_KEYS - CLOSE_KEYS
+                                    - SUBSCRIPTION_KEYS - CLOSE_KEYS - PEER_QUEUE_KEYS
                                     - WORKER_KEYS
                                     - SSH_HELP_KEYS - SMARTROUTE_TIMER_KEYS
                                     - SMARTROUTE_V2_KEYS
@@ -819,6 +820,7 @@ class TestC6Translations(unittest.TestCase):
             for key in (NEW_KEYS | PANEL_ACCESS_KEYS | PROTOCOL_UNINSTALL_KEYS
                         | TORRENT_GUARD_KEYS | TORRENT_PLUGIN_KEYS | AWG_I1_KEYS | USER_LIMIT_KEYS | TELEGRAM_ACCOUNT_KEYS
                         | LIFECYCLE_FENCE_KEYS | SUBSCRIPTION_KEYS | CLOSE_KEYS
+                        | PEER_QUEUE_KEYS
                         | WORKER_KEYS
                         | SMARTROUTE_TIMER_KEYS | SMARTROUTE_V2_KEYS | IPV4_POLICY_KEYS
                         | SRV_WARP_INSTANCE_KEYS | SRV_WARP_IMPORT_KEYS

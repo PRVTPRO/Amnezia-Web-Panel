@@ -93,7 +93,7 @@ class PeerQueueBrowserTests(unittest.TestCase):
         self.assertEqual(page.locator('.peer-queue-toast').count(), 1)
         page.close()
 
-    def test_toast_shows_peer_action_and_reaches_100_then_hides(self):
+    def test_toast_shows_peer_action_then_reaches_done_and_hides(self):
         page = self.page()
         page.evaluate("""
             PeerQueue.enqueue({serverId:1, protocol:'awg', clientId:'p1', peerName:'Peer One', action:'disable'});
@@ -103,9 +103,10 @@ class PeerQueueBrowserTests(unittest.TestCase):
         text = toast.inner_text()
         self.assertIn('Peer One', text)
         self.assertIn('disable_connection_progress', text)
+        self.assertEqual(page.evaluate("document.querySelector('.peer-queue-state').textContent"),
+                         'peer_queue_state_running')
         page.evaluate('requests[0].resolve({status:"success"})')
-        page.wait_for_function(
-            "document.querySelector('.peer-queue-percent').textContent === '100%'", timeout=3000)
+        # A confirmed action closes its toast; the row badge carries the result.
         page.wait_for_selector('.peer-queue-toast', state='detached', timeout=4000)
         page.close()
 
@@ -125,7 +126,7 @@ class PeerQueueBrowserTests(unittest.TestCase):
                 background: t.backgroundColor,
                 gradient: f.backgroundImage,
                 transition: f.transitionDuration,
-                percentAbove: document.querySelector('.peer-queue-head .peer-queue-percent') !== null,
+                stateAbove: document.querySelector('.peer-queue-head .peer-queue-state') !== null,
             };
         })()""")
         self.assertEqual(style['height'], '4px')
@@ -134,17 +135,18 @@ class PeerQueueBrowserTests(unittest.TestCase):
         self.assertIn('linear-gradient', style['gradient'])
         self.assertIn('rgb', style['gradient'])
         self.assertEqual(style['transition'], '0.5s')
-        self.assertTrue(style['percentAbove'])
+        self.assertTrue(style['stateAbove'])
         page.close()
 
-    def test_toast_has_only_peer_action_bar_percent(self):
+    def test_toast_has_only_peer_action_bar_and_state(self):
         page = self.page()
         page.evaluate("""
             PeerQueue.enqueue({serverId:1, protocol:'awg', clientId:'p1', peerName:'Peer One', action:'enable'});
         """)
         self.assertEqual(page.locator('.peer-queue-toast .peer-queue-peer').count(), 1)
         self.assertEqual(page.locator('.peer-queue-toast .peer-queue-action').count(), 1)
-        self.assertEqual(page.locator('.peer-queue-toast .peer-queue-percent').count(), 1)
+        self.assertEqual(page.locator('.peer-queue-toast .peer-queue-state').count(), 1)
+        self.assertEqual(page.locator('.peer-queue-toast .peer-queue-percent').count(), 0)
         self.assertEqual(page.locator('.peer-queue-toast img, .peer-queue-toast .client-avatar').count(), 0)
         self.assertTrue(page.locator('.peer-queue-error').is_hidden())
         self.assertTrue(page.locator('.peer-queue-close').is_hidden())
@@ -152,6 +154,33 @@ class PeerQueueBrowserTests(unittest.TestCase):
         self.assertIn('Peer One', text)
         self.assertIn('enable_connection_progress', text)
         self.assertNotIn('10.8.0.', text)
+        page.close()
+
+    def test_rename_goes_through_the_queue(self):
+        page = self.page()
+        page.evaluate("""
+            PeerQueue.enqueue({serverId:1, protocol:'awg', clientId:'p1', peerName:'Peer One',
+                               action:'rename', newName:'Renamed', maxSpeed:7});
+        """)
+        self.assertIn('/connections/rename', page.evaluate('requests[0].url'))
+        self.assertEqual(page.evaluate('requests[0].body.new_name'), 'Renamed')
+        self.assertEqual(page.evaluate('requests[0].body.max_speed'), 7)
+        page.close()
+
+    def test_uncertain_outcome_is_terminal_and_never_a_failure(self):
+        page = self.page()
+        page.evaluate("""
+            PeerQueue.enqueue({serverId:1, protocol:'awg', clientId:'p1', peerName:'Peer One', action:'enable'});
+        """)
+        page.evaluate("""
+            const err = new Error('uncertain');
+            err.payload = {code: 'peer_lifecycle_uncertain'};
+            requests[0].reject(err);
+        """)
+        page.wait_for_function(
+            "document.querySelector('.peer-queue-toast .peer-queue-state').textContent === 'peer_queue_state_uncertain'",
+            timeout=3000)
+        self.assertEqual(page.locator('.peer-queue-toast .peer-queue-percent').count(), 0)
         page.close()
 
     def test_failed_toast_stays_and_next_task_runs(self):

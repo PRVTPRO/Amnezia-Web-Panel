@@ -5229,7 +5229,7 @@
                 PEER_POLL_INTERVAL = value;
                 clearTimeout(window.connPollTimer);
                 if (PEER_POLL_INTERVAL > 0 && entityListKind === 'vpn') {
-                    window.connPollTimer = setTimeout(function() { loadConnections(true); }, PEER_POLL_INTERVAL * 1000);
+                    window.connPollTimer = setTimeout(function() { ProbeQueue.background('connections', 10, () => loadConnections(true), 25000); }, PEER_POLL_INTERVAL * 1000);
                 }
             },
         });
@@ -10491,6 +10491,19 @@
 
     async function loadConnections(isPoll, force) {
         const proto = document.getElementById('connProtoSelect').value;
+        // Snapshot the mutation counter before the request: a mutation accepted
+        // while this response was in flight makes the whole list stale.
+        const epoch = window.connMutationEpoch || 0;
+        // A background poll must not re-render over an accepted mutation. User
+        // clicks and forced reloads stay untouched; the poll is deferred, not
+        // cancelled, so the list still converges after the queue drains.
+        if (isPoll && !force && (!peerQueueIdle() || window.connMutating)) {
+            clearTimeout(window.connPollTimer);
+            if (PEER_POLL_INTERVAL > 0 && entityListKind === 'vpn') {
+                window.connPollTimer = setTimeout(function() { loadConnections(true); }, PEER_POLL_INTERVAL * 1000);
+            }
+            return;
+        }
         // Сейчас показываются учётки прокси: строки пиров не перерисовываем,
         // иначе общий список подменится фоновым /check.
         if (entityListKind !== 'vpn') return;
@@ -10511,7 +10524,7 @@
         if (isPoll && !force && document.querySelector('#entityListInner .rename-editor')) {
             clearTimeout(window.connPollTimer);
             if (PEER_POLL_INTERVAL > 0 && entityListKind === 'vpn') {
-                window.connPollTimer = setTimeout(function() { loadConnections(true); }, PEER_POLL_INTERVAL * 1000);
+                window.connPollTimer = setTimeout(function() { ProbeQueue.background('connections', 10, () => loadConnections(true), 25000); }, PEER_POLL_INTERVAL * 1000);
             }
             return;
         }
@@ -10530,9 +10543,12 @@
         emptyEl.classList.add('hidden');
         try {
             const data = await apiCall(`/api/servers/${SERVER_ID}/connections?protocol=${proto}`);
-            // Stale response: the user switched protocol while we awaited —
-            // drop it, the pending re-run below will fetch the right one.
+            // Stale response: a peer mutation landed (or the user switched
+            // protocol / list) while we awaited. Drop it — the point update
+            // owns the row and the next poll will fetch fresh data.
+            if (epoch !== (window.connMutationEpoch || 0)) return;
             if (proto !== document.getElementById('connProtoSelect').value) return;
+            if (entityListKind !== 'vpn') return;
             // The rename editor may have opened while this poll was in flight —
             // re-rendering now would destroy it mid-typing.
             if (isPoll && !force && listEl.querySelector('.rename-editor')) return;
@@ -10646,7 +10662,7 @@
                 const canShowConfig = proto === 'xray' || true; // always show 📄 button
 
                 listEl.innerHTML += `
-                    <div class="client-item" style="${disabledStyle}" data-maxspeed="${maxSpeed}" data-sort-name="${escapeHtml(name)}" data-sort-created="${createdTimestamp}" data-sort-handshake="${handshakeTimestamp}" data-sort-rx="${rxBytes}" data-sort-tx="${txBytes}" data-sort-maxspeed="${maxSpeed}" data-sort-total="${totalBytes}" data-sort-ip="${escapeHtml(peerIp)}" data-sort-quota="${quotaBytes}" data-sort-expiry="${expiryTimestamp}" data-assigned-user="${client.assigned_user_id || ''}" data-server-id="${SERVER_ID}" data-protocol="${escapeHtml(proto)}" data-client-id="${escapeHtml(client.clientId).replace(/"/g, '&quot;')}" data-peer-name="${escapeHtml(name).replace(/"/g, '&quot;')}">
+                    <div class="client-item" style="${disabledStyle}" data-state="${enabled ? 'enabled' : 'disabled'}" data-maxspeed="${maxSpeed}" data-sort-name="${escapeHtml(name)}" data-sort-created="${createdTimestamp}" data-sort-handshake="${handshakeTimestamp}" data-sort-rx="${rxBytes}" data-sort-tx="${txBytes}" data-sort-maxspeed="${maxSpeed}" data-sort-total="${totalBytes}" data-sort-ip="${escapeHtml(peerIp)}" data-sort-quota="${quotaBytes}" data-sort-expiry="${expiryTimestamp}" data-assigned-user="${client.assigned_user_id || ''}" data-server-id="${SERVER_ID}" data-protocol="${escapeHtml(proto)}" data-client-id="${escapeHtml(client.clientId).replace(/"/g, '&quot;')}" data-peer-name="${escapeHtml(name).replace(/"/g, '&quot;')}">
                         <div class="client-info">
                             <div class="client-avatar${client._online ? ' avatar-online' : ''}">${initial}</div>
                             <div>
@@ -10695,7 +10711,7 @@
             // opt-in per server (0 = off, management modal).
             clearTimeout(window.connPollTimer);
             if (PEER_POLL_INTERVAL > 0 && entityListKind === 'vpn') {
-                window.connPollTimer = setTimeout(function() { loadConnections(true); }, PEER_POLL_INTERVAL * 1000);
+                window.connPollTimer = setTimeout(function() { ProbeQueue.background('connections', 10, () => loadConnections(true), 25000); }, PEER_POLL_INTERVAL * 1000);
             }
         }
     }
@@ -10843,14 +10859,166 @@
             `[data-client-id="${CSS.escape(String(clientId))}"]`);
     }
 
+    // ===== Confirmed-mutation bookkeeping (no list rebuild) =====
+    function peerQueueIdle() {
+        return typeof PeerQueue === 'undefined' || PeerQueue.isIdle();
+    }
+
+    function markPeerMutation() {
+        window.connMutationEpoch = (window.connMutationEpoch || 0) + 1;
+        window.connMutating = true;
+    }
+
+    function showUncertainPeerState(t) {
+        const row = peerRow(t.clientId, t.protocol);
+        const badge = row && row.querySelector('.peer-queue-badge');
+        if (badge) badge.textContent = _('peer_queue_state_uncertain');
+        showToast(_('peer_queue_error_uncertain'), 'error');
+    }
+
+    // Telemt can change the peer identity on rename: rewire inline handlers
+    // instead of rebuilding the list (one full reload happens later, once).
+    function rewritePeerHandlers(row, oldId, newId, enabled) {
+        const re = /\b(startRenameConnection|showConnectionConfig|editConnection|toggleConnection|removeConnection)\('((?:\\.|[^'\\])*)'/g;
+        row.querySelectorAll('[onclick]').forEach(function (el) {
+            const attr = el.getAttribute('onclick') || '';
+            if (attr.indexOf(escapeJs(oldId)) < 0) return;
+            let next = attr.replace(re, function (match, fn, arg) {
+                return arg === escapeJs(oldId) ? fn + "('" + escapeJs(newId) + "'" : match;
+            });
+            if (enabled !== undefined) {
+                next = next.replace(/(toggleConnection\('[^']*',\s*)(true|false)/,
+                    function (match, prefix) { return prefix + String(!enabled); });
+                next = next.replace(/(removeConnection\('[^']*',\s*)(true|false)/,
+                    function (match, prefix) { return prefix + String(!!enabled); });
+            }
+            el.setAttribute('onclick', next);
+        });
+    }
+
+    function patchPeerRow(clientId, proto, updates) {
+        const row = peerRow(clientId, proto);
+        if (!row) return false;
+        const store = window.connectionsStore || (window.connectionsStore = {});
+        const record = Object.assign({}, store[clientId] || {});
+        const newId = updates.clientId ? String(updates.clientId) : String(clientId);
+        delete store[clientId];
+
+        if (updates.name !== undefined) {
+            const nameEl = row.querySelector('.client-name');
+            if (nameEl) {
+                let textNode = null;
+                for (const node of nameEl.childNodes) {
+                    if (node.nodeType === 3) { textNode = node; break; }
+                }
+                if (!textNode) {
+                    textNode = document.createTextNode('');
+                    nameEl.insertBefore(textNode, nameEl.querySelector('.client-ip, .client-endpoint') || null);
+                }
+                const hasSpans = !!nameEl.querySelector('.client-ip, .client-endpoint');
+                textNode.nodeValue = String(updates.name) + (hasSpans ? ' ' : '');
+                row.setAttribute('data-peer-name', String(updates.name));
+                row.setAttribute('data-sort-name', String(updates.name));
+                record.clientName = String(updates.name);
+                const cfgBtn = row.querySelector('button[onclick^="showConnectionConfig("]');
+                if (cfgBtn) cfgBtn.setAttribute('onclick', cfgBtn.getAttribute('onclick').replace(
+                    /(showConnectionConfig\('[^']*',\s*)'[^']*'/,
+                    (match, prefix) => prefix + "'" + escapeJs(String(updates.name)) + "'"));
+            }
+        }
+        if (updates.maxSpeed !== undefined) {
+            const speed = parseFloat(updates.maxSpeed) || 0;
+            row.setAttribute('data-maxspeed', String(speed));
+            row.setAttribute('data-sort-maxspeed', String(speed));
+            const badge = row.querySelector('.traffic-limit');
+            if (badge) badge.textContent = speed > 0 ? '🐢 ' + speed + ' Mbps' : '⚡∞';
+            record.maxSpeed = speed;
+        }
+        if (updates.assignedUserName !== undefined) {
+            if (updates.assignedUserId !== undefined) {
+                row.setAttribute('data-assigned-user', String(updates.assignedUserId || ''));
+            }
+            const meta = row.querySelector('.client-meta');
+            if (meta) {
+                let badge = null;
+                meta.querySelectorAll('.badge-info').forEach(function (el) {
+                    if (!badge && el.textContent.indexOf('👤') >= 0) badge = el;
+                });
+                if (updates.assignedUserName) {
+                    if (!badge) {
+                        badge = document.createElement('span');
+                        badge.className = 'badge badge-info';
+                        meta.insertBefore(badge, meta.firstChild);
+                    }
+                    badge.textContent = '👤 ' + String(updates.assignedUserName);
+                } else if (badge) badge.remove();
+            }
+        }
+        if (updates.enabled !== undefined) {
+            const enabled = !!updates.enabled;
+            const btn = row.querySelector('button[onclick^="toggleConnection("]');
+            if (btn) {
+                btn.classList.toggle('peer-toggle-off', !enabled);
+                btn.setAttribute('title', enabled ? _('stop_peer_title') : _('start_peer_title'));
+                btn.setAttribute('onclick', "toggleConnection('" + escapeJs(newId) + "', " + String(!enabled) + ", this)");
+            }
+            const del = row.querySelector('button[onclick^="removeConnection("]');
+            if (del) del.setAttribute('onclick', "removeConnection('" + escapeJs(newId) + "', " + String(enabled) + ")");
+            row.style.opacity = enabled ? '' : '0.5';
+            row.setAttribute('data-state', enabled ? 'enabled' : 'disabled');
+            record.enabled = enabled;
+            const meta = row.querySelector('.client-meta');
+            if (meta) {
+                let stopBadge = null;
+                meta.querySelectorAll('.badge-danger').forEach(function (el) {
+                    if (!stopBadge && el.textContent.trim() === _('stop')) stopBadge = el;
+                });
+                if (!enabled && !stopBadge) {
+                    stopBadge = document.createElement('span');
+                    stopBadge.className = 'badge badge-danger';
+                    stopBadge.textContent = _('stop');
+                    meta.appendChild(stopBadge);
+                } else if (enabled && stopBadge) stopBadge.remove();
+            }
+        }
+        if (newId !== String(clientId)) {
+            row.setAttribute('data-client-id', newId);
+            rewritePeerHandlers(row, clientId, newId, updates.enabled);
+        }
+        store[newId] = record;
+        if (typeof PeerQueue !== 'undefined') PeerQueue.reapplyRowStates();
+        applyEntitySearch();
+        return true;
+    }
+
+    function dropPeerRow(clientId, proto) {
+        const row = peerRow(clientId, proto);
+        if (row) row.remove();
+        if (window.connectionsStore) delete window.connectionsStore[clientId];
+        const list = document.getElementById('entityListInner');
+        const emptyEl = document.getElementById('entityListEmpty');
+        if (list && emptyEl && !list.querySelector('.client-item')) emptyEl.classList.remove('hidden');
+        if (typeof PeerQueue !== 'undefined') PeerQueue.reapplyRowStates();
+        applyEntitySearch();
+    }
+
     function removeConnection(clientId, enabled) {
         if (!confirm(_('delete_connection_confirm'))) return;
         const proto = document.getElementById('connProtoSelect').value;
         const row = peerRow(clientId, proto);
-        PeerQueue.enqueue({
+        const queued = PeerQueue.enqueue({
             serverId: SERVER_ID, protocol: proto, clientId: clientId,
             peerName: row ? row.dataset.peerName : clientId, action: 'delete',
+            onResult: function (result, t) {
+                window.connMutating = false;
+                dropPeerRow(t.clientId, t.protocol);
+            },
+            onError: function (err, t) {
+                window.connMutating = false;
+                if (t.uncertain) showUncertainPeerState(t);
+            },
         });
+        if (queued) markPeerMutation();
     }
 
     // Clear connection-flood (torrent) warnings history for a peer
@@ -10918,7 +11086,7 @@
                 // "No link" first and selected by default: opening the editor
                 // must never force a user assignment on save.
                 userSelect.innerHTML = `<option value="">${_('no_user_option')}</option>` + users.map(u =>
-                    `<option value="${u.id}" ${u.id === currentAssigned ? 'selected' : ''}>${escapeHtml(u.username)} (${u.role === 'none' ? _('role_none_badge') : u.role})</option>`
+                    `<option value="${u.id}" data-username="${escapeHtml(u.username)}" ${u.id === currentAssigned ? 'selected' : ''}>${escapeHtml(u.username)} (${u.role === 'none' ? _('role_none_badge') : u.role})</option>`
                 ).join('');
                 if (currentAssigned) userSelect.value = currentAssigned;
             } catch (e) {
@@ -10934,17 +11102,15 @@
             if (speedInput) speedInput.disabled = true;
             if (userSelect) userSelect.disabled = true;
             saveBtn.innerHTML = '<span class="spinner" style="display:inline-block;width:14px;height:14px;border:2px solid rgba(255,255,255,0.25);border-top-color:#1c1c30;border-radius:50%;animation:spin 0.6s linear infinite;"></span>';
-            await saveRenameConnection(clientId, input.value, speedInput ? (parseFloat(speedInput.value) || 0) : -1,
-                userSelect ? userSelect.value : undefined, currentAssigned);
-            // On success loadConnections() rerenders the list and wipes this
-            // editor; restore only when it is still in the DOM (error path).
-            if (saveBtn.isConnected) {
-                saveBtn.disabled = false;
-                cancelBtn.disabled = false;
-                input.disabled = false;
-                if (speedInput) speedInput.disabled = false;
-                if (userSelect) userSelect.disabled = false;
-                saveBtn.innerHTML = '✔';
+            const selectedUser = userSelect && userSelect.selectedOptions[0];
+            const newUserName = selectedUser ? (selectedUser.dataset.username || '') : '';
+            try {
+                await saveRenameConnection(clientId, input.value, speedInput ? (parseFloat(speedInput.value) || 0) : -1,
+                    userSelect ? userSelect.value : undefined, newUserName, currentAssigned,
+                    () => { nameEl.innerHTML = origHtml; });
+            } catch (e) {
+                // A duplicate action for this peer was refused: the toast is
+                // already shown and the editor was restored by the caller.
             }
         };
         // Cancel closes the editor locally, without reloading the whole panel.
@@ -10963,53 +11129,162 @@
         input.select();
     }
 
-    async function saveRenameConnection(clientId, rawName, maxSpeed = -1, newUserId, currentAssigned) {
+    function peerActionErrorText(err) {
+        const message = (err && err.message) || '';
+        const code = err && err.payload && err.payload.code;
+        if (message && message !== _('error')) return _('error') + ': ' + message;
+        return code ? _('error') + ': ' + code : _('error');
+    }
+
+    // Unlink the previous owner. Active peers are stopped automatically: the
+    // owner change is silent, and the caller re-enables the key if it was on.
+    // An unverifiable final counter still needs an explicit force-confirm.
+    async function unlinkPeerOwner(ownerId, serverId, protocol, clientId) {
+        const payload = { server_id: serverId, protocol: protocol, client_id: clientId };
+        let stopped = false;
+        for (;;) {
+            try {
+                await apiCall(`/api/users/${ownerId}/connections/unlink`, 'POST', payload);
+                return { ok: true, stopped: stopped };
+            } catch (err) {
+                const code = err && err.payload && err.payload.code;
+                if (code === 'peer_active_stop_required' && err.payload.can_stop) {
+                    payload.stop = true;
+                    stopped = true;
+                    continue;
+                }
+                if (code === 'final_counter_read_failed' && err.payload.can_force) {
+                    if (!confirm(_('unlink_unverified_confirm'))) {
+                        return { ok: false, stopped: stopped };
+                    }
+                    payload.allow_unverified = true;
+                    continue;
+                }
+                throw err;
+            }
+        }
+    }
+
+    async function saveRenameConnection(clientId, rawName, maxSpeed = -1, newUserId, newUserName, currentAssigned, finishEditor) {
         const proto = document.getElementById('connProtoSelect').value;
         const newName = (rawName || '').trim();
         if (!newName) {
+            if (typeof finishEditor === 'function') finishEditor();
             showToast(_('enter_connection_name'), 'error');
             return;
         }
-        try {
-            const result = await apiCall(`/api/servers/${SERVER_ID}/connections/rename`, 'POST', {
-                protocol: proto, client_id: clientId, new_name: newName, max_speed: maxSpeed,
-            });
-            const toast = result.speed_warning
-                ? [ _('error') + ': ' + result.speed_warning, 'error' ]
-                : [ _('connection_renamed'), 'success' ];
-            // User (re)link: only when the selection actually changed.
-            if (newUserId !== undefined && newUserId !== (currentAssigned || '')) {
-                try {
-                    if (currentAssigned) {
-                        await apiCall(`/api/users/${currentAssigned}/connections/unlink`, 'POST', {
-                            server_id: SERVER_ID, protocol: proto, client_id: clientId,
-                        });
-                    }
-                    if (newUserId) {
-                        await apiCall(`/api/users/${newUserId}/connections/add`, 'POST', {
-                            server_id: SERVER_ID, protocol: proto, client_id: clientId, name: newName,
-                        });
-                        showToast(_('conn_linked'), 'success');
-                    } else {
-                        showToast(_('conn_unlinked'), 'success');
-                    }
-                } catch (linkErr) {
-                    showToast(_('error') + ': ' + linkErr.message, 'error');
+        const closeEditor = () => {
+            if (typeof finishEditor === 'function') finishEditor();
+        };
+        const currentRow = peerRow(clientId, proto);
+        const wasEnabled = currentRow ? currentRow.dataset.state !== 'disabled' : true;
+        const queued = PeerQueue.enqueue({
+            serverId: SERVER_ID, protocol: proto, clientId: clientId,
+            peerName: currentRow ? (currentRow.dataset.peerName || clientId) : clientId,
+            action: 'rename', newName: newName, maxSpeed: maxSpeed,
+            onResult: async function (result, t) {
+                window.connMutating = false;
+                closeEditor();
+                const confirmedId = (result && result.client_id) || t.clientId;
+                const confirmedName = (result && result.name) || t.newName;
+                const confirmedSpeed = result && typeof result.max_speed === 'number'
+                    ? result.max_speed : (t.maxSpeed >= 0 ? t.maxSpeed : undefined);
+                // Confirmed values land in the store and row immediately; the
+                // poll is fenced by the mutation epoch until this callback ends.
+                patchPeerRow(t.clientId, t.protocol, {
+                    clientId: confirmedId, name: confirmedName, maxSpeed: confirmedSpeed,
+                });
+                const modal = document.getElementById('configModal');
+                if (currentConfigClientId === t.clientId && modal && modal.classList.contains('active')) {
+                    document.getElementById('configModalTitle').textContent = `${_('config')} — ${confirmedName}`;
+                    currentConfigClientName = confirmedName;
+                    currentConfigName = confirmedName.replace(/\s+/g, '_');
+                    currentConfigClientId = confirmedId;
                 }
-            }
-            // Refresh only after completing any user-link change.
-            // If the config modal is open for this connection, retitle it too.
-            if (currentConfigClientId === clientId &&
-                document.getElementById('configModal').classList.contains('active')) {
-                document.getElementById('configModalTitle').textContent = `${_('config')} — ${result.name}`;
-                currentConfigClientName = result.name;
-                currentConfigName = result.name.replace(/\s+/g, '_');
-            }
-            await loadConnections(true, true); // silent refresh, no overlay
-            showToast(toast[0], toast[1]);
-        } catch (err) {
-            showToast(_('error') + ': ' + err.message, 'error');
+                // Owner links use the confirmed id and stay inside the awaited
+                // callback: the queue must not start another peer mutation.
+                let ownerError = null;
+                let ownerToast = null;
+                let ownerBlocked = false;
+                let ownerStopped = false;
+                if (newUserId !== undefined && newUserId !== (currentAssigned || '')) {
+                    try {
+                        if (currentAssigned) {
+                            const unlinked = await unlinkPeerOwner(
+                                currentAssigned, SERVER_ID, t.protocol, confirmedId);
+                            if (unlinked.ok) {
+                                ownerStopped = unlinked.stopped;
+                                const unlinkedPatch = {
+                                    clientId: confirmedId, assignedUserId: '', assignedUserName: '',
+                                };
+                                if (ownerStopped) unlinkedPatch.enabled = false;
+                                patchPeerRow(confirmedId, t.protocol, unlinkedPatch);
+                                ownerToast = _('conn_unlinked');
+                            } else {
+                                ownerBlocked = true;
+                            }
+                        }
+                        if (newUserId && !ownerBlocked) {
+                            await apiCall(`/api/users/${newUserId}/connections/add`, 'POST', {
+                                server_id: SERVER_ID, protocol: t.protocol,
+                                client_id: confirmedId, name: confirmedName,
+                            });
+                            patchPeerRow(confirmedId, t.protocol, {
+                                clientId: confirmedId, assignedUserId: newUserId,
+                                assignedUserName: newUserName || '',
+                            });
+                            ownerToast = _('conn_linked');
+                        }
+                        // The old active key was stopped only to finalize its
+                        // accounting. Put it back on without asking the user.
+                        if (ownerStopped && !ownerBlocked && wasEnabled) {
+                            await apiCall(`/api/servers/${SERVER_ID}/connections/toggle`, 'POST', {
+                                protocol: t.protocol, client_id: confirmedId, enable: true,
+                            });
+                            patchPeerRow(confirmedId, t.protocol, {
+                                clientId: confirmedId, enabled: true,
+                            });
+                        }
+                    } catch (linkErr) {
+                        ownerError = linkErr;
+                    }
+                }
+                let toast;
+                if (ownerError) {
+                    toast = [peerActionErrorText(ownerError), 'error'];
+                } else if (result && result.speed_warning) {
+                    toast = [ _('error') + ': ' + result.speed_warning, 'error' ];
+                } else {
+                    toast = [ownerToast || _('connection_renamed'), 'success'];
+                }
+                showToast(toast[0], toast[1]);
+                // Telemt identity change rewrites every handler above; one
+                // deferred reload after the confirmed update fixes any markup
+                // a point patch cannot express (rare case only). Wait for the
+                // queue to drain: a reload while another mutation is running
+                // would overwrite its point patch. The periodic poll converges
+                // on its own if the queue is still busy at that moment.
+                if (confirmedId !== t.clientId) {
+                    setTimeout(function () {
+                        if (!peerQueueIdle() || window.connMutating) return;
+                        loadConnections(true, true);
+                    }, 250);
+                }
+            },
+            onError: function (err, t) {
+                window.connMutating = false;
+                closeEditor();
+                showToast(peerActionErrorText(err), 'error');
+                if (t.uncertain) showUncertainPeerState(t);
+            },
+        });
+        if (!queued) {
+            const msg = _('peer_queue_state_failed');
+            closeEditor();
+            showToast(_('error') + ': ' + msg, 'error');
+            throw new Error(msg);
         }
+        markPeerMutation();
     }
 
     function configDownloadStem(payload, clientName) {
@@ -11099,14 +11374,31 @@
     function toggleConnection(clientId, enable, btn) {
         const proto = document.getElementById('connProtoSelect').value;
         const row = btn && btn.closest('.client-item');
-        PeerQueue.enqueue({
+        const queued = PeerQueue.enqueue({
             serverId: SERVER_ID, protocol: proto, clientId: clientId,
             peerName: row ? row.dataset.peerName : clientId,
             action: enable ? 'enable' : 'disable',
+            onResult: function (result, t) {
+                window.connMutating = false;
+                // Trust the server's confirmed state, not the button we clicked.
+                const enabled = result && typeof result.enabled === 'boolean'
+                    ? result.enabled : t.action === 'enable';
+                patchPeerRow(t.clientId, t.protocol, {
+                    clientId: (result && result.client_id) || t.clientId,
+                    enabled: enabled,
+                });
+            },
+            onError: function (err, t) {
+                window.connMutating = false;
+                if (t.uncertain) showUncertainPeerState(t);
+            },
         });
+        if (queued) markPeerMutation();
     }
 
-    window.peerQueueOnIdle = function () { loadConnections(); };
+    // No peerQueueOnIdle full reload here: every confirmed mutation patches
+    // its own row/store, and the normal poll converges the rest. users.html
+    // defines its own hook and must keep it.
 
     // ========== Config Tabs ==========
     function switchConfigTab(tab) {
