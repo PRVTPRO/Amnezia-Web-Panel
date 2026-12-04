@@ -1742,15 +1742,17 @@ class BackupWarpKeyTests(unittest.TestCase):
         # The live identity is read from the absolute path the staged copy
         # came from; relocate that one path for the local run.
         section = section.replace('account="$(dirname "', 'account="$LIVE$(dirname "')
+        # Windows answers to python3 with a store shortcut and nothing else:
+        # the interpreter running these tests stands in, for the test only.
+        shim = 'python3() { python "$@"; }\n' if os.name == 'nt' else ''
         key = PRIVATE_KEY
         own = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
         config = {'outbounds': [bound_config()['outbounds'][0],
                                 {'tag': 'mine', 'protocol': 'wireguard',
                                  'settings': {'secretKey': own}}]}
         config['outbounds'][0]['settings']['secretKey'] = key
-        text = json.dumps(config, indent=2)
 
-        def staged(tmp, account):
+        def staged(tmp, account, text=json.dumps(config, indent=2)):
             for sub in ('host', 'container'):
                 path = pathlib.Path(tmp) / sub / 'opt/amnezia/xray/server.json'
                 path.parent.mkdir(parents=True)
@@ -1760,12 +1762,26 @@ class BackupWarpKeyTests(unittest.TestCase):
                 live.parent.mkdir(parents=True)
                 live.write_text(account, encoding='utf-8')
 
-        def run(tmp):
-            proc = subprocess.run(
-                ['bash', '-c', 'set -eu\numask 077\nwarp_throwaway="$1"\nwork_dir="$2"\nLIVE="$3"\n' + section,
+        def keys(tmp):
+            """The WireGuard keys of both staged copies, in file order, with
+            no sibling left behind."""
+            found = []
+            for sub in ('host', 'container'):
+                path = pathlib.Path(tmp) / sub / 'opt/amnezia/xray/server.json'
+                outbounds = json.loads(path.read_text(encoding='utf-8'))['outbounds']
+                found.append([item['settings']['secretKey'] for item in outbounds])
+                self.assertFalse(pathlib.Path(str(path) + '.awp-scrub').exists())
+            return found
+
+        def run(tmp, path=None):
+            return subprocess.run(
+                ['bash', '-c', 'set -eu\numask 077\n' + ('' if path else shim)
+                 + 'warp_throwaway="$1"\nwork_dir="$2"\nLIVE="$3"\n' + section,
                  'scrub', ws.warp_throwaway_key(), tmp, tmp + '/live'],
-                capture_output=True, text=True, timeout=60)
-            return proc
+                capture_output=True, text=True, timeout=60,
+                env=dict(os.environ, PATH=path) if path else None)
+
+        both = [[ws.warp_throwaway_key(), own]] * 2
 
         # The identity as wgcf writes it, single quotes and all, and as a
         # hand-written file may have it: with either only the WARP key goes.
@@ -1775,23 +1791,37 @@ class BackupWarpKeyTests(unittest.TestCase):
             with self.subTest(account=account[:16]), tempfile.TemporaryDirectory() as tmp:
                 staged(tmp, account)
                 self.assertEqual(run(tmp).returncode, 0)
-                for sub in ('host', 'container'):
-                    outbounds = json.loads((pathlib.Path(tmp) / sub / 'opt/amnezia/xray/server.json').read_text(encoding='utf-8'))['outbounds']
-                    self.assertEqual(outbounds[0]['settings']['secretKey'], ws.warp_throwaway_key())
-                    self.assertEqual(outbounds[1]['settings']['secretKey'], own)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            staged(tmp, None)                      # identity gone: scrub everything
-            self.assertEqual(run(tmp).returncode, 0)
-            outbounds = json.loads((pathlib.Path(tmp) / 'host/opt/amnezia/xray/server.json').read_text(encoding='utf-8'))['outbounds']
-            self.assertEqual([o['settings']['secretKey'] for o in outbounds],
-                             [ws.warp_throwaway_key()] * 2)
+                self.assertEqual(keys(tmp), both)
 
         with tempfile.TemporaryDirectory() as tmp:
             staged(tmp, "private_key = 's|d \\1 &x'\n")   # unparsable: as good as gone
             self.assertEqual(run(tmp).returncode, 0)
-            outbounds = json.loads((pathlib.Path(tmp) / 'host/opt/amnezia/xray/server.json').read_text(encoding='utf-8'))['outbounds']
-            self.assertEqual(outbounds[0]['settings']['secretKey'], ws.warp_throwaway_key())
+            self.assertEqual(keys(tmp), both)
+
+        # The identity gone: the outbound is found by its tag, wherever in it
+        # the tag is written and however the file is laid out, and the keys
+        # of the operator's own outbounds stay theirs. This used to scrub
+        # every WireGuard key of the configuration.
+        tunnel = {'protocol': 'wireguard', 'settings': {'secretKey': key}, 'tag': 'warp-out'}
+        mixed = {'outbounds': [config['outbounds'][1], tunnel,
+                               {'tag': 'mine2', 'protocol': 'wireguard',
+                                'settings': {'secretKey': own}}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            staged(tmp, None, json.dumps(mixed, separators=(',', ':')))
+            self.assertEqual(run(tmp).returncode, 0)
+            self.assertEqual(keys(tmp), [[own, ws.warp_throwaway_key(), own]] * 2)
+
+        # Nothing to parse it with: no backup, and no key touched at all.
+        with tempfile.TemporaryDirectory() as tmp:
+            staged(tmp, None)
+            bin_dir = pathlib.Path(tmp) / 'bin'
+            bin_dir.mkdir()
+            (bin_dir / 'python3').write_text('#!/bin/sh\nexit 127\n', encoding='utf-8',
+                                             newline='\n')
+            os.chmod(bin_dir / 'python3', 0o755)    # a command only with the bit
+            proc = run(tmp, str(bin_dir) + os.pathsep + os.environ.get('PATH', ''))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(keys(tmp), [[key, own]] * 2)
 
     def test_restore_reports_a_tunnel_in_the_archive(self):
         from managers.backup_manager import BackupManager
