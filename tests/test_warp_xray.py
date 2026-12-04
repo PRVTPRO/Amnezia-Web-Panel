@@ -1267,6 +1267,77 @@ class XrayRuntimeTests(unittest.TestCase):
         # why the link failed matters less than the instance being cut off
         self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
 
+    # A link that comes to nothing leaves on the card what the configuration
+    # is left carrying.
+    def test_a_link_tried_again_after_a_stop_still_finds_the_instance_cut_off(self):
+        # The panel stopped after the configuration changed and before the
+        # link was recorded, under the build that left no note of it. Tried
+        # again, there is nothing to prove and nothing to write; and when the
+        # live core carries nothing the instance is as cut off as before.
+        # The record used to clear it here.
+        self.with_identity()
+        self.host.files[CONFIG_PATH] = json.dumps(bound_config())
+        def mark(state):
+            ws.proto_record(state, 'srv-1', 'xray')['warp']['registered'] = True
+        self.store.mutate(mark)
+        self.host.probe_trace = ''
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual((self.host.writes, self.host.scripts), ([], []))
+        self.assertTrue(ws.config_warp_bound(self.live()))
+        record = self.record()
+        self.assertIsNone(ws.warp_link(record))
+        self.assertTrue(record['warp']['needs_rebind'])
+        self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
+        # what a cut-off instance asks for: repair brings it back linked
+        self.host.probe_trace = None
+        run_coro(self.runtime.repair(0, 'srv-1', 'xray'))
+        self.assertTrue(ws.warp_link(self.record())['active'])
+        self.assertFalse(self.record()['warp']['needs_rebind'])
+
+    def test_a_stop_right_after_the_configuration_changed_finds_the_instance_marked(self):
+        # The note goes down right before the configuration changes, so a
+        # panel that stops anywhere after it leaves the card saying the
+        # instance is cut off, with repair to adopt the tunnel.
+        self.with_identity()
+        made = self.runtime.xray_manager_factory
+        def stopped(ssh, protocol):
+            manager = made(ssh, protocol)
+            def stop(*_, **__):
+                raise KeyboardInterrupt('the panel stopped here')
+            manager.warp_probe = stop
+            return manager
+        self.runtime.xray_manager_factory = stopped
+        with self.assertRaises(KeyboardInterrupt):
+            run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertTrue(ws.config_warp_bound(self.live()))
+        record = self.record()
+        self.assertIsNone(ws.warp_link(record))
+        self.assertTrue(record['warp']['needs_rebind'])
+        self.assertEqual(record['warp']['repair_state'],
+                         {'state': 'error', 'last_error': 'srv_warp_needs_rebind',
+                          'queue_reason': None})
+
+    def test_a_refused_link_leaves_a_cut_off_instance_cut_off(self):
+        self.restored()
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual(self.host.writes, [])
+        record = self.record()
+        self.assertTrue(record['warp']['needs_rebind'])
+        self.assertIsNone(ws.warp_link(record))
+        self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
+
+    def test_a_link_taken_back_leaves_a_cut_off_instance_cut_off(self):
+        self.restored()
+        self.host.alive.add(PRIVATE_KEY)
+        self.host.probe_trace = ''      # proven and written, and the live core says no
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual(len(self.host.writes), 2)
+        self.assertEqual(live_secret(self.live()), ws.warp_throwaway_key())
+        record = self.record()
+        self.assertTrue(record['warp']['needs_rebind'])
+        self.assertIsNone(ws.warp_link(record))
+        self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
+
     # A tunnel the operator wired in by hand shares the outbound's tag with
     # the panel's. What happens to it when a link is refused, fails and is
     # undone, or was never made: nothing.

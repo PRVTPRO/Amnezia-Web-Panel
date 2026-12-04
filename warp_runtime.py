@@ -1680,26 +1680,48 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
     async def _link_xray(self, server, uid, protocol):
         state = self.state_store.load()
-        if ws.warp_link(ws.proto_record(state, uid, protocol)):
+        record = ws.proto_record(state, uid, protocol)
+        if ws.warp_link(record):
             raise ws.SrvWarpError('srv_warp_xor_conflict', 409)
+        # What the card said of the instance before the link touched anything:
+        # a link that comes to nothing leaves a cut-off instance cut off.
+        was_cut_off = bool(record['warp'].get('needs_rebind'))
         # Everything that can fail goes through the same undo, a stopped
         # container or an exhausted registration quota included: the reason
         # ends up on the card instead of in the log alone.
-        before, written = None, []
+        before, written, stale = None, [], None
+
+        def about_to_write():
+            written.append(True)
+            # From here to the record below, the configuration may carry the
+            # tunnel with no link recorded. Should the panel stop in between,
+            # the card has to find the instance cut off, not free to link.
+            def bound_uncommitted(state):
+                warp = ws.proto_record(state, uid, protocol)['warp']
+                warp['needs_rebind'] = True
+                warp['repair_state'] = {
+                    'state': 'error', 'last_error': 'srv_warp_needs_rebind',
+                    'queue_reason': None,
+                }
+            self.state_store.mutate(bound_uncommitted)
+
         try:
             manager = await self._xray_ready(server, uid, protocol, 'link')
             before = await asyncio.to_thread(manager.live_config)
             bound, stale = await asyncio.to_thread(manager.warp_stale)
             probe = await self._bind_xray(manager, protocol, bound, stale,
-                                          lambda: written.append(True))
+                                          about_to_write)
         except ws.SrvWarpError as exc:
             await self._undo_xray_link(server, uid, protocol, exc.code,
-                                       before, written)
+                                       before=before, written=written,
+                                       stale=stale, was_cut_off=was_cut_off)
             raise
         except Exception as exc:
             logger.exception("warp link failed for %s/%s", uid, protocol)
             await self._undo_xray_link(server, uid, protocol,
-                                       'srv_warp_link_failed', before, written)
+                                       'srv_warp_link_failed', before=before,
+                                       written=written, stale=stale,
+                                       was_cut_off=was_cut_off)
             raise ws.SrvWarpError('srv_warp_link_failed', 502,
                                   message=str(exc)[:200]) from exc
 
@@ -1714,7 +1736,8 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         self.state_store.mutate(mark)
 
     async def _undo_xray_link(self, server, uid, protocol, error_code,
-                              before=None, written=()):
+                              before=None, written=(), stale=None,
+                              was_cut_off=False):
         """Take back an Xray link that did not hold: the live configuration
         as it was first, then the record.
 
@@ -1722,8 +1745,18 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         anything to take back. What it was is put back as it was, a tunnel
         of the instance's own included: the first servers had one, and a
         refused link used to strip it for sharing the outbound's tag.
+
+        What the record says afterwards follows from what the configuration
+        is left carrying, not from how far the link got. The panel's tunnel
+        that could not be taken back cuts the instance off, and so does the
+        one that was there before in two cases: the card already said so, or
+        -- nothing having been written -- it was the identity's own tunnel
+        and the live core would not carry a request through it. That is what
+        a link interrupted after the configuration changed looks like when
+        it is tried again, and the record used to clear it as an instance
+        free to link.
         """
-        direct = True
+        cut_off = True
         if written:
             try:
                 manager = await self._manager(server, protocol)
@@ -1733,16 +1766,22 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 # so the instance stays cut off and the card has to say so.
                 logger.exception("warp link rollback failed for %s/%s",
                                  uid, protocol)
-                direct = False
+            else:
+                cut_off = was_cut_off
+        else:
+            # A tunnel that was there and is the identity's own: nothing was
+            # proved or written, so it was the live probe that refused.
+            cut_off = was_cut_off or (
+                stale is False and ws.config_warp_bound(before))
 
         def clear(state):
             rec = ws.proto_record(state, uid, protocol)
             rec['warp_link'] = None
-            rec['warp']['needs_rebind'] = not direct
+            rec['warp']['needs_rebind'] = cut_off
             rec['warp']['repair_state'] = {
                 'state': 'error',
                 # The instance being cut off outranks why the link failed.
-                'last_error': 'srv_warp_needs_rebind' if not direct else error_code,
+                'last_error': 'srv_warp_needs_rebind' if cut_off else error_code,
                 'queue_reason': None,
             }
 
