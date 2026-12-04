@@ -389,10 +389,11 @@ def _ip_allowed(client_ip, entries):
     return False
 
 
+# This constant intentionally mirrors nginx's stock response byte-for-byte.
 _PANEL_NOT_FOUND_BODY = (
-    b'<html>\n<head><title>404 Not Found</title></head>\n'
-    b'<body>\n<center><h1>404 Not Found</h1></center>\n'
-    b'<hr><center>nginx</center>\n</body>\n</html>\n')
+    b'<html>\r\n<head><title>404 Not Found</title></head>\r\n'
+    b'<body>\r\n<center><h1>404 Not Found</h1></center>\r\n'
+    b'<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n')
 
 
 def _panel_access_denied(kind):
