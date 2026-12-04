@@ -2374,6 +2374,9 @@
                     </div>
                 </div>
                 {% if current_user and current_user.role == 'admin' %}
+                {% if worker_configured | default(false) %}
+                <a class="btn btn-secondary btn-sm srv-status-btn" href="/server/{{ server_id }}/worker">Worker</a>
+                {% endif %}
                 <button class="btn btn-sm ssh-trust-btn srv-status-btn" type="button" id="sshTrustBtn"
                         onclick="openSSHTrustModal()" data-state="loading">
                     <span class="ssh-trust-dot" id="sshTrustDot"></span>
@@ -3326,6 +3329,17 @@
             <button class="modal-close" onclick="closeModal('marketplaceModal')">×</button>
         </div>
         <div id="marketplaceContent"></div>
+        {% if current_user and current_user.role == 'admin' %}
+        <div class="marketplace-category">
+            <div class="marketplace-grid">
+                <article class="marketplace-app-card">
+                    <h3 class="marketplace-app-title">Worker</h3>
+                    <p class="marketplace-app-desc">{{ _('worker_marketplace_desc') }}</p>
+                    <a class="btn btn-secondary btn-sm" href="/server/{{ server_id }}/worker">{{ _('worker_open') }}</a>
+                </article>
+            </div>
+        </div>
+        {% endif %}
     </div>
 </div>
 

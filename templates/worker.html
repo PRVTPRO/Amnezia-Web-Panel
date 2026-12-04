@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% from "_ui_icons.html" import ui_icon %}
+
+{% block title_extra %} — Worker · {{ server.name }}{% endblock %}
+
+{% block head_extra %}
+<link rel="stylesheet" href="/static/css/worker.css?v={{ static_v }}">
+{% endblock %}
+
+{% block content %}
+<a href="/server/{{ server_id }}" class="back-link">← {{ server.name }}</a>
+<div id="worker" data-server-id="{{ server_id }}" data-configured="{{ 'true' if worker_configured else 'false' }}">
+    <header class="card worker-header">
+        <h1>{{ ui_icon('server', 22) }} Worker <span class="badge badge-secondary">{{ _('worker_read_only') }}</span></h1>
+        {% if worker_configured %}
+        <span id="worker-health" class="badge badge-info" role="status">{{ _('worker_checking') }}</span>
+        {% endif %}
+    </header>
+    <noscript><p class="card">{{ _('worker_js_required') }}</p></noscript>
+
+    {% if not worker_configured %}
+    <section class="card worker-setup-card" aria-labelledby="worker-setup-title">
+        <div class="worker-setup-heading">
+            <div>
+                <h2 id="worker-setup-title">{{ _('worker_setup_title') }}</h2>
+                <p class="text-secondary">{{ _('worker_setup_intro') }}</p>
+            </div>
+            <div class="worker-mode-switch" role="radiogroup" aria-label="{{ _('worker_mode_label') }}">
+                <label class="worker-mode-option"><input type="radio" name="worker-mode" value="install" checked><span>{{ _('worker_install_mode') }}</span></label>
+                <label class="worker-mode-option"><input type="radio" name="worker-mode" value="connect"><span>{{ _('worker_connect_mode') }}</span></label>
+            </div>
+        </div>
+        <form id="worker-setup-form" method="post" autocomplete="off">
+            <fieldset id="worker-install-fields" class="worker-mode-fields" data-mode="install">
+                <legend>{{ _('worker_install_title') }}</legend>
+                <p class="text-secondary">{{ _('worker_install_intro') }}</p>
+                <div class="worker-form-grid">
+                    <div class="form-group"><label class="form-label" for="worker-bind-ip">{{ _('worker_bind_ip') }}</label><input class="form-input" id="worker-bind-ip" type="text" dir="ltr" maxlength="15" placeholder="203.0.113.10"></div>
+                    <div class="form-group"><label class="form-label" for="worker-install-port">{{ _('worker_https_port') }}</label><input class="form-input" id="worker-install-port" dir="ltr" type="number" min="1024" max="65535" step="1" value="{{ worker_port | default(19443) }}"></div>
+                </div>
+            </fieldset>
+            <fieldset id="worker-connect-fields" class="worker-mode-fields" data-mode="connect" hidden>
+                <legend>{{ _('worker_connect_title') }}</legend>
+                <p class="text-secondary">{{ _('worker_connect_intro') }} <a href="#worker-setup">{{ _('worker_setup_link') }}</a></p>
+                <div class="worker-form-grid">
+                    <div class="form-group"><label class="form-label" for="worker-port">{{ _('worker_https_port') }}</label><input class="form-input" id="worker-port" name="port" dir="ltr" type="number" min="1" max="65535" step="1" value="{{ worker_port | default(19443) }}"></div>
+                    <div class="form-group worker-form-wide"><label class="form-label" for="worker-certificate">{{ _('worker_certificate') }}</label><textarea class="form-textarea font-mono" id="worker-certificate" name="certificate" dir="ltr" rows="4" aria-describedby="worker-setup"></textarea></div>
+                    <div class="form-group"><label class="form-label" for="worker-token">{{ _('worker_token') }}</label><input class="form-input" id="worker-token" name="token" dir="ltr" type="password" autocomplete="off"></div>
+                </div>
+            </fieldset>
+            <button type="submit" id="worker-setup-submit" class="btn btn-primary">{{ _('worker_install_button') }}</button>
+            <p id="worker-setup-status" class="worker-message" role="status"></p>
+        </form>
+        <div id="worker-setup" class="worker-setup-note text-secondary text-sm"><h3>{{ _('worker_setup_title') }}</h3><p>{{ _('worker_setup_instructions') }}</p><p><a href="https://github.com/PRVTPRO/Amnezia-Web-Panel#docker-worker">{{ _('worker_manual_guide') }}</a></p></div>
+    </section>
+
+    {% else %}
+    <div class="worker-layout">
+        <nav class="card worker-nav" aria-label="{{ _('worker_sections') }}">
+            {% set worker_sections = [
+                ('containers', 'box', _('worker_containers')), ('images', 'image', _('worker_images')),
+                ('networks', 'network', _('worker_networks')), ('volumes', 'hard-drive', _('worker_volumes')),
+                ('stacks', 'layers', _('worker_stacks')), ('events', 'activity', _('worker_events')),
+                ('host', 'server', _('worker_host'))
+            ] %}
+            {% for section, icon, label in worker_sections %}
+            <button type="button" class="btn btn-secondary" data-section="{{ section }}"
+                {% if loop.first %}aria-current="true"{% endif %}>{{ ui_icon(icon, 19) }}<span>{{ label }}</span></button>
+            {% endfor %}
+        </nav>
+        <section class="card worker-inventory" aria-labelledby="worker-section-title">
+            <div class="worker-toolbar">
+                <h2 id="worker-section-title">{{ _('worker_containers') }}</h2>
+                <div class="worker-tools">
+                    <div class="worker-search-field">
+                        {{ ui_icon('search') }}
+                        <input type="search" class="form-input" id="worker-search" aria-label="{{ _('worker_search_label') }}" placeholder="{{ _('worker_search_placeholder') }}" autocomplete="off">
+                    </div>
+                    <button type="button" id="worker-refresh" class="btn btn-secondary" aria-label="{{ _('refresh') }}" title="{{ _('refresh') }}">
+                        {{ ui_icon('refresh') }}<span>{{ _('refresh') }}</span>
+                    </button>
+                </div>
+            </div>
+            <p class="worker-message" id="worker-inventory-status" role="status">{{ _('worker_loading') }}</p>
+            <div id="worker-table-wrap" class="worker-table-wrap" tabindex="0" role="region" aria-labelledby="worker-section-title" hidden>
+                <table id="worker-table">
+                    <thead></thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+            <div id="worker-pagination" class="worker-pagination" hidden>
+                <span id="worker-page-summary" class="text-secondary text-sm" role="status"></span>
+                <div class="flex gap-sm">
+                    <button type="button" class="btn btn-secondary btn-sm" id="worker-prev">{{ _('worker_previous') }}</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="worker-next">{{ _('worker_next') }}</button>
+                </div>
+            </div>
+        </section>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}<script src="/static/js/worker.js?v={{ static_v }}" defer></script>{% endblock %}

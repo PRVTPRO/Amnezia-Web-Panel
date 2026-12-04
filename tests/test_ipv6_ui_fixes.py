@@ -397,7 +397,43 @@ CONFIG_NAME_KEYS = {
 XRAY_WARP_EGRESS_KEYS = {'srv_warp_err_needs_rebind', 'srv_warp_instance_egress',
                          'srv_warp_err_profile_invalid', 'srv_warp_err_arch_unsupported'}
 
-# I1 masking block (per-instance special-junk packet): install and settings.
+WORKER_KEYS = {
+    'worker_action', 'worker_architecture', 'worker_attachable', 'worker_bind_ip',
+    'worker_certificate', 'worker_checking', 'worker_connect_button',
+    'worker_connect_failed', 'worker_connect_intro', 'worker_connect_title',
+    'worker_connected', 'worker_connecting', 'worker_containers',
+    'worker_containers_paused', 'worker_containers_running', 'worker_containers_stopped',
+    'worker_cpu_cores', 'worker_created', 'worker_credentials_required',
+    'worker_docker_version', 'worker_driver', 'worker_empty', 'worker_events',
+    'worker_forbidden', 'worker_host', 'worker_hostname', 'worker_https_port',
+    'worker_image', 'worker_images', 'worker_install_button', 'worker_install_configured',
+    'worker_install_conflict', 'worker_install_docker_build', 'worker_install_docker_start',
+    'worker_install_failed', 'worker_install_files', 'worker_install_https',
+    'worker_install_intro', 'worker_install_invalid', 'worker_install_invalid_address',
+    'worker_install_node_busy', 'worker_install_not_ready', 'worker_install_output',
+    'worker_install_request_large', 'worker_install_requirements', 'worker_install_running',
+    'worker_install_server_changed', 'worker_install_ssh_connect', 'worker_install_ssh_trust',
+    'worker_install_staging', 'worker_install_storage', 'worker_install_sudo',
+    'worker_install_timeout', 'worker_install_title', 'worker_installing',
+    'worker_setup_intro', 'worker_mode_label', 'worker_install_mode', 'worker_connect_mode',
+    'worker_inventory_unavailable', 'worker_ipv4_gateway', 'worker_ipv4_subnet',
+    'worker_ipv6_gateway', 'worker_ipv6_subnet', 'worker_js_required',
+    'worker_kernel_version', 'worker_load_failed', 'worker_loading', 'worker_manual_guide',
+    'worker_marketplace_desc', 'worker_mem_total', 'worker_networks', 'worker_next',
+    'worker_no', 'worker_no_matches', 'worker_not_configured', 'worker_not_found',
+    'worker_online', 'worker_open', 'worker_operating_system', 'worker_os_type',
+    'worker_page_summary', 'worker_ports', 'worker_previous', 'worker_property',
+    'worker_read_only', 'worker_running', 'worker_scope', 'worker_search_label',
+    'worker_search_placeholder', 'worker_sections', 'worker_settings_health_failed',
+    'worker_settings_invalid', 'worker_settings_request_large', 'worker_settings_server_changed',
+    'worker_setup_instructions', 'worker_setup_link', 'worker_setup_title', 'worker_size',
+    'worker_stack', 'worker_stacks', 'worker_state', 'worker_state_created',
+    'worker_state_dead', 'worker_state_exited', 'worker_state_paused',
+    'worker_state_removing', 'worker_state_restarting', 'worker_state_running',
+    'worker_system', 'worker_tags', 'worker_time', 'worker_token', 'worker_type',
+    'worker_unavailable', 'worker_used', 'worker_value', 'worker_volumes', 'worker_yes',
+}
+
 AWG_I1_KEYS = {
     'awg_i1_ascii_only', 'awg_i1_auto_badge', 'awg_i1_bad_tag',
     'awg_i1_badge_custom', 'awg_i1_canonical_tag',
@@ -766,6 +802,7 @@ class TestC6Translations(unittest.TestCase):
                                     - RELEASE_1811_KEYS - USER_LIMIT_KEYS - TELEGRAM_ACCOUNT_KEYS
                                     - LIFECYCLE_FENCE_KEYS - STORAGE_KEYS
                                     - SUBSCRIPTION_KEYS - CLOSE_KEYS
+                                    - WORKER_KEYS
                                     - SSH_HELP_KEYS - SMARTROUTE_TIMER_KEYS
                                     - SMARTROUTE_V2_KEYS
                                     - IPV4_POLICY_KEYS - SRV_CARD_CONTAINER_KEYS
@@ -782,6 +819,7 @@ class TestC6Translations(unittest.TestCase):
             for key in (NEW_KEYS | PANEL_ACCESS_KEYS | PROTOCOL_UNINSTALL_KEYS
                         | TORRENT_GUARD_KEYS | TORRENT_PLUGIN_KEYS | AWG_I1_KEYS | USER_LIMIT_KEYS | TELEGRAM_ACCOUNT_KEYS
                         | LIFECYCLE_FENCE_KEYS | SUBSCRIPTION_KEYS | CLOSE_KEYS
+                        | WORKER_KEYS
                         | SMARTROUTE_TIMER_KEYS | SMARTROUTE_V2_KEYS | IPV4_POLICY_KEYS
                         | SRV_WARP_INSTANCE_KEYS | SRV_WARP_IMPORT_KEYS
                         | LAZY_EDITOR_KEYS | SRV_CARD_CONTAINER_KEYS

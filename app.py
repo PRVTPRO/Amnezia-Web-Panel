@@ -55,6 +55,7 @@ import public_port_forward
 from managers.ssh_manager import SSHManager, configure_jump_resolver
 from managers import ssh_trust
 from managers import split_tunnel
+from managers import worker_client, worker_install
 from managers.awg_manager import (AWGManager, ensure_start_script_executable,
                                   normalize_special_junk)
 from managers.awg_junk import (
@@ -389,9 +390,9 @@ def _ip_allowed(client_ip, entries):
 
 
 _PANEL_NOT_FOUND_BODY = (
-    b'<html>\r\n<head><title>404 Not Found</title></head>\r\n'
-    b'<body>\r\n<center><h1>404 Not Found</h1></center>\r\n'
-    b'<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n')
+    b'<html>\n<head><title>404 Not Found</title></head>\n'
+    b'<body>\n<center><h1>404 Not Found</h1></center>\n'
+    b'<hr><center>nginx</center>\n</body>\n</html>\n')
 
 
 def _panel_access_denied(kind):
@@ -3706,6 +3707,10 @@ def _script_json(value):
 
 def tpl(request, template, **kwargs):
     data = load_data()
+    if 'servers' in kwargs:
+        # Some templates serialize this list into browser-side JavaScript.
+        kwargs['servers'] = [{k: v for k, v in server.items() if k != 'worker'}
+                             for server in kwargs['servers']]
     lang = request.cookies.get('lang', 'en')
     ctx = {
         'request': request,
@@ -5536,7 +5541,24 @@ async def server_detail(request: Request, server_id: int):
                users=users_list,
                copy_targets=_instance_copy_targets(data, server_id),
                warp_import_sources=_warp_import_sources(data, server_id),
-               torrent_plugin=torrent_plugin.status(server))
+               torrent_plugin=torrent_plugin.status(server),
+               worker_configured=bool(server.get('worker')))
+
+
+@app.get('/server/{server_id}/worker', response_class=HTMLResponse, tags=["Worker"])
+async def worker_page(request: Request, server_id: int):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse(url='/login', status_code=302)
+    if user['role'] != 'admin':
+        return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    servers = load_data()['servers']
+    if not 0 <= server_id < len(servers):
+        return JSONResponse({'error': 'Server not found'}, status_code=404)
+    server = servers[server_id]
+    return tpl(request, 'worker.html', server={'host': server['host'], 'name': server.get('name') or server['host']},
+               server_id=server_id, worker_configured=bool(server.get('worker')),
+               worker_port=(server.get('worker') or {}).get('port', worker_client.DEFAULT_PORT))
 
 
 @app.get('/users', response_class=HTMLResponse, tags=["System Templates"])
@@ -5978,6 +6000,128 @@ async def api_ssh_onboarding_confirm(request: Request, req: SSHOnboardingConfirm
         return _trust_error_response(exc, endpoint)
 
 
+class WorkerSettings(BaseModel):
+    port: int = Field(default=worker_client.DEFAULT_PORT, ge=1, le=65535)
+    certificate: str = Field(min_length=1, max_length=8192)
+    token: str = Field(min_length=32, max_length=128)
+
+
+class WorkerInstallRequest(BaseModel):
+    port: int = Field(default=worker_client.DEFAULT_PORT, ge=1024, le=65535)
+    bind_ip: str = Field(max_length=15)
+
+
+WORKER_INSTALLING = set()
+
+
+@app.post('/api/servers/{server_id}/worker/install', tags=["Worker"])
+async def api_worker_install(request: Request, server_id: int):
+    lang = request.cookies.get('lang', 'en')
+    user = _check_admin(request)
+    if not user or user['role'] != 'admin' or not worker_client.allowed_origin(
+        request.headers.get('origin'), request.headers.get('host')
+    ):
+        return JSONResponse({'error': _t('worker_forbidden', lang)}, status_code=403)
+    try:
+        raw = bytearray()
+        async for part in request.stream():
+            if len(raw) + len(part) > 1024:
+                return JSONResponse({'error': _t('worker_install_request_large', lang)}, status_code=413)
+            raw.extend(part)
+        params = WorkerInstallRequest.model_validate_json(raw)
+        bind_ip = worker_install.private_bind_ip(params.bind_ip)
+    except ValueError:
+        return JSONResponse({'error': _t('worker_install_invalid_address', lang)}, status_code=422)
+    servers = load_data()['servers']
+    if not 0 <= server_id < len(servers):
+        return JSONResponse({'error': _t('server_not_found', lang)}, status_code=404)
+    server = servers[server_id]
+    if server.get('worker'):
+        return JSONResponse({'error': _t('worker_install_configured', lang)}, status_code=409)
+    key = server['host']
+    if key in WORKER_INSTALLING:
+        return JSONResponse({'error': _t('worker_install_running', lang)}, status_code=409)
+    WORKER_INSTALLING.add(key)
+    try:
+        settings = await asyncio.to_thread(worker_install.install_worker, server, params.port, bind_ip,
+                                                                                        ssh_factory=lambda: get_ssh(server))
+        async with DATA_LOCK:
+            data = load_data()
+            if not 0 <= server_id < len(data['servers']) or data['servers'][server_id] != server:
+                return JSONResponse({'error': _t('worker_install_server_changed', lang)}, status_code=409)
+            data['servers'][server_id]['worker'] = settings
+            save_data(data)
+    except worker_install.InstallError as exc:
+        reason = exc.args[0] if exc.args else None
+        if isinstance(reason, worker_install.InstallFailure):
+            message = _t(reason.value, lang)
+        else:
+            message = _t('worker_install_failed', lang)
+        return JSONResponse({'error': message}, status_code=502)
+    except ValueError:
+        return JSONResponse({'error': _t('worker_install_invalid', lang)}, status_code=422)
+    finally:
+        WORKER_INSTALLING.discard(key)
+    return {'status': 'ok'}
+
+
+@app.post('/api/servers/{server_id}/worker/settings', tags=["Worker"])
+async def api_worker_settings(request: Request, server_id: int):
+    lang = request.cookies.get('lang', 'en')
+    user = _check_admin(request)
+    if not user or user['role'] != 'admin' or not worker_client.allowed_origin(
+        request.headers.get('origin'), request.headers.get('host')
+    ):
+        return JSONResponse({'error': _t('worker_forbidden', lang)}, status_code=403)
+    servers = load_data()['servers']
+    if not 0 <= server_id < len(servers):
+        return JSONResponse({'error': _t('server_not_found', lang)}, status_code=404)
+    server = servers[server_id]
+    try:
+        raw = bytearray()
+        async for part in request.stream():
+            if len(raw) + len(part) > 16384:
+                return JSONResponse({'error': _t('worker_settings_request_large', lang)}, status_code=413)
+            raw.extend(part)
+        settings = WorkerSettings.model_validate_json(raw).model_dump()
+    except ValueError:
+        return JSONResponse({'error': _t('worker_settings_invalid', lang)}, status_code=422)
+    try:
+        worker = worker_client.WorkerClient(server['host'], settings)
+        await asyncio.to_thread(worker.get, 'health')
+    except (httpx.HTTPError, OSError, ValueError):
+        return JSONResponse({'error': _t('worker_settings_health_failed', lang)},
+                            status_code=502)
+    async with DATA_LOCK:
+        data = load_data()
+        if not 0 <= server_id < len(data['servers']) or data['servers'][server_id] != server:
+            return JSONResponse({'error': _t('worker_settings_server_changed', lang)}, status_code=409)
+        data['servers'][server_id]['worker'] = settings
+        save_data(data)
+    return {'status': 'ok'}
+
+
+@app.get('/api/servers/{server_id}/worker/{section}', tags=["Worker"])
+async def api_worker_section(request: Request, server_id: int, section: str):
+    lang = request.cookies.get('lang', 'en')
+    user = _check_admin(request)
+    if not user or user['role'] != 'admin':
+        return JSONResponse({'error': _t('worker_forbidden', lang)}, status_code=403)
+    servers = load_data()['servers']
+    if section not in worker_client.SECTIONS or not 0 <= server_id < len(servers):
+        return JSONResponse({'error': _t('worker_not_found', lang)}, status_code=404)
+    server = servers[server_id]
+    if not server.get('worker'):
+        return JSONResponse({'error': _t('worker_not_configured', lang)}, status_code=404)
+    try:
+        settings = server['worker']
+        address = settings.get('address')
+        worker = worker_client.WorkerClient(worker_install.private_bind_ip(address) if address else server['host'], settings)
+        return JSONResponse(await asyncio.to_thread(worker.get, section), headers={'Cache-Control': 'no-store'})
+    except (httpx.HTTPError, OSError, ValueError):
+        return JSONResponse({'error': _t('worker_inventory_unavailable', lang)}, status_code=502)
+
+
 def _ssh_trust_admin(request):
     # Keep session/Bearer authorization; reject cross-origin browser writes.
     origin = request.headers.get('origin')
@@ -6357,6 +6501,8 @@ async def api_edit_server(request: Request, server_id: int, req: EditServerReque
                     if current is None or any(current.get(k) != server.get(k) for k in
                                               ('host', 'ssh_port', 'username', 'password', 'private_key', 'ssh_credentials')):
                         return JSONResponse({'error': 'Server changed during verification'}, status_code=409)
+                    if current['host'] != new_host:
+                        current.pop('worker', None)
                     current.update(name=new_name, host=new_host, ssh_port=new_port,
                                    username=new_user, server_info=server_info)
                     current.pop('password', None)
