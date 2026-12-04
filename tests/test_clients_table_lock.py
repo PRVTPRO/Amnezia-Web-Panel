@@ -81,12 +81,12 @@ def save_last(sync):
     def wrap(mgr, method_name, protocol_aware):
         original = getattr(type(mgr), method_name)
 
-        def wrapped(*args):
+        def wrapped(*args, **kwargs):
             # args: (protocol_type, clients_table) for AWG, (table) for WG
             sync['both_read'].wait(10)
             if protocol_aware:
-                return original(mgr, args[0], args[1])
-            return original(mgr, args[0])
+                return original(mgr, args[0], args[1], **kwargs)
+            return original(mgr, args[0], **kwargs)
         setattr(mgr, method_name, wrapped)
     return wrap
 

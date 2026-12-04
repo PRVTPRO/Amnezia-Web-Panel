@@ -15433,8 +15433,8 @@ async def api_rename_connection(request: Request, server_id: int, req: RenameCon
                 ssh.connect()
                 manager = get_protocol_manager(ssh, req.protocol)
                 if awg_rename and req.max_speed >= 0:
-                    # One serialized table write handles name and speed; a
-                    # second set_speed_limit would race this rename.
+                    # Один сериализованный write берёт имя и скорость сразу:
+                    # второй set_speed_limit гнался бы с этим rename.
                     result = _manager_call(manager, 'rename_client', req.protocol,
                                            req.client_id, new_name,
                                            max_speed=req.max_speed) or {}
