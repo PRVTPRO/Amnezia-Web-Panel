@@ -12633,7 +12633,14 @@
             // (dozens of SSH commands each): the page is already filled in
             // when they land.
             ProbeQueue.background('ip', 90, () => loadIpStatus(), 25000);
-            if (!pluginCacheFresh()) {
+            if (pluginCacheFresh()) {
+                // The probe is skipped, but the cached answer must still paint
+                // the badge. Otherwise a reload within the 12-hour window
+                // leaves the button in its loading state with a grey dot
+                // forever, even though the plugins are up to date.
+                const cached = readAwgPluginCache();
+                if (cached && cached.data) applyAwgPluginStatus(cached.data);
+            } else {
                 ProbeQueue.background('plugin', 95, () => loadAwgPluginStatus(), 30000);
             }
         });

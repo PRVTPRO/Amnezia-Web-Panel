@@ -27,6 +27,15 @@ class AwgPluginIndicatorTests(unittest.TestCase):
             self.source,
         )
 
+    def test_warm_cache_paints_the_badge_instead_of_skipping_it(self):
+        """Reload within the 12-hour cache window must not leave the dot grey."""
+        start = self.source.index("if (pluginCacheFresh()) {")
+        block = self.source[start:self.source.index("            }\n", start)]
+        self.assertIn("readAwgPluginCache()", block)
+        self.assertIn("applyAwgPluginStatus(cached.data)", block)
+        self.assertIn("setAwgPluginButton", self.source)
+        self.assertIn("btn.dataset.state = state", self.source)
+
 
 if __name__ == '__main__':
     unittest.main()
