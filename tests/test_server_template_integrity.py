@@ -117,8 +117,9 @@ class TestServerTemplateIntegrity(unittest.TestCase):
         self.assertIn('.awg-plugin-btn.is-update .awg-plugin-dot', source)
         self.assertIn('@keyframes awgPluginPulse', source)
         self.assertIn('prefers-reduced-motion: reduce', source)
-        self.assertIn("btn.classList.remove('is-update')", source)
+        self.assertIn("btn.classList.remove('is-update', 'is-ok')", source)
         self.assertIn("btn.classList.add('is-update')", source)
+        self.assertIn("btn.classList.add('is-ok')", source)
 
     def test_awg_plugin_log_is_polled_with_offset(self):
         source = SERVER_TEMPLATE.read_text(encoding="utf-8")
