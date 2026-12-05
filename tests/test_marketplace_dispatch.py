@@ -115,6 +115,7 @@ const SERVER_ID=0, calls=[], pending=[];
 let checkFailure=false, dockerInstalled=true;
 let rknBlockStatus={installed:true,available:false,agent_state:'unknown',running:false,healthy:false}, rknBlockLoadId=0, rknBlockBusy=false;
 let smartRouteStatus=null, smartRoutePending=false, currentProtocolStatus={}, installedAppsLoading=false;
+const SMARTROUTE_RECORDED=false;
 let warpStatus=null;
 function warpIsInstalled() { return false; }
 const MARKETPLACE_APPS=[{proto:'rknblock',category:'security',title:'RKN Block',descKey:'description',icon:''}];

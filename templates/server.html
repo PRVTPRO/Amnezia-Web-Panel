@@ -4805,8 +4805,14 @@
     let smartRouteStatus = null;
     // True while the first Smart Route probe is in flight: the card is shown
     // with a skeleton badge instead of being hidden (no layout jump when the
-    // answer arrives).
+    // answer arrives), on a server data.json records as having it.
     let smartRoutePending = false;
+    // What data.json records of Smart Route as the page is rendered. The
+    // status endpoint answers "installed" only under that flag, so the
+    // skeleton is for a server that will keep the card. On any other it was a
+    // phantom: the card stood in the grid for as long as the probe took,
+    // and left it when the answer came.
+    const SMARTROUTE_RECORDED = {{ 'true' if (server.get('smartroute') or {}).get('installed') else 'false' }};
     // Last /check protocols payload: lets the exit-node marks be repainted after
     // a Smart Route action without running a second (SSH-heavy) check.
     let lastProtocolsInfo = {};
@@ -5503,8 +5509,10 @@
 
         // Smart Route card: host-level app, installed-state comes from the
         // smartroute status endpoint rather than the protocol check. While the
-        // first probe is in flight the card is visible with a skeleton badge.
-        const srPending = smartRoutePending && !smartRouteStatus;
+        // first probe is in flight the card is visible with a skeleton badge
+        // on a server data.json records as having it. Anywhere else the probe
+        // can only answer "not installed", and the card stays out of the grid.
+        const srPending = SMARTROUTE_RECORDED && smartRoutePending && !smartRouteStatus;
         const srInstalled = !!(smartRouteStatus && smartRouteStatus.installed);
         const srCard = document.getElementById('proto-smartroute');
         if (srCard) {
@@ -12611,7 +12619,9 @@
     // ========== Init ==========
     // The Smart Route card is host-level and answers from the queue, so mark it
     // pending before the first paint: it then appears as a skeleton instead of
-    // popping in (or being hidden and reappearing) a second later.
+    // popping in (or being hidden and reappearing) a second later. That is for
+    // a server data.json records as having it (SMARTROUTE_RECORDED); on the
+    // others the answer is "not installed", and the card stays out.
     smartRoutePending = true;
     applyInstalledAppsVisibility();
     // /check owns the critical lane; the queued probes below start only after
