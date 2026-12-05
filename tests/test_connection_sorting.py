@@ -68,7 +68,7 @@ const storage = {
     setItem: (key, value) => saved.set(key, value),
 };
 
-function openPage(serverId, localStorage = storage) {
+function openPage(serverUid, localStorage = storage) {
     const field = { value: 'name', options: ['name', 'total', 'ip', 'handshake'].map(value => ({ value })) };
     const direction = { value: 'asc' };
     let rows = [
@@ -80,9 +80,13 @@ function openPage(serverId, localStorage = storage) {
         appendChild: row => { rows = rows.filter(item => item !== row).concat(row); },
     };
     const elements = { connSortField: field, connSortDirection: direction, entityListInner: list };
-    const document = { getElementById: id => elements[id], addEventListener() {}, querySelector() {} };
-    const ctx = vm.createContext({ SERVER_ID: serverId, protoBase: key => key, document,
-                                   window: { localStorage } });
+    const document = {
+        body: { dataset: { serverUid } },
+        getElementById: id => elements[id],
+        addEventListener() {},
+        querySelector() {},
+    };
+    const ctx = vm.createContext({ protoBase: key => key, document, window: { localStorage } });
     vm.runInContext(sorting, ctx);
     return {
         show(proto) { ctx.updateConnectionSortOptions(proto); ctx.applyConnectionSort(); },
@@ -92,13 +96,13 @@ function openPage(serverId, localStorage = storage) {
     };
 }
 
-let page = openPage(1);
+let page = openPage('server-a');
 page.show('awg3');
 page.choose('total', 'asc');
 assert.equal(page.first(), 'Beta');
 page.choose('name', 'desc');
 page.choose('total', 'desc');
-page = openPage(1);
+page = openPage('server-a');
 page.show('awg3');
 assert.deepEqual(page.selection(), ['total', 'desc']);
 assert.equal(page.first(), 'Alpha');
@@ -112,19 +116,19 @@ assert.deepEqual(page.selection(), ['total', 'desc']);
 page.show('awg3');
 assert.equal(saved.size, 2);
 
-page = openPage(2);
+page = openPage('server-b');
 page.show('awg3');
 assert.deepEqual(page.selection(), ['name', 'asc']);
 
 for (const value of ['not JSON', JSON.stringify({ field: 'handshake', direction: 'sideways' })]) {
-    saved.set('awp.connectionSort:1:proxy', value);
-    page = openPage(1);
+    saved.set('awp.connectionSort:server-a:proxy', value);
+    page = openPage('server-a');
     page.show('proxy');
     assert.deepEqual(page.selection(), ['name', 'asc']);
 }
 
 const blocked = () => { throw new Error('Storage unavailable'); };
-page = openPage(1, { getItem: blocked, setItem: blocked });
+page = openPage('server-a', { getItem: blocked, setItem: blocked });
 page.show('awg3');
 page.choose('total', 'asc');
 page.show('awg3');

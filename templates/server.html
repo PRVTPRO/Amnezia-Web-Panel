@@ -11283,7 +11283,8 @@
             option.disabled = !connectionSortAvailable(option.value, proto);
         });
 
-        const key = proto ? `awp.connectionSort:${SERVER_ID}:${proto}` : '';
+        const serverUid = document.body?.dataset.serverUid;
+        const key = serverUid && proto ? `awp.connectionSort:${serverUid}:${proto}` : '';
         if (key === activeConnectionSortKey) return;
         activeConnectionSortKey = key;
 
