@@ -1002,18 +1002,6 @@ class SmartRouteService:
             if not isinstance(host, dict):
                 host = {}
 
-            cached_prefix = self._cached_prefix_list(uid)
-            if (cached_prefix is not None and cached_prefix[1] is not None
-                    and 0 < cached_prefix[1] < SMARTR_MIN_PREFIXES):
-                list_error, list_count = cached_prefix
-                logger.warning(
-                    "smartroute: reconcile of %s skipped - prefix list is not "
-                    "usable (v4=%s error=%s)", label, list_count, list_error or 'none')
-                report.append({'server': label, 'protocol': '-',
-                               'skipped': 'prefix-list',
-                               'prefixes_v4': list_count, 'error': list_error})
-                continue
-
             if not host_error:
                 prefix_status = (host.get('status')
                                  if isinstance(host.get('status'), dict) else host)
@@ -1030,8 +1018,8 @@ class SmartRouteService:
                     countable = True
                 except (TypeError, ValueError):
                     list_count, countable = 0, False
-                self._remember_prefix_list(uid, list_error,
-                                           list_count if countable else None)
+                if countable:
+                    self._remember_prefix_list(uid, list_error, list_count)
                 if countable and 0 < list_count < SMARTR_MIN_PREFIXES:
                     logger.warning(
                         "smartroute: reconcile of %s skipped - prefix list is not "
