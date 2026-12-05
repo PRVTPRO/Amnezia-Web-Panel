@@ -82,7 +82,11 @@ class NativeSpeedRace(unittest.TestCase):
                     if self.fail_speed:
                         return {'name': value,
                                 'client_id': self.next_client_id or client_id,
+                                'limits_applied': False,
                                 'speed_warning': 'synthetic speed warning'}
+                    return {'name': value,
+                            'client_id': self.next_client_id or client_id,
+                            'limits_applied': True, 'max_speed': requested_speed}
                 return {'name': value, 'client_id': self.next_client_id or client_id}
             self.assertEqual(method, 'set_speed_limit')
             if self.fail_speed:
@@ -142,7 +146,12 @@ class NativeSpeedRace(unittest.TestCase):
         response = self.update_speed()
         self.assertEqual(response['status'], 'success')
         self.assertNotIn('speed_warning', response)
+        self.assertTrue(response['limits_applied'])
+        self.assertEqual(response['max_speed'], 20)
         self.assertEqual(self.speed, 20)
+        # One serialized write: never a separate set_speed_limit call.
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0], 'rename_client')
         persisted = self.ns['load_data']()
         self.assertEqual(persisted['user_connections'][0], self.conn)
         self.assertEqual(persisted['users'][0], self.user)

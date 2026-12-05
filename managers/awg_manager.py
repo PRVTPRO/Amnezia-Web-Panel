@@ -6262,7 +6262,8 @@ PersistentKeepalive = 25
 
         The name lives only in the clientsTable (userData.clientName); keys,
         IPs and the WireGuard config itself are untouched. tc/bwlimits are
-        re-applied only when the stored speed actually changes.
+        re-applied whenever a speed is requested (idempotent retry); a
+        pure rename leaves them untouched.
         """
         clients_table = self._get_clients_table(protocol_type)
         client = next((c for c in clients_table if c.get('clientId') == client_id), None)
@@ -6306,18 +6307,20 @@ PersistentKeepalive = 25
                     ud['maxSpeed'] = normalized
             current_speed = normalized
 
+        # An explicit speed request always re-applies the limits, even when
+        # the stored value is unchanged: a retry after a failed apply must be
+        # able to repair tc, and re-applying the same set is idempotent.
+        apply_limits = max_speed is not None or speed_changed
         warning = self._save_clients_table(
-            protocol_type, clients_table, apply_bw_limits=speed_changed)
+            protocol_type, clients_table, apply_bw_limits=apply_limits)
         result = {
             'status': 'partial' if warning else 'success',
             'name': new_name,
             'max_speed': current_speed,
-            'limits_applied': False,
+            'limits_applied': bool(apply_limits and not warning),
         }
         if warning:
             result['speed_warning'] = warning
-        elif speed_changed:
-            result['limits_applied'] = True
         return result
     def get_server_status(self, protocol_type):
         """Get detailed status of the AWG server."""

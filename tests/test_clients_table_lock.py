@@ -160,6 +160,37 @@ class ConcurrentRenameTests(unittest.TestCase):
         self.assertEqual(rows.get('KEY_A'), 'renamed-A')
 
 
+class RenameSpeedRetryTests(unittest.TestCase):
+    def test_retry_with_the_same_speed_reapplies_the_limits(self):
+        ssh, state, sync = fake_ssh()
+        mgr = awg_mgr(ssh)
+        applied = []
+
+        def apply(protocol, table):
+            applied.append(protocol)
+            if len(applied) == 1:
+                raise RuntimeError('tc failed')
+
+        mgr._apply_bw_limits = apply
+        first = mgr.rename_client('awg2', 'KEY_A', 'renamed-A', max_speed=20)
+        self.assertEqual(first['status'], 'partial')
+        self.assertIn('speed_warning', first)
+        self.assertFalse(first['limits_applied'])
+
+        second = mgr.rename_client('awg2', 'KEY_A', 'renamed-A', max_speed=20)
+        self.assertEqual(second['status'], 'success')
+        self.assertTrue(second['limits_applied'])
+        self.assertEqual(len(applied), 2)
+
+    def test_pure_rename_does_not_touch_tc(self):
+        ssh, state, sync = fake_ssh()
+        mgr = awg_mgr(ssh)
+        mgr._apply_bw_limits = mock.Mock()
+        out = mgr.rename_client('awg2', 'KEY_B', 'renamed-B')
+        mgr._apply_bw_limits.assert_not_called()
+        self.assertFalse(out['limits_applied'])
+
+
 class WireGuardLockTests(unittest.TestCase):
     def test_wireguard_renames_serialize_too(self):
         ssh, state, sync = fake_ssh()
