@@ -32,6 +32,7 @@ State layout (``<DATA_FILE>.srv_warp_state.json``)::
 """
 
 import base64
+import copy
 import ipaddress
 import json
 import logging
@@ -883,25 +884,92 @@ def config_warp_bound(config):
                for outbound in (config or {}).get('outbounds') or [])
 
 
-def _warp_route_position(config, rules):
-    """Where the panel's rules go: past the rules that stay in charge.
+def config_warp_managed(config):
+    """Whether a configuration carries what only the panel's binding leaves:
+    its loopback probe, among the inbounds or named by a rule. A WireGuard
+    outbound under the tunnel's tag alone may be the operator's own."""
+    config = config or {}
+    if any((item or {}).get('tag') == WARP_PROBE_TAG
+           for item in config.get('inbounds') or []):
+        return True
+    return any(WARP_PROBE_TAG in (rule.get('inboundTag') or [])
+               for rule in (config.get('routing') or {}).get('rules') or [])
 
-    The rule for the API and the block rules that open the list keep working;
-    the first rule that could send client traffic anywhere else is where the
-    tunnel takes over.
+
+def _warp_rule_key(rule):
+    """A rule as a value that two copies of it share."""
+    return json.dumps(rule, sort_keys=True, separators=(',', ':'),
+                      ensure_ascii=False, default=str)
+
+
+def _warp_carried(config):
+    """Tags of the inbounds the tunnel carries, in their order: every one
+    but the API's and the probe's."""
+    return [item['tag'] for item in (config or {}).get('inbounds') or []
+            if item.get('tag') and item['tag'] not in ('api', WARP_PROBE_TAG)]
+
+
+def _warp_rules(config, rules, carried, bound):
+    """(ahead, copies, rest): how the rules stand around the panel's.
+
+    No rule of the operator's moves. The rule for the API and the block
+    rules that open the list stay ahead of the tunnel, where they were, and
+    everything else stays behind it, for the tunnel to bypass. A block rule
+    back there would never be reached for client traffic, so one written
+    below a rule of any other kind goes ahead of the tunnel as a copy, in
+    the order they were written. The original stays where it was: taking
+    the tunnel out drops the copies and gives the operator their routing
+    back in their order, which moving the rules never did.
+
+    ``rules`` are the operator's own: the tunnel's are taken out before.
+    ``bound`` says the configuration carries the panel's binding, which
+    has those copies between the opening rules and the tunnel's already;
+    they are taken for what they are, and none is made twice. Without it,
+    every copy is a new one: the same block rule written twice by the
+    operator is theirs twice, and the one opening the list is no copy of
+    the one below. A copy is the operator's own rule to the last field --
+    a mark of the panel's would be one the core does not know -- so in a
+    bound configuration it is told by an equal rule among the opening ones.
     """
     blocked = set(WARP_BLOCK_TAGS)
     blocked.update(outbound.get('tag') for outbound in config.get('outbounds') or []
                    if outbound.get('protocol') == 'blackhole')
-    position = 0
-    for rule in rules:
+    carried = set(carried)
+
+    def block(rule):
+        """A rule that sends what it matches to a blackhole."""
+        return rule.get('outboundTag') in blocked
+
+    def applies(rule):
+        """A block rule that traffic from a carried inbound can reach."""
         tags = rule.get('inboundTag') or []
-        if rule.get('outboundTag') in blocked or (
-                tags and all(tag == 'api' for tag in tags)):
-            position += 1
+        return block(rule) and (not tags or carried & set(tags))
+
+    def opens(rule):
+        """A rule that may stay ahead of the tunnel where it is: the core
+        stays manageable through the API, and nothing gets past a block."""
+        tags = rule.get('inboundTag') or []
+        return block(rule) or (tags and all(tag == 'api' for tag in tags))
+
+    split = 0
+    while split < len(rules) and opens(rules[split]):
+        split += 1
+    rest = rules[split:]
+    ahead, copies = rules[:split], []
+    keys = [_warp_rule_key(item) for item in ahead]
+    for rule in rest:
+        if not applies(rule):
+            continue
+        twin = -1
+        if bound:
+            key = _warp_rule_key(rule)
+            twin = keys.index(key) if key in keys else -1
+        if twin >= 0:
+            copies.append(ahead.pop(twin))
+            keys.pop(twin)
         else:
-            break
-    return position
+            copies.append(copy.deepcopy(rule))
+    return ahead, copies, rest
 
 
 def apply_warp_binding(config, outbound, probe_port=WARP_PROBE_PORT):
@@ -910,15 +978,19 @@ def apply_warp_binding(config, outbound, probe_port=WARP_PROBE_PORT):
     ``outbound`` goes first, which makes it the core's default: whatever no
     rule claims leaves through the tunnel. A rule per inbound tag pins that
     down as well, so a configuration whose first outbound is not the one its
-    traffic takes is covered too. The block rules that open the list stay
-    ahead of the tunnel; every other rule is bypassed for client traffic,
-    which is what keeps a linked instance from ever egressing directly.
+    traffic takes is covered too. Every block rule that can touch a carried
+    inbound is in charge ahead of the tunnel: the opening ones where they
+    were, the others as copies of themselves. Every other rule is bypassed
+    for client traffic, which is what keeps a linked instance from ever
+    egressing directly. No rule of the operator's moves, and
+    remove_warp_binding gives the routing back as it was.
 
     A proxy on loopback, reachable only inside the container, lets the
     panel send one request through the live tunnel. Idempotent.
     ``probe_port`` is that proxy's port: the live one, or another for a
     core that runs beside the live one.
     """
+    bound = config_warp_managed(config)
     config['outbounds'] = [outbound] + [
         item for item in config.get('outbounds') or [] if not is_warp_outbound(item)]
     inbounds = config.setdefault('inbounds', [])
@@ -931,28 +1003,28 @@ def apply_warp_binding(config, outbound, probe_port=WARP_PROBE_PORT):
     })
     rules = [rule for rule in (config.get('routing') or {}).get('rules') or []
              if rule.get('outboundTag') != WARP_OUTBOUND_TAG]
+    carried = _warp_carried(config)
     mine = [{'type': 'field', 'inboundTag': [WARP_PROBE_TAG],
              'outboundTag': WARP_OUTBOUND_TAG}]
-    carried = [item['tag'] for item in inbounds
-               if item.get('tag') and item['tag'] not in ('api', WARP_PROBE_TAG)]
     if carried:
-        mine.append({'type': 'field', 'inboundTag': carried,
+        mine.append({'type': 'field', 'inboundTag': list(carried),
                      'outboundTag': WARP_OUTBOUND_TAG})
-    position = _warp_route_position(config, rules)
-    rules[position:position] = mine
-    config.setdefault('routing', {})['rules'] = rules
+    ahead, copies, rest = _warp_rules(config, rules, carried, bound)
+    config.setdefault('routing', {})['rules'] = ahead + copies + mine + rest
     return config
 
 
 def remove_warp_binding(config):
-    """Take the panel's outbound, probe and rules out of a configuration.
-
-    True when something was there."""
+    """Take the panel's outbound, probe and rules out of a configuration,
+    the copies it made of the operator's block rules with them. True when
+    something was there."""
     changed = False
-    for key, managed in (('outbounds', is_warp_outbound),
-                         ('inbounds', lambda item: item.get('tag') == WARP_PROBE_TAG)):
+    managed = config_warp_managed(config)
+    for key, managed_items in (
+            ('outbounds', is_warp_outbound),
+            ('inbounds', lambda item: item.get('tag') == WARP_PROBE_TAG)):
         items = (config or {}).get(key) or []
-        kept = [item for item in items if not managed(item)]
+        kept = [item for item in items if not managed_items(item)]
         if len(kept) != len(items):
             config[key] = kept
             changed = True
@@ -960,6 +1032,14 @@ def remove_warp_binding(config):
     rules = routing.get('rules') or []
     kept = [rule for rule in rules if rule.get('outboundTag') != WARP_OUTBOUND_TAG]
     if len(kept) != len(rules):
+        # The panel's binding was there, and so may be its copies of the
+        # operator's block rules: they go with it. Only then. In a
+        # configuration that merely sends traffic into a tunnel of the
+        # operator's own, two equal block rules are theirs, both of them.
+        if managed:
+            ahead, _copies, rest = _warp_rules(config, kept,
+                                               _warp_carried(config), True)
+            kept = ahead + rest
         routing['rules'] = kept
         changed = True
     return changed

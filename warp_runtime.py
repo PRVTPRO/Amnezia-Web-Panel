@@ -1183,6 +1183,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             if idx is None:
                 raise ws.SrvWarpError('srv_warp_identity_mismatch', 409)
             protocols = self._targets(server, protocol)
+            present = set(protocols)
             if protocol is None:
                 # A record can outlive its instance (deleted as a protocol while
                 # unlinked). Uninstall must still be able to clear it, or the
@@ -1199,6 +1200,15 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 proto: bool(ws.warp_link(ws.proto_record(state, uid, proto)))
                 for proto in protocols
             }
+            # An Xray instance a restored backup left inside a dead tunnel has
+            # no link; its configuration carries the tunnel all the same.
+            cut_off = {
+                proto: bool(ws.proto_record(state, uid, proto)['warp'].get('needs_rebind'))
+                for proto in protocols
+            }
+            # Xray instances whose tunnel could not be taken out of the
+            # configuration: the record stays with it.
+            kept = []
 
             # A live link must be dropped from state before the warp-less
             # start.sh is rendered, otherwise it would re-add the warp block.
@@ -1219,8 +1229,13 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                         # The endpoint refuses this while an instance is
                         # linked; a link that appeared after that check is
                         # still taken back here.
-                        if active.get(proto):
-                            await asyncio.to_thread(manager.warp_unbind)
+                        if await self._xray_unbind(
+                                manager, proto in present,
+                                active.get(proto) or cut_off.get(proto)):
+                            # The configuration still carries the tunnel: the
+                            # identity stays with it, and so does the record.
+                            kept.append(proto)
+                            continue
                         # Removed on the host, which needs no running
                         # container, and inside one that keeps its own copy.
                         await asyncio.to_thread(manager.warp_forget_identity)
@@ -1244,6 +1259,8 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
             def clear(state):
                 for proto in protocols:
+                    if proto in kept:
+                        continue
                     rec = ws.proto_record(state, uid, proto)
                     rec['warp']['registered'] = False
                     rec['warp']['conf_hash'] = None
@@ -1260,6 +1277,37 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             logger.exception("warp uninstall failed for %s", uid)
         finally:
             self._finish(uid, job_id)
+
+    async def _xray_unbind(self, manager, present, recorded):
+        """Take the panel's tunnel out of the Xray configuration ``manager``
+        serves before its identity goes. True when the tunnel stayed in it.
+
+        What counts as the panel's: a link or a cut-off instance on record,
+        or -- a record can be lost -- the marks its binding leaves, which a
+        tunnel of the operator's own under the same tag never has. That one
+        is left alone. An instance that is gone has no configuration left to
+        take anything out of, whatever its record says.
+        """
+        live = None
+        if present:
+            try:
+                live = await asyncio.to_thread(manager.live_config)
+            except Exception:
+                logger.warning("warp uninstall: the live configuration of %s "
+                               "cannot be read", manager.protocol)
+        mine = bool(recorded) or (live is not None and ws.config_warp_bound(live)
+                                  and ws.config_warp_managed(live))
+        if not mine or (live is None and not present):
+            return False
+        try:
+            await asyncio.to_thread(manager.warp_unbind)
+        except Exception:
+            # To clear the record now would be to say WARP is gone from an
+            # instance its tunnel still has.
+            logger.exception("warp uninstall: the tunnel stayed in the "
+                             "configuration of %s", manager.protocol)
+            return True
+        return False
 
     @staticmethod
     def _clear_link_fields(state, uid, protocols):
@@ -1632,26 +1680,48 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
     async def _link_xray(self, server, uid, protocol):
         state = self.state_store.load()
-        if ws.warp_link(ws.proto_record(state, uid, protocol)):
+        record = ws.proto_record(state, uid, protocol)
+        if ws.warp_link(record):
             raise ws.SrvWarpError('srv_warp_xor_conflict', 409)
+        # What the card said of the instance before the link touched anything:
+        # a link that comes to nothing leaves a cut-off instance cut off.
+        was_cut_off = bool(record['warp'].get('needs_rebind'))
         # Everything that can fail goes through the same undo, a stopped
         # container or an exhausted registration quota included: the reason
         # ends up on the card instead of in the log alone.
-        before, written = None, []
+        before, written, stale = None, [], None
+
+        def about_to_write():
+            written.append(True)
+            # From here to the record below, the configuration may carry the
+            # tunnel with no link recorded. Should the panel stop in between,
+            # the card has to find the instance cut off, not free to link.
+            def bound_uncommitted(state):
+                warp = ws.proto_record(state, uid, protocol)['warp']
+                warp['needs_rebind'] = True
+                warp['repair_state'] = {
+                    'state': 'error', 'last_error': 'srv_warp_needs_rebind',
+                    'queue_reason': None,
+                }
+            self.state_store.mutate(bound_uncommitted)
+
         try:
             manager = await self._xray_ready(server, uid, protocol, 'link')
             before = await asyncio.to_thread(manager.live_config)
             bound, stale = await asyncio.to_thread(manager.warp_stale)
             probe = await self._bind_xray(manager, protocol, bound, stale,
-                                          lambda: written.append(True))
+                                          about_to_write)
         except ws.SrvWarpError as exc:
             await self._undo_xray_link(server, uid, protocol, exc.code,
-                                       before, written)
+                                       before=before, written=written,
+                                       stale=stale, was_cut_off=was_cut_off)
             raise
         except Exception as exc:
             logger.exception("warp link failed for %s/%s", uid, protocol)
             await self._undo_xray_link(server, uid, protocol,
-                                       'srv_warp_link_failed', before, written)
+                                       'srv_warp_link_failed', before=before,
+                                       written=written, stale=stale,
+                                       was_cut_off=was_cut_off)
             raise ws.SrvWarpError('srv_warp_link_failed', 502,
                                   message=str(exc)[:200]) from exc
 
@@ -1666,7 +1736,8 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         self.state_store.mutate(mark)
 
     async def _undo_xray_link(self, server, uid, protocol, error_code,
-                              before=None, written=()):
+                              before=None, written=(), stale=None,
+                              was_cut_off=False):
         """Take back an Xray link that did not hold: the live configuration
         as it was first, then the record.
 
@@ -1674,8 +1745,18 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         anything to take back. What it was is put back as it was, a tunnel
         of the instance's own included: the first servers had one, and a
         refused link used to strip it for sharing the outbound's tag.
+
+        What the record says afterwards follows from what the configuration
+        is left carrying, not from how far the link got. The panel's tunnel
+        that could not be taken back cuts the instance off, and so does the
+        one that was there before in two cases: the card already said so, or
+        -- nothing having been written -- it was the identity's own tunnel
+        and the live core would not carry a request through it. That is what
+        a link interrupted after the configuration changed looks like when
+        it is tried again, and the record used to clear it as an instance
+        free to link.
         """
-        direct = True
+        cut_off = True
         if written:
             try:
                 manager = await self._manager(server, protocol)
@@ -1685,16 +1766,22 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 # so the instance stays cut off and the card has to say so.
                 logger.exception("warp link rollback failed for %s/%s",
                                  uid, protocol)
-                direct = False
+            else:
+                cut_off = was_cut_off
+        else:
+            # A tunnel that was there and is the identity's own: nothing was
+            # proved or written, so it was the live probe that refused.
+            cut_off = was_cut_off or (
+                stale is False and ws.config_warp_bound(before))
 
         def clear(state):
             rec = ws.proto_record(state, uid, protocol)
             rec['warp_link'] = None
-            rec['warp']['needs_rebind'] = not direct
+            rec['warp']['needs_rebind'] = cut_off
             rec['warp']['repair_state'] = {
                 'state': 'error',
                 # The instance being cut off outranks why the link failed.
-                'last_error': 'srv_warp_needs_rebind' if not direct else error_code,
+                'last_error': 'srv_warp_needs_rebind' if cut_off else error_code,
                 'queue_reason': None,
             }
 
