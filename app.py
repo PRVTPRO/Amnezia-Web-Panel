@@ -8030,8 +8030,9 @@ def _warp_note_restored(server, protocol, bound):
             record = proto_record(state, server.get('uid'), protocol)
             warp = record['warp']
             if not (bound or warp_link(record) or warp.get('registered')
-                    or warp.get('needs_rebind')):
-                # Nothing remembered is nothing to invalidate.
+                    or warp.get('needs_rebind') or warp.get('repair_state')):
+                # Nothing remembered is nothing to invalidate. A reason a
+                # failed link left is remembered: it names a tunnel too.
                 return SKIP_SAVE
             warp['registered'] = False
             warp['conf_hash'] = None

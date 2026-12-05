@@ -2191,6 +2191,25 @@ class XrayWarpApiTests(unittest.TestCase):
         self.assertIsNone(record['warp']['repair_state'])
         self.assertEqual(self.status()['xray']['state'], 'not_installed')
 
+    def test_restored_direct_backup_clears_the_reason_a_failed_link_left(self):
+        # A link that came to nothing leaves its reason on the record, and
+        # that alone: no link, no registration, no cut-off flag. The restore
+        # left it alone, and the card went on naming a tunnel that was gone
+        # with the configuration directory.
+        def mark(state):
+            ws.proto_record(state, 'srv-uid', 'xray')['warp'].update(
+                registered=False, needs_rebind=False, repair_state={
+                    'state': 'error', 'last_error': 'srv_warp_link_failed',
+                    'queue_reason': None})
+        self.panel.warp_state_store.mutate(mark)
+        self.assertEqual(self.status()['xray']['last_error'], 'srv_warp_link_failed')
+        self.restore()
+        record = self.record()
+        self.assertIsNone(record['warp']['repair_state'])
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertEqual(self.status()['xray']['last_error'], '')
+        self.assertEqual(self.status()['xray']['state'], 'not_installed')
+
     def test_restored_direct_backup_writes_nothing_for_an_instance_warp_never_touched(self):
         self.restore()
         self.assertFalse(os.path.exists(os.path.join(self.tmp, 'state.json')))
