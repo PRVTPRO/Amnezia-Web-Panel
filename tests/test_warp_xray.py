@@ -467,8 +467,9 @@ class WarpBindingTests(unittest.TestCase):
         ws.apply_warp_binding(config, OUTBOUND)
         tags = [rule.get('outboundTag') or 'balancer' for rule in config['routing']['rules']]
         self.assertEqual(tags, ['api', 'warp-out', 'warp-out', 'balancer'])
-        # A block rule further down comes ahead of the tunnel with the rest
-        # of them: below, it was never reached for client traffic.
+        # A block rule further down goes ahead of the tunnel as a copy --
+        # below, it was never reached for client traffic -- and stays where
+        # it was written: the tunnel taken out, the routing is as it was.
         config = plain_config()
         config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
         config['routing']['rules'] += [
@@ -476,14 +477,21 @@ class WarpBindingTests(unittest.TestCase):
             {'type': 'field', 'inboundTag': ['proxy'], 'network': 'udp', 'port': '443',
              'outboundTag': 'block'},
         ]
+        before = copy.deepcopy(config)
         ws.apply_warp_binding(config, OUTBOUND)
         tags = [rule.get('outboundTag') for rule in config['routing']['rules']]
-        self.assertEqual(tags, ['api', 'block', 'warp-out', 'warp-out', 'direct'])
+        self.assertEqual(tags, ['api', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
+        # the operator's own rule, to the last field
+        self.assertEqual(config['routing']['rules'][1], before['routing']['rules'][2])
+        ws.remove_warp_binding(config)
+        self.assertEqual(config, before)
 
-    def test_every_block_rule_stays_ahead_of_the_tunnel_wherever_it_was_written(self):
+    def test_every_block_rule_is_in_charge_and_no_rule_of_the_operator_moves(self):
         # Only the block rules that opened the list used to stay in charge.
         # A block written below a rule of any other kind, or one for some of
         # the inbounds only, was bypassed for client traffic just the same.
+        # Moving them ahead fixed that and lost the operator's order: a
+        # private destination on port 25 that went direct went block.
         config = plain_config()
         config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
         config['inbounds'].append({'port': 8444, 'protocol': 'vless', 'tag': 'other'})
@@ -504,22 +512,112 @@ class WarpBindingTests(unittest.TestCase):
         rules = once['routing']['rules']
         self.assertEqual([rule.get('outboundTag') for rule in rules],
                          ['api', 'block', 'block', 'block', 'warp-out', 'warp-out',
-                          'direct', 'direct', 'direct'])
-        # in the order they were written, each whole
-        self.assertEqual([rules[i] for i in (1, 2, 3)],
-                         [before['routing']['rules'][i] for i in (1, 3, 5)])
-        self.assertEqual([rules[i] for i in (6, 7, 8)],
-                         [before['routing']['rules'][i] for i in (2, 4, 6)])
+                          'direct', 'block', 'direct', 'block', 'direct'])
+        # Ahead of the tunnel: a copy of each block rule written below a rule
+        # of another kind, in the order they were written, each whole.
+        self.assertEqual(rules[2:4],
+                         [before['routing']['rules'][i] for i in (3, 5)])
+        # The operator's rules stay where they were written, every one.
+        self.assertEqual(rules[1], before['routing']['rules'][1])
+        self.assertEqual(rules[6:], before['routing']['rules'][2:])
         # both inbounds are carried, the probe goes first
         self.assertEqual(rules[4]['inboundTag'], ['warp-probe'])
         self.assertEqual(rules[5]['inboundTag'], ['proxy', 'other'])
-        # binding what is bound moves nothing again
+        # binding what is bound copies nothing again
         self.assertEqual(ws.apply_warp_binding(copy.deepcopy(once), OUTBOUND), once)
-        # Taken out, the operator's rules keep the order the tunnel left them
-        # in: a block stays ahead of the rest.
+        # Taken out, the tunnel takes its copies along: the configuration is
+        # what it was, to the last field.
         ws.remove_warp_binding(once)
-        self.assertEqual([rule.get('outboundTag') for rule in once['routing']['rules']],
-                         ['api', 'block', 'block', 'block', 'direct', 'direct', 'direct'])
+        self.assertEqual(once, before)
+
+    def test_a_block_rule_the_operator_wrote_twice_is_theirs_twice(self):
+        # The same block rule opening the list and written again below it.
+        # Binding makes a copy of the one below, a third one ahead of the
+        # tunnel; taking the operator's own for it would lose them a rule.
+        # Unbinding takes a copy out, whichever of the two equal ones ahead
+        # of the tunnel is called that, and the routing is back as it was.
+        rule = {'type': 'field', 'inboundTag': ['proxy'], 'port': '25',
+                'outboundTag': 'block'}
+        config = plain_config()
+        config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
+        config['routing']['rules'] += [
+            copy.deepcopy(rule),
+            {'type': 'field', 'inboundTag': ['proxy'], 'outboundTag': 'direct'},
+            copy.deepcopy(rule),
+        ]
+        before = copy.deepcopy(config)
+        once = ws.apply_warp_binding(copy.deepcopy(config), OUTBOUND)
+        self.assertEqual([item.get('outboundTag') for item in once['routing']['rules']],
+                         ['api', 'block', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
+        # the operator's two, exactly where they were written
+        self.assertEqual(once['routing']['rules'][1], before['routing']['rules'][1])
+        self.assertEqual(once['routing']['rules'][6], before['routing']['rules'][3])
+        self.assertEqual(ws.apply_warp_binding(copy.deepcopy(once), OUTBOUND), once)
+        ws.remove_warp_binding(once)
+        self.assertEqual(once, before)
+
+    def test_a_tunnel_of_the_operator_s_own_is_no_binding_of_the_panel_s(self):
+        # A rule of the operator's own sending traffic into a tunnel leaves
+        # no copies in the configuration, and the block rule they wrote
+        # twice is theirs twice. Taken out, that rule goes alone. The
+        # panel's binding in its place makes a copy, as for any other
+        # configuration, and nothing of the operator's goes with it.
+        rule = {'type': 'field', 'inboundTag': ['proxy'], 'port': '25',
+                'outboundTag': 'block'}
+        config = plain_config()
+        config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
+        config['routing']['rules'] += [
+            copy.deepcopy(rule),
+            {'type': 'field', 'inboundTag': ['proxy'], 'outboundTag': 'direct'},
+            copy.deepcopy(rule),
+            {'type': 'field', 'inboundTag': ['proxy'], 'outboundTag': 'warp-out'},
+        ]
+        self.assertFalse(ws.config_warp_managed(config))
+        own = copy.deepcopy(config)
+        self.assertTrue(ws.remove_warp_binding(own))
+        self.assertEqual(own['routing']['rules'], config['routing']['rules'][:4])
+        # bound by the panel: a third of the rule ahead of the tunnel
+        before = copy.deepcopy(config)
+        once = ws.apply_warp_binding(copy.deepcopy(config), OUTBOUND)
+        self.assertEqual([item.get('outboundTag') for item in once['routing']['rules']],
+                         ['api', 'block', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
+        self.assertEqual(ws.apply_warp_binding(copy.deepcopy(once), OUTBOUND), once)
+        ws.remove_warp_binding(once)
+        expected = copy.deepcopy(before)
+        del expected['routing']['rules'][4]
+        self.assertEqual(once, expected)
+
+    def test_a_block_rule_for_an_inbound_that_is_not_there_breaks_nothing(self):
+        # A rule for an inbound the configuration does not have matches
+        # nothing, so the tunnel need not copy it. Opening the list, it must
+        # not hide the copies made for the rules below it either.
+        config = plain_config()
+        config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
+        config['routing']['rules'] += [
+            {'type': 'field', 'inboundTag': ['ghost'], 'port': '25', 'outboundTag': 'block'},
+            {'type': 'field', 'inboundTag': ['proxy'], 'outboundTag': 'direct'},
+            {'type': 'field', 'inboundTag': ['proxy'], 'port': '25', 'outboundTag': 'block'},
+        ]
+        before = copy.deepcopy(config)
+        once = ws.apply_warp_binding(copy.deepcopy(config), OUTBOUND)
+        self.assertEqual([item.get('outboundTag') for item in once['routing']['rules']],
+                         ['api', 'block', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
+        self.assertEqual(once['routing']['rules'][2], before['routing']['rules'][3])
+        self.assertEqual(ws.apply_warp_binding(copy.deepcopy(once), OUTBOUND), once)
+        ws.remove_warp_binding(once)
+        self.assertEqual(once, before)
+
+    def test_what_was_never_bound_keeps_its_repeated_rules(self):
+        # Two equal block rules in a configuration the panel never bound are
+        # the operator's, both of them: there are no copies of the panel's.
+        rule = {'type': 'field', 'inboundTag': ['proxy'], 'port': '25',
+                'outboundTag': 'block'}
+        config = plain_config()
+        config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
+        config['routing']['rules'] += [copy.deepcopy(rule), copy.deepcopy(rule)]
+        before = copy.deepcopy(config)
+        self.assertFalse(ws.remove_warp_binding(config))
+        self.assertEqual(config, before)
 
     def test_binding_is_idempotent_and_leaves_no_trace_when_removed(self):
         config = plain_config()
