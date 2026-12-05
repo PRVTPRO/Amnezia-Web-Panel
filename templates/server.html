@@ -12637,11 +12637,10 @@
     let ipStatusPoller = null;
     if (!ipStatusPoller) {
         ipStatusPoller = setInterval(() => {
-            if (document.hidden) return;
-            loadIpStatus();
-            // Keep the per-instance WARP cloud button in sync with reality.
-            if (typeof loadWarpStatus === 'function') loadWarpStatus();
             if (!document.hidden) ProbeQueue.background('ip', 90, () => loadIpStatus(), 25000);
+            // Keep the per-instance WARP cloud button in sync with reality.
+            if (!document.hidden && typeof loadWarpStatus === 'function')
+                ProbeQueue.background('warp', 35, () => loadWarpStatus(), 25000);
         }, 60000);
     }
     document.addEventListener('visibilitychange', () => {
@@ -12660,6 +12659,8 @@
         if (!ipStatusPoller) {
             ipStatusPoller = setInterval(() => {
                 if (!document.hidden) ProbeQueue.background('ip', 90, () => loadIpStatus(), 25000);
+                if (!document.hidden && typeof loadWarpStatus === 'function')
+                ProbeQueue.background('warp', 35, () => loadWarpStatus(), 25000);
             }, 60000);
         }
         // Everything pagehide silenced is re-queued: the badges would

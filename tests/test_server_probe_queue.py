@@ -49,6 +49,18 @@ class ProbeQueueStructureTests(unittest.TestCase):
             pattern = rf"ProbeQueue\.background\('{re.escape(key)}',\s*{priority},"
             self.assertRegex(init, pattern, f'{key} must be queued at priority {priority}')
 
+    def test_pollers_use_the_queue(self):
+        poller = body('let ipStatusPoller = null;',
+                      "document.addEventListener('visibilitychange'")
+        for call in ('loadIpStatus(', 'loadWarpStatus('):
+            for line in poller.splitlines():
+                if call in line:
+                    self.assertRegex(line, r"ProbeQueue\.background\('(ip|warp)'",
+                                     f'{call} must not bypass the queue')
+        pageshow = PAGE[PAGE.index("window.addEventListener('pageshow'"):
+                       PAGE.index('ProbeQueue.pump();')]
+        self.assertIn("ProbeQueue.background('warp', 35,", pageshow)
+
     def test_no_legacy_autostart_remains(self):
         self.assertNotIn("DOMContentLoaded', loadSSHTrustStatus", PAGE)
         self.assertNotIn("DOMContentLoaded', loadCheburcheck", PAGE)
