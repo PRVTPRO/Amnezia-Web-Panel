@@ -3,6 +3,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from managers.awg_manager import (
     DNS_NET,
@@ -14,8 +15,10 @@ from managers.awg_manager import (
     ENTRY_PRIVATE_KEY_PLACEHOLDER,
     AWG3_USERSPACE_GUARD,
     AWGManager,
+    MTUBudgetError,
     generate_transit_params,
     is_awg31_params,
+    rewrite_transit_conf,
     transit_mtu,
 )
 
@@ -182,9 +185,26 @@ class TransitAwg31Tests(unittest.TestCase):
             self.assertNotIn(key, params)
 
     def test_mtu_pays_for_the_padding(self):
-        self.assertEqual(transit_mtu({}), 1420)
+        self.assertEqual(transit_mtu({})['mtu'], 1420)
         params = generate_transit_params(awg3=True)
-        self.assertEqual(transit_mtu(params), 1400)
+        self.assertEqual(transit_mtu(params)['mtu'], 1400)
+
+    def test_mtu_is_unfeasible_for_a_known_short_link(self):
+        # S4=12 + CPA 8-24 = 96 overhead: линк ниже 1280+96 не несёт
+        # транзитный пол и должен сообщаться, а не молча зажиматься.
+        params = generate_transit_params(awg3=True)
+        budget = transit_mtu(params, 1370)
+        self.assertFalse(budget['feasible'])
+        self.assertIsNone(budget['mtu'])
+        self.assertEqual(budget['overhead'], 96)
+        self.assertEqual(budget['deficit'], 6)
+
+    def test_mtu_unknown_link_stays_conservative(self):
+        params = generate_transit_params(awg3=True)
+        budget = transit_mtu(params)
+        self.assertTrue(budget['feasible'])
+        self.assertEqual(budget['mtu'], 1400)
+        self.assertFalse(budget['link_known'])
 
     def test_exit_conf_carries_the_31_set_and_the_link_mtu(self):
         params = generate_transit_params(awg3=True)
@@ -370,6 +390,45 @@ class ExitEgressCheckTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             self.manager.exit_check_egress('awg2')
         self.assertIn('No such container', str(ctx.exception))
+
+
+class TransitMtuGuardTests(unittest.TestCase):
+    """No config writer may render ``MTU = None``."""
+
+    UNFEASIBLE = {'feasible': False, 'mtu': None, 'link': 1370,
+                  'link_known': True, 'overhead': 96, 'deficit': 6,
+                  'suggestions': ['lower padding']}
+
+    def test_rewrite_refuses_an_unfeasible_budget(self):
+        params = generate_transit_params(awg3=True)
+        conf = '[Interface]\nAddress = 10.9.0.1/24\nMTU = 1400\n'
+        with mock.patch('managers.awg_manager.transit_mtu',
+                        return_value=self.UNFEASIBLE):
+            with self.assertRaises(MTUBudgetError):
+                rewrite_transit_conf(conf, params)
+
+    def test_rewrite_writes_a_concrete_mtu(self):
+        params = generate_transit_params(awg3=True)
+        conf = rewrite_transit_conf(
+            '[Interface]\nAddress = 10.9.0.1/24\n', params)
+        self.assertIn('MTU = 1400', conf)
+        self.assertNotIn('MTU = None', conf)
+
+    def test_exit_conf_refuses_an_unfeasible_budget(self):
+        link = dict(LINK)
+        with mock.patch('managers.awg_manager.transit_mtu',
+                        return_value=self.UNFEASIBLE):
+            with self.assertRaises(MTUBudgetError):
+                AWGManager._exit_conf_body(link)
+
+    def test_exit_conf_keeps_an_explicit_mtu(self):
+        link = dict(LINK, mtu=1396)
+        with mock.patch('managers.awg_manager.transit_mtu',
+                        return_value=self.UNFEASIBLE):
+            conf = AWGManager._exit_conf_body(link)
+        self.assertIn('MTU = 1396\n', conf)
+
+
 class ExitDnsViaExitTests(unittest.TestCase):
     def setUp(self):
         self.ssh = RecordingSSH()
@@ -409,6 +468,13 @@ class ExitDnsViaExitTests(unittest.TestCase):
         settings = self.manager.get_awg_settings('awg2')
         self.assertTrue(settings['exit_linked'])
         self.assertEqual(settings['exit_mtu'], 1420)
+        # server_uplink_mtu/exit_tunnel_mtu убраны: первого в этой функции нет
+        # (1500 - константа, а не измеренный аплинк), второго - тоже (MTU
+        # выходного туннеля считался от клиентских параметров и мог врать).
+        self.assertNotIn('server_uplink_mtu', settings)
+        self.assertNotIn('exit_tunnel_mtu', settings)
+        self.assertEqual(settings['transport_overhead'], 60)
+        self.assertEqual(settings['safe_mtu'], 1440)
 
         self.ssh.answers['ExitUid|ExitName'] = ('', '', 9)
         self.assertFalse(self.manager.get_awg_settings('awg2')['exit_linked'])

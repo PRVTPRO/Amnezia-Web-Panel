@@ -9,6 +9,7 @@ Replicates the logic from:
 """
 
 import json
+import math
 import os
 import secrets
 import struct
@@ -591,19 +592,142 @@ def warp_fix_saved_config(config_text, warp_ctx):
     return fixed.replace('\n', '\r\n') if crlf else fixed
 
 
-def safe_client_mtu(awg_params, link_mtu=DEFAULT_LINK_MTU):
+class MTUBudgetError(RuntimeError):
+    """Известный линк не несёт минимальный MTU: конфиг писать нельзя.
+
+    ``code`` - стабильный идентификатор для UI/i18n, ``budget`` - исходный
+    словарь бюджета (link/overhead/deficit) для отчёта. Текст сообщения
+    английский, как у остальных ошибок менеджеров; подробности и подсказка
+    остаются в самом сообщении.
+    """
+
+    code = 'mtu_unfeasible'
+
+    def __init__(self, budget):
+        budget = budget if isinstance(budget, dict) else {}
+        self.budget = dict(budget)
+        link = budget.get('link', 'unknown')
+        overhead = budget.get('overhead', 'unknown')
+        deficit = budget.get('deficit', 'unknown')
+        super().__init__(
+            f'MTU budget is unfeasible: link={link} overhead={overhead} '
+            f'deficit={deficit}; the link cannot carry the {MIN_CLIENT_MTU}-byte '
+            'IPv6 floor. Lower ContentPaddingAddition or '
+            'TransportPacketJunkSize (S4), or use a link with a larger MTU.')
+
+
+def mtu_or_fail(budget):
+    """Вернуть конкретный MTU или отказаться писать конфиг.
+
+    Все места, которые подставляют бюджет в ``MTU = ...`` или передают его в
+    контейнер, обязаны идти через этот helper: ``None`` из unfeasible-бюджета
+    иначе превращается в строку ``MTU = None``.
+    """
+    if not isinstance(budget, dict):
+        raise MTUBudgetError({})
+    if budget.get('feasible') is False or budget.get('mtu') is None:
+        raise MTUBudgetError(budget)
+    try:
+        return int(budget['mtu'])
+    except (TypeError, ValueError, OverflowError):
+        raise MTUBudgetError(budget)
+
+
+def _link_budget(link_mtu):
+    """Реальный MTU канала и признак, что путь действительно известен.
+
+    ``None``, bool, неразбираемое значение, inf/NaN и любой неположительный
+    MTU означают неизвестный путь: для обратной совместимости арифметика
+    по-прежнему берёт DEFAULT_LINK_MTU, но результат нельзя объявлять
+    unfeasible - сравнивать не с чем, и новая установка не должна
+    блокироваться на догадке. bool отсекается отдельно: True — это int(1),
+    и без проверки он прошёл бы за линк в один байт. Верхнего потолка здесь
+    нет: jumbo-линк должен оставаться валидным вводом.
+    """
+    if link_mtu is None or isinstance(link_mtu, bool):
+        return DEFAULT_LINK_MTU, False
+    try:
+        if isinstance(link_mtu, float) and not math.isfinite(link_mtu):
+            return DEFAULT_LINK_MTU, False
+        budget = int(link_mtu)
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_LINK_MTU, False
+    if budget <= 0:
+        return DEFAULT_LINK_MTU, False
+    return budget, True
+
+
+def _mtu_suggestions(overhead, room):
+    """Что подкрутить, если линк не несёт минимальный MTU.
+
+    Единственная часть overhead под контролем панели - служебные байты AWG:
+    заголовки WG/IP/UDP (60) и пол IPv6 (1280) фиксированы, поэтому не
+    влезающей установке остаётся снижать S4 или ContentPaddingAddition.
+    """
+    return [
+        f'overhead {overhead} leaves only {room} of the link',
+        'lower ContentPaddingAddition and/or TransportPacketJunkSize (S4)',
+    ]
+
+
+def _mtu_budget(overhead, link, known, cap=None, align=1):
+    """Структурированный бюджет MTU, общий для клиентской и транзитной формул.
+
+    На входе ``link`` - реальный MTU канала; в результате ``mtu`` - значение
+    формулы (транзитный потолок или клиентский бюджет), а не измеренный
+    путь. Вызывающий, увидев ``feasible=False``, обязан отказаться писать
+    конфиг, а не молча зажимать значение до пола: старый ``max(MIN_CLIENT_MTU,
+    ...)`` прятал переполнение и давал туннель, который падал только на самых
+    крупных пакетах («подключается, объёмная передача встаёт»).
+
+    Модель намеренно консервативная: она резервирует худший пакет, а не
+    каждый. По README upstream amneziawg-go у transport-пакетов трейлер - нули
+    внутри шифрованного payload, а при заданном ContentPaddingAddition
+    приоритет у него, поэтому именно добавка раздувает самый большой пакет.
+    """
+    raw = link - overhead
+    if known and raw < MIN_CLIENT_MTU:
+        return {
+            'feasible': False,
+            'mtu': None,
+            'link': link,
+            'link_known': True,
+            'overhead': overhead,
+            'deficit': MIN_CLIENT_MTU - raw,
+            'suggestions': _mtu_suggestions(overhead, raw),
+        }
+    room = raw // align * align
+    if cap is not None:
+        room = min(cap, room)
+    if not known:
+        # Путь неизвестен: держим значение не ниже пола IPv6, чтобы строгий
+        # клиент не отказался импортировать конфиг.
+        room = max(MIN_CLIENT_MTU, room)
+    return {
+        'feasible': True,
+        'mtu': room,
+        'link': link,
+        'link_known': known,
+        'overhead': overhead,
+        'deficit': 0,
+        'suggestions': [],
+    }
+
+
+def safe_client_mtu(awg_params, link_mtu=None):
     """Largest client MTU whose worst-case data packet still fits the link.
+
+    ``link_mtu`` - необязательный реальный MTU аплинка сервера. Если он не
+    задан, берётся исторических 1500, но путь считается неизвестным: ответ
+    остаётся консервативным и никогда не объявляется unfeasible.
 
     ContentPaddingAddition is a range, so the oversized packets are only the
     ones that happen to draw its upper end: the tunnel looks healthy, small
     requests succeed, and bulk transfers stall. Sizing against the maximum is
     what keeps that from happening.
     """
-    try:
-        link = int(link_mtu)
-    except (TypeError, ValueError):
-        link = DEFAULT_LINK_MTU
-    return max(MIN_CLIENT_MTU, link - transport_overhead(awg_params))
+    link, known = _link_budget(link_mtu)
+    return _mtu_budget(transport_overhead(awg_params), link, known)
 
 
 def generate_awg_params(use_ranges=False, awg3=False, i1_domain=None,
@@ -760,7 +884,9 @@ def rewrite_transit_conf(text, awg_params):
     version = '3.1' if is_awg31_params(awg_params) else (
         '2.0' if awg_params else 'wireguard')
     block = transit_param_lines(awg_params)
-    mtu = transit_mtu(awg_params)
+    # Unfeasible-бюджет обязан остановить перезапись до того, как в конфиг
+    # попадёт строка "MTU = None".
+    mtu = mtu_or_fail(transit_mtu(awg_params))
     out, in_interface, inserted = [], False, False
     for line in text.splitlines():
         stripped = line.strip()
@@ -794,19 +920,19 @@ def rewrite_transit_conf(text, awg_params):
     return '\n'.join(out) + '\n'
 
 
-def transit_mtu(params, link_mtu=DEFAULT_LINK_MTU):
-    """exit0 MTU that still fits the transit obfuscation overhead.
+def transit_mtu(params, link_mtu=None):
+    """MTU exit0, который ещё несёт overhead обфускации транзита.
 
-    The contract is the same as safe_client_mtu: size against the *maximum*
-    ContentPaddingAddition/S4, otherwise only the unlucky packets are dropped.
-    Without 3.1 keys the answer is the historic 1420.
+    Контракт тот же, что у safe_client_mtu: считать по *максимуму*
+    ContentPaddingAddition/S4, по реальному MTU аплинка когда он известен, и
+    держать исторический потолок 1420. Overhead транзита считается только по
+    его собственному набору параметров (S4=12, CPA 8-24 для 3.1) и никогда не
+    смешивается с клиентским бюджетом. ``link_mtu`` - реальный MTU аплинка,
+    а возвращённый ``mtu`` - готовый потолок транзитного туннеля.
     """
-    try:
-        link = int(link_mtu)
-    except (TypeError, ValueError):
-        link = DEFAULT_LINK_MTU
-    room = (link - transport_overhead(params)) // 8 * 8
-    return max(MIN_CLIENT_MTU, min(EXIT_MTU, room))
+    link, known = _link_budget(link_mtu)
+    return _mtu_budget(transport_overhead(params), link, known,
+                       cap=EXIT_MTU, align=8)
 
 
 def generate_transit_params(awg3=False):
@@ -3015,10 +3141,17 @@ done
                 awg_params.pop(key, None)
             awg_params.update(normalize_special_junk(special_junk))
 
-        # An explicit MTU from the UI wins. Otherwise derive one from the
-        # obfuscation actually in use: AWG_DEFAULTS['mtu'] (1376) predates
-        # ContentPaddingAddition and overflows a 1500-byte link on 3.x.
-        mtu = str(mtu or safe_client_mtu(awg_params)).strip()
+        # Явно заданный из UI MTU побеждает. Иначе выводим его из фактической
+        # обфускации: AWG_DEFAULTS['mtu'] (1376) старше ContentPaddingAddition и
+        # переполняет линк 1500 на 3.x. На момент установки реальный MTU
+        # аплинка неизвестен, поэтому safe_client_mtu остаётся консервативным;
+        # mtu_or_fail всё равно стоит здесь, чтобы будущая передача реального
+        # линка не превратила unfeasible-бюджет в строку "MTU = None" и не
+        # дошла до записи конфига/SSH.
+        if mtu:
+            mtu = str(mtu).strip()
+        else:
+            mtu = str(mtu_or_fail(safe_client_mtu(awg_params)))
         dns = (dns or '').strip() or self._default_dns()
 
         container_name = self._container_name(protocol_type)
@@ -3927,7 +4060,7 @@ x_warp_up() {
             f"# DnsViaExit = {'on' if link.get('dns_via_exit') else 'off'}",
             f"PrivateKey = {ENTRY_PRIVATE_KEY_PLACEHOLDER}",
             f"Address = {link['transit_ip']}/{link.get('subnet_cidr', 24)}",
-            f"MTU = {link.get('mtu') or transit_mtu(link.get('awg_params'))}",
+            f"MTU = {link.get('mtu') or mtu_or_fail(transit_mtu(link.get('awg_params')))}",
             'Table = off',
         ]
         if link.get('obfuscation'):
@@ -5963,9 +6096,14 @@ PersistentKeepalive = 25
             # an instance behind an exit link cannot carry more than the link
             'exit_linked': bool(link_info),
             'exit_mtu': EXIT_MTU,
-            # What the current obfuscation costs per packet, so the UI can
-            # flag an MTU that cannot fit a standard 1500-byte link.
-            'safe_mtu': safe_client_mtu(params),
+            # server_uplink_mtu (1500 - константа, а не измеренный аплинк) и
+            # exit_tunnel_mtu (считался от клиентских параметров и мог занижать
+            # или завышать значение) убраны: корректного источника в этой
+            # функции сейчас нет, поля вернутся вместе с реальным линком.
+            # Что текущая обфускация стоит на пакет, чтобы UI мог пометить MTU,
+            # не влезающий в стандартный линк 1500. Путь здесь неизвестен,
+            # поэтому значение остаётся консервативным бюджетом.
+            'safe_mtu': mtu_or_fail(safe_client_mtu(params)),
             'transport_overhead': transport_overhead(params),
         }
         for key in SPECIAL_JUNK_KEYS:
