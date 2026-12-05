@@ -628,10 +628,19 @@ def generate_awg_params(use_ranges=False, awg3=False, i1_domain=None,
     jmax = random.randint(jmin + 10, jmin + 50)
     # AWG 3.1 enables header protection, which puts a floor under the junk sizes.
     s_min = AWG3_MIN_JUNK_SIZE if awg3 else 10
-    s1 = random.randint(s_min, 50)
-    s2 = random.randint(s_min, 50)
-    s3 = random.randint(s_min, 50)
-    s4 = random.randint(s_min, 50)
+    if awg3:
+        # Официальная документация AmneziaWG: при включённом RandomTrailers
+        # рекомендуется одинаковый размер для всех четырёх S (S1 = S2 = S3 = S4).
+        # Если размеры разные, пакет, добитый до одного из них, можно принять за
+        # пакет другого типа и неверно классифицировать. Один скаляр на все
+        # четыре поля применяется только к новым инсталляциям: уже сохранённые
+        # параметры инстансов не переписываются.
+        s1 = s2 = s3 = s4 = random.randint(s_min, 50)
+    else:
+        s1 = random.randint(s_min, 50)
+        s2 = random.randint(s_min, 50)
+        s3 = random.randint(s_min, 50)
+        s4 = random.randint(s_min, 50)
 
     if use_ranges:
         # AWG 2.0: H1-H4 as non-overlapping ranges (min-max)
