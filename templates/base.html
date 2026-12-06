@@ -303,7 +303,11 @@
             toast.className = `toast toast-${type}`;
 
             const icons = { success: '✓', error: '✕', info: 'ℹ' };
-            toast.innerHTML = `<span>${icons[type] || 'ℹ'}</span> <span>${message}</span>`;
+            const icon = document.createElement('span');
+            icon.textContent = icons[type] || 'ℹ';
+            const text = document.createElement('span');
+            text.textContent = String(message ?? '');
+            toast.append(icon, text);
 
             container.appendChild(toast);
             setTimeout(() => {
