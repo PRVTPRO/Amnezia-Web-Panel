@@ -3304,7 +3304,10 @@ def _user_connection_identity(data, user_id):
         if conn['user_id'] != user_id:
             continue
         sid = conn['server_id']
-        identity = traffic_server_identity(data['servers'][sid]) if 0 <= sid < len(data['servers']) else None
+        # bool is an int in Python: True would resolve to servers[1].
+        usable = (isinstance(sid, int) and not isinstance(sid, bool)
+                  and 0 <= sid < len(data['servers']))
+        identity = traffic_server_identity(data['servers'][sid]) if usable else None
         result.append((conn['id'], conn['protocol'], conn['client_id'], identity))
     return sorted(result)
 
@@ -4180,7 +4183,7 @@ class AddUserRequest(BaseModel):
     description: Optional[str] = None
     traffic_limit: Optional[float] = 0
     traffic_reset_strategy: Optional[str] = 'never'
-    server_id: Optional[int] = Field(None, ge=0)
+    server_id: Optional[int] = Field(None, ge=0, strict=True)
     protocol: Optional[str] = None
     connection_name: Optional[str] = None
     expiration_date: Optional[str] = None
@@ -4211,7 +4214,7 @@ class BackupDownloadRequest(BaseModel):
 
 class InstanceCopyRequest(BaseModel):
     protocol: str
-    target_server_id: int = Field(ge=0)
+    target_server_id: int = Field(ge=0, strict=True)
 
 
 class AppearanceSettings(BaseModel):
@@ -4295,7 +4298,7 @@ class SelfServiceSettings(BaseModel):
 
 
 class SelfServiceConnectionRequest(BaseModel):
-    server_id: int = Field(ge=0)
+    server_id: int = Field(ge=0, strict=True)
     protocol: str = 'awg'
     name: str = 'VPN Connection'
 
@@ -4357,7 +4360,7 @@ def _normalize_telegram_id(value):
 
 class AddUserConnectionRequest(BaseModel):
     server_uid: Optional[str] = None
-    server_id: int = Field(ge=0)
+    server_id: int = Field(ge=0, strict=True)
     protocol: str = 'awg'
     name: str = 'VPN Connection'
     client_id: Optional[str] = None
@@ -7168,7 +7171,8 @@ def _rkn_server_index(data, server_id, server_uid, expected=None):
     """Resolve a server after a long SSH call: uid survives reorder/delete,
     legacy index-only callers still need one persisted, unambiguous UID."""
     servers = data.get('servers', [])
-    if server_uid is None and isinstance(server_id, int) and 0 <= server_id < len(servers):
+    if (server_uid is None and isinstance(server_id, int)
+            and not isinstance(server_id, bool) and 0 <= server_id < len(servers)):
         server_uid = servers[server_id].get('uid')
     matches = [idx for idx, srv in enumerate(servers) if server_uid and srv.get('uid') == server_uid]
     if len(matches) != 1:
@@ -8520,7 +8524,7 @@ async def api_rkn_scan_flags(request: Request):
 
 def _cheburcheck_server_index(server_id, data):
     servers = data.get('servers', [])
-    if 0 <= server_id < len(servers):
+    if isinstance(server_id, int) and not isinstance(server_id, bool) and 0 <= server_id < len(servers):
         return server_id
     for i, s in enumerate(servers):
         if str(s.get('uid')) == str(server_id):
@@ -16128,7 +16132,7 @@ async def api_add_user_connection(request: Request, user_id: str, req: AddUserCo
 
 
 class UnlinkConnectionRequest(BaseModel):
-    server_id: int = Field(ge=0)
+    server_id: int = Field(ge=0, strict=True)
     protocol: str = 'awg'
     client_id: str = ''
     stop: bool = False
@@ -16249,16 +16253,23 @@ def api_get_user_connections(request: Request, user_id: str):
         # Skip links to uninstalled instances: the peer is gone with the
         # container, and every action on such a phantom ends in
         # 'Client not found'. (Uninstall purges them; this is the belt.)
-        if 0 <= sid < len(data['servers']):
-            srv = data['servers'][sid]
-            if c.get('protocol') not in (srv.get('protocols') or {}):
-                continue
+        # Corrupted saved indices (None/str/bool/negative/out of range) are
+        # phantom links too: the record must not reach the list, or a later
+        # action would resolve it to an unrelated node.
+        server, _error = _server_or_404(data, sid)
+        if server is None:
+            continue
+        if c.get('protocol') not in (server.get('protocols') or {}):
+            continue
         conns.append(c)
     for c in conns:
         sid = c.get('server_id', 0)
-        if 0 <= sid < len(data['servers']):
-            c['server_name'] = data['servers'][sid].get('name', '')
-            c['protocol_name'] = server_protocol_names(data['servers'][sid]).get(c.get('protocol', 'awg'), '')
+        server, _error = _server_or_404(data, sid)
+        if server is None:
+            c['server_name'] = 'Unknown'
+            continue
+        c['server_name'] = server.get('name', '')
+        c['protocol_name'] = server_protocol_names(server).get(c.get('protocol', 'awg'), '')
 
     # Enrich with live peer data (IP, enabled, handshake, transfer, speed
     # limit) from each server the user has connections on. One SSH session
@@ -16270,9 +16281,9 @@ def api_get_user_connections(request: Request, user_id: str):
         groups[(c.get('server_id', 0), c.get('protocol', 'awg'))].append(c)
     for (sid, proto), items in groups.items():
         try:
-            if not 0 <= sid < len(data['servers']):
+            server, _error = _server_or_404(data, sid)
+            if server is None:
                 continue
-            server = data['servers'][sid]
             ssh = get_ssh(server)
             ssh.connect()
             try:
@@ -16315,14 +16326,15 @@ def api_my_connections(request: Request):
     conns = [c for c in data.get('user_connections', []) if c['user_id'] == user['id']]
     for c in conns:
         sid = c.get('server_id', 0)
-        if 0 <= sid < len(data['servers']):
-            c['server_name'] = data['servers'][sid].get('name', '')
-            c['protocol_name'] = server_protocol_names(data['servers'][sid]).get(c.get('protocol', 'awg'), '')
-        else:
-            c['server_name'] = 'Unknown'
+        # A corrupted saved id must not resolve to servers[-1] or raise
+        # TypeError; the row stays visible but loses its server label.
+        server, _error = _server_or_404(data, sid)
         record = {}
-        if 0 <= sid < len(data['servers']):
-            record = (data['servers'][sid].get('protocols') or {}).get(c.get('protocol')) or {}
+        if server is None:
+            c['server_name'] = 'Unknown'
+        else:
+            c['server_name'] = server.get('name', '')
+            record = (server.get('protocols') or {}).get(c.get('protocol')) or {}
         c['protocol_name'] = protocol_display_name(c.get('protocol', ''), record.get('header_protection'), record.get('protocol_version'))
     return {'connections': conns}
 

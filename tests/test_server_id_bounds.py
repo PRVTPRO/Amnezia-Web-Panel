@@ -27,7 +27,7 @@ import telegram_bot
 def state():
     return {
         'servers': [
-            dict(uid=f'node-{i}', host=f'192.0.2.{i + 1}', ssh_port=22,
+            dict(uid=f'node-{i}', name=f'node-{i}', host=f'192.0.2.{i + 1}', ssh_port=22,
                  protocols={'awg3': {'port': '55424'}})
             for i in range(3)
         ],
@@ -198,6 +198,57 @@ class ServerIndexGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(listed['connections'][0]['server_name'], 'Unknown')
         refused = await self.call(panel.api_share_config, 'tok', 'c1', request)
         self.assertEqual(status_of(refused), 404)
+        self.ssh.assert_not_called()
+
+    async def test_get_user_connections_skips_corrupted_saved_indices(self):
+        """Битый сохранённый sid — фантом: запись не попадает в список."""
+        for value in (None, '0', True, False, -1, 3, 4):
+            data = state()
+            data['user_connections'][0]['server_id'] = value
+            with patch.object(panel, 'load_data', lambda: copy.deepcopy(data)):
+                listed = await self.call(panel.api_get_user_connections,
+                                         FakeRequest(), 'u1')
+            with self.subTest(value=value):
+                self.assertEqual(listed, {'connections': []})
+        self.ssh.assert_not_called()
+
+    async def test_get_user_connections_keeps_a_valid_saved_index(self):
+        data = state()
+        data['user_connections'][0]['server_id'] = 1
+        ssh = Mock()
+        with patch.object(panel, 'load_data', lambda: copy.deepcopy(data)), \
+                patch.object(panel, 'get_ssh', return_value=ssh), \
+                patch.object(panel, 'get_protocol_manager', return_value=Mock()), \
+                patch.object(panel, '_manager_call', return_value=[]):
+            listed = await self.call(panel.api_get_user_connections,
+                                     FakeRequest(), 'u1')
+        self.assertEqual(len(listed['connections']), 1)
+        conn = listed['connections'][0]
+        self.assertEqual(conn['server_name'], 'node-1')
+        self.assertEqual(conn['protocol_name'], 'AmneziaWG 3.1')
+        ssh.connect.assert_called_once_with()
+
+    async def test_my_connections_survive_corrupted_saved_indices(self):
+        """Строка остаётся видимой, sid не выбирает последний узел и не падает."""
+        for value in (None, '0', True, False, -1, 3, 4):
+            data = state()
+            data['user_connections'][0]['server_id'] = value
+            with patch.object(panel, 'load_data', lambda: copy.deepcopy(data)):
+                listed = await self.call(panel.api_my_connections, FakeRequest())
+            with self.subTest(value=value):
+                conn = listed['connections'][0]
+                self.assertEqual(conn['server_name'], 'Unknown')
+                self.assertEqual(conn['protocol_name'], 'AmneziaWG 3.1')
+        self.ssh.assert_not_called()
+
+    async def test_my_connections_use_a_valid_saved_index(self):
+        data = state()
+        data['user_connections'][0]['server_id'] = 2
+        with patch.object(panel, 'load_data', lambda: copy.deepcopy(data)):
+            listed = await self.call(panel.api_my_connections, FakeRequest())
+        conn = listed['connections'][0]
+        self.assertEqual(conn['server_name'], 'node-2')
+        self.assertEqual(conn['protocol_name'], 'AmneziaWG 3.1')
         self.ssh.assert_not_called()
 
 
@@ -421,6 +472,53 @@ class UnsafeGuardPatternTests(unittest.TestCase):
                         continue
                     self.fail(f'{name}:{node.lineno}: {base}[{index}] in '
                               f'{function.name} has no range guard')
+
+
+class ModelServerIdStrictnessTests(unittest.TestCase):
+    """``Field(ge=0)`` принимает ``True`` как 1 и ``False`` как 0: bool обязан
+    отсекаться строгим int, иначе модель пропускает логический id."""
+
+    CASES = (
+        ('AddUserRequest', 'server_id', {'username': 'alice'}),
+        ('InstanceCopyRequest', 'target_server_id', {'protocol': 'awg3'}),
+        ('SelfServiceConnectionRequest', 'server_id', {}),
+        ('AddUserConnectionRequest', 'server_id', {}),
+        ('UnlinkConnectionRequest', 'server_id', {}),
+    )
+
+    def test_bool_and_string_are_rejected(self):
+        for name, field, required in self.CASES:
+            model = getattr(panel, name)
+            for bad in (True, False, '0'):
+                with self.subTest(model=name, value=bad):
+                    with self.assertRaises(ValidationError):
+                        model(**{field: bad, **required})
+
+    def test_ints_and_optional_none_are_accepted(self):
+        self.assertIsNone(panel.AddUserRequest(username='alice', server_id=None).server_id)
+        self.assertEqual(panel.AddUserRequest(username='alice', server_id=2).server_id, 2)
+        self.assertEqual(panel.InstanceCopyRequest(protocol='awg3', target_server_id=0).target_server_id, 0)
+        self.assertEqual(panel.UnlinkConnectionRequest(server_id=0).server_id, 0)
+
+
+class StoredServerIdHelpersTests(unittest.TestCase):
+    """bool и не-int в сохранённых данных не должны выбирать чужой узел."""
+
+    def test_bool_is_not_a_server_index(self):
+        data = state()
+        self.assertIsNone(panel._rkn_server_index(copy.deepcopy(data), True, None))
+        self.assertIsNone(panel._cheburcheck_server_index(True, copy.deepcopy(data)))
+        self.assertEqual(panel._rkn_server_index(copy.deepcopy(data), 1, None), 1)
+        self.assertEqual(panel._cheburcheck_server_index(1, copy.deepcopy(data)), 1)
+
+    def test_non_int_index_does_not_raise(self):
+        self.assertIsNone(panel._cheburcheck_server_index('0', state()))
+
+    def test_user_connection_identity_ignores_a_bool_index(self):
+        data = state()
+        data['user_connections'][0]['server_id'] = True
+        identity = panel._user_connection_identity(data, 'u1')[0][3]
+        self.assertIsNone(identity)
 
 
 if __name__ == '__main__':
