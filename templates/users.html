@@ -694,32 +694,46 @@
                 return;
             }
 
-            grid.innerHTML = data.users.map(u => `
-                <div class="client-item entity-card user-card" id="user-${u.id}" style="${u.enabled ? '' : 'opacity:0.5;'}">
+            grid.innerHTML = data.users.map(u => {
+                const username = u.username || '';
+                const initial = (String(username).trim().charAt(0) || '?').toUpperCase();
+                const editData = {
+                    id: u.id,
+                    username,
+                    tg: u.telegramId || '',
+                    email: u.email || '',
+                    desc: u.description || '',
+                    limit: u.traffic_limit ? (u.traffic_limit / Math.pow(1024, 3)).toFixed(2) : 0,
+                    maxConnections: u.max_connections ?? 0,
+                    strategy: u.traffic_reset_strategy || 'never',
+                    expiration: u.expiration_date || ''
+                };
+                return `
+                <div class="client-item entity-card user-card" id="user-${escapeHtml(u.id)}" style="${u.enabled ? '' : 'opacity:0.5;'}">
                     <div class="client-info">
-                        <div class="client-avatar">${u.username[0].toUpperCase()}</div>
+                        <div class="client-avatar">${escapeHtml(initial)}</div>
                         <div class="entity-card-body user-card-body">
                             <div class="client-name">
-                                ${u.username}
-                                <span class="badge badge-${u.role === 'admin' ? 'success' : (u.role === 'support' ? 'info' : (u.role === 'none' ? 'secondary' : 'warn'))}" 
+                                ${escapeHtml(username)}
+                                <span class="badge badge-${u.role === 'admin' ? 'success' : (u.role === 'support' ? 'info' : (u.role === 'none' ? 'secondary' : 'warn'))}"
                                       style="font-size:0.65rem; margin-left: var(--space-xs);">
-                                    ${u.role === 'none' ? _('role_none_badge') : u.role.toUpperCase()}
+                                    ${u.role === 'none' ? _('role_none_badge') : escapeHtml((u.role || '').toUpperCase())}
                                 </span>
                                 <span class="badge badge-secondary" style="font-size:0.65rem; opacity: 0.7;">
-                                    ${u.source}
+                                    ${escapeHtml(u.source || '')}
                                 </span>
                                 ${u.enabled ? '' : `<span class="badge badge-danger" style="font-size:0.65rem;">${_('disabled')}</span>`}
                             </div>
                             <div class="client-meta">
-                                <span style="cursor:pointer; color:var(--primary); text-decoration: underline;" onclick="viewUserConnections('${u.id}', '${u.username.replace(/'/g, "\\'")}')">🔗 ${u.connections_count} ${_('connections')}</span>
-                                ${u.max_connections > 0 ? `<span>🔗 ${u.connections_count} / ${u.max_connections}</span>` : ''}
-                                ${u.created_at ? `<span>📅 ${u.created_at.substring(0, 10)}</span>` : ''}
-                                ${u.telegramId ? `<span>💬 ${u.telegramId}</span>` : ''}
-                                ${u.email ? `<span>📧 ${u.email}</span>` : ''}
-                                ${u.expiration_date ? `<span style="color: ${new Date(u.expiration_date) < new Date() ? 'var(--danger)' : 'var(--text-muted)'}">⌛ ${_('expiration_date_label')}: ${new Date(u.expiration_date).toLocaleString()}</span>` : ''}
+                                <span style="cursor:pointer; color:var(--primary); text-decoration: underline;" data-action="view-connections" data-user-id="${escapeHtml(u.id)}" data-username="${escapeHtml(username)}">🔗 ${escapeHtml(u.connections_count)} ${_('connections')}</span>
+                                ${u.max_connections > 0 ? `<span>🔗 ${escapeHtml(u.connections_count)} / ${escapeHtml(u.max_connections)}</span>` : ''}
+                                ${u.created_at ? `<span>📅 ${escapeHtml(String(u.created_at).substring(0, 10))}</span>` : ''}
+                                ${u.telegramId ? `<span>💬 ${escapeHtml(u.telegramId)}</span>` : ''}
+                                ${u.email ? `<span>📧 ${escapeHtml(u.email)}</span>` : ''}
+                                ${u.expiration_date ? `<span style="color: ${new Date(u.expiration_date) < new Date() ? 'var(--danger)' : 'var(--text-muted)'}">⌛ ${_('expiration_date_label')}: ${escapeHtml(new Date(u.expiration_date).toLocaleString())}</span>` : ''}
                                 ${u.sub_url ? `<span style="cursor:pointer; color:var(--primary); text-decoration: underline;" title="${escapeHtml(u.sub_url)}" data-suburl="${escapeHtml(u.sub_url)}" onclick="copySubscriptionUrl(this)">📋 ${_('subscription_copy')}</span>` : ''}
                             </div>
-                            ${u.description ? `<div class="client-meta" style="font-size: 0.75rem; opacity: 0.8; margin-top: 2px;">📝 ${u.description}</div>` : ''}
+                            ${u.description ? `<div class="client-meta" style="font-size: 0.75rem; opacity: 0.8; margin-top: 2px;">📝 ${escapeHtml(u.description)}</div>` : ''}
                             ${(() => {
                     let limitHtml = '';
                     if (u.traffic_limit && u.traffic_limit > 0) {
@@ -752,38 +766,39 @@
                     }
                     return '';
                 })()}
-                             ${u.traffic_reset_strategy !== 'never' ? `<div class="client-meta" style="font-size: 0.7rem; opacity: 0.6;">🔄 ${_('traffic_reset_strategy_label')}: ${_('traffic_reset_' + u.traffic_reset_strategy)}</div>` : ''}
+                             ${u.traffic_reset_strategy !== 'never' ? `<div class="client-meta" style="font-size: 0.7rem; opacity: 0.6;">🔄 ${_('traffic_reset_strategy_label')}: ${escapeHtml(_('traffic_reset_' + u.traffic_reset_strategy))}</div>` : ''}
                         </div>
                     </div>
                     <div class="client-actions entity-card-actions">
                         {% if current_user.role == 'admin' %}
-                        <button class="btn btn-secondary btn-sm btn-icon" 
-                                onclick="openAddConnectionForUser('${u.id}', '${u.username}')" 
+                        <button class="btn btn-secondary btn-sm btn-icon"
+                                data-action="add-connection" data-user-id="${escapeHtml(u.id)}" data-username="${escapeHtml(username)}"
                                 title="${_('add_connection')}">🔗</button>
-                        <button class="btn btn-secondary btn-sm btn-icon" 
-                                onclick='openEditUser({"id": "${u.id}", "username": "${u.username}", "tg": "${u.telegramId || ""}", "email": "${u.email || ""}", "desc": "${u.description || ""}", "limit": "${u.traffic_limit ? (u.traffic_limit / Math.pow(1024, 3)).toFixed(2) : 0}", "maxConnections": "${u.max_connections ?? 0}", "strategy": "${u.traffic_reset_strategy || 'never'}", "expiration": "${u.expiration_date || ''}"})'
+                        <button class="btn btn-secondary btn-sm btn-icon"
+                                data-action="edit-user" data-edit-user="${escapeHtml(JSON.stringify(editData))}"
                                 title="${_('edit')}">${ICON_PENCIL}</button>
                         <button class="btn btn-secondary btn-sm btn-icon" onclick="openShareModal(this.dataset)"
-                                data-id="${u.id}" data-username="${u.username}" data-token="${u.share_token || ''}"
+                                data-id="${escapeHtml(u.id)}" data-username="${escapeHtml(username)}" data-token="${escapeHtml(u.share_token || '')}"
                                 data-enabled="${u.share_enabled ? 'true' : 'false'}"
                                 data-haspassword="${u.has_share_password ? 'true' : 'false'}"
                                 title="${_('share_access')}">📤</button>
                         <button class="btn btn-secondary btn-sm btn-icon" onclick="openMailModal(this.dataset)"
-                                data-id="${u.id}" data-username="${u.username}" data-email="${u.email || ''}"
+                                data-id="${escapeHtml(u.id)}" data-username="${escapeHtml(username)}" data-email="${escapeHtml(u.email || '')}"
                                 ${u.email ? '' : 'disabled'}
                                 title="${u.email ? _('mail_send_btn') : _('mail_no_email_hint')}">${ICON_MAIL}</button>
                         ${u.id !== "{{ current_user.id }}" ? `
                             <button class="btn btn-secondary btn-sm btn-icon peer-toggle${u.enabled ? '' : ' peer-toggle-off'}" onclick="toggleUser(this.dataset, this)"
-                                    data-id="${u.id}" data-enable="${u.enabled ? 'false' : 'true'}"
+                                    data-id="${escapeHtml(u.id)}" data-enable="${u.enabled ? 'false' : 'true'}"
                                     title="${u.enabled ? _('stop_btn') : _('start_btn')}">
                                 💡
                             </button>
-                            <button class="btn btn-danger btn-sm btn-icon" onclick="deleteUser('${u.id}')" title="${_('delete')}">${ICON_TRASH}</button>
+                            <button class="btn btn-danger btn-sm btn-icon" data-action="delete-user" data-user-id="${escapeHtml(u.id)}" title="${_('delete')}">${ICON_TRASH}</button>
                         ` : ''}
                         {% endif %}
                     </div>
                 </div>
-            `).join('');
+            `;
+            }).join('');
 
             // Pagination UI
             document.getElementById('pageInfo').textContent = _('page_info').replace('{}', data.page).replace('{}', data.pages || 1);
@@ -796,6 +811,31 @@
             showToast(`${_('error')}: ` + err.message, 'error');
         }
     }
+
+    // Действия карточек делегированы: полезные данные передаются как данные,
+    // а не как встроенный JavaScript.
+    document.getElementById('usersGrid').addEventListener('click', event => {
+        const el = event.target.closest('[data-action]');
+        if (!el) return;
+        const action = el.dataset.action;
+        if (action === 'view-connections') {
+            viewUserConnections(el.dataset.userId, el.dataset.username || '');
+        } else if (action === 'add-connection') {
+            openAddConnectionForUser(el.dataset.userId, el.dataset.username || '');
+        } else if (action === 'edit-user') {
+            let data;
+            try {
+                data = JSON.parse(el.dataset.editUser || '{}');
+            } catch (err) {
+                console.error('edit-user payload', err);
+                showToast(_('error'), 'error');
+                return;
+            }
+            openEditUser(data);
+        } else if (action === 'delete-user') {
+            deleteUser(el.dataset.userId);
+        }
+    });
 
     // Call on load
     document.addEventListener('DOMContentLoaded', () => {
@@ -1041,10 +1081,10 @@
             }
             select.innerHTML = '';
             data.clients.forEach(c => {
-                select.innerHTML += `<option value="${c.id}">${c.name || 'Unnamed'} (${c.id.substring(0, 8)}...)</option>`;
+                select.innerHTML += `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name || 'Unnamed')} (${escapeHtml(String(c.id).substring(0, 8))}...)</option>`;
             });
         } catch (err) {
-            select.innerHTML = `<option value="">${_('error')}: ${err.message}</option>`;
+            select.innerHTML = `<option value="">${_('error')}: ${escapeHtml(err.message)}</option>`;
         }
     }
 
@@ -1224,7 +1264,7 @@
             });
             PeerQueue.reapplyRowStates();
         } catch (err) {
-            listEl.innerHTML = `<div style="color:#ef4444;padding:var(--space-md);">${_('error')}: ${err.message}</div>`;
+            listEl.innerHTML = `<div style="color:#ef4444;padding:var(--space-md);">${_('error')}: ${escapeHtml(err.message)}</div>`;
         }
     }
 
