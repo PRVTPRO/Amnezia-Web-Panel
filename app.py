@@ -3706,6 +3706,41 @@ def _script_json(value):
             .replace('\u2028', '\\u2028')
             .replace('\u2029', '\\u2029'))
 
+
+# Поля сервера и записи протокола, которые разрешено сериализовать во
+# встроенный JavaScript страницы. Всё остальное (legacy password/private_key,
+# конверт ssh_credentials с ciphertext/nonce/revision, has_password/
+# has_private_key и прочее) остаётся на сервере: /users и /settings доступны
+# роли support.
+PUBLIC_SERVER_FIELDS = ('uid', 'name', 'host', 'ssh_port')
+PUBLIC_PROTOCOL_FIELDS = ('installed', 'header_protection', 'protocol_version')
+
+
+def public_servers(servers):
+    """Белый список полей ``servers`` для ``{{ servers_public | tojson }}``.
+
+    Порядок и длина сохраняются: JavaScript обращается к серверу по позиционному
+    индексу (``serversData[serverId]``). Повреждённые записи (None, сервер или
+    протокол не в виде словаря) превращаются в пустые объекты вместо исключения,
+    поэтому даже частично повреждённый data.json не мешает рендеру страницы.
+    """
+    out = []
+    for server in servers or []:
+        if not isinstance(server, dict):
+            out.append({})
+            continue
+        item = {key: server.get(key) for key in PUBLIC_SERVER_FIELDS}
+        protocols = server.get('protocols')
+        projected = {}
+        if isinstance(protocols, dict):
+            for name, record in protocols.items():
+                projected[name] = ({key: record.get(key) for key in PUBLIC_PROTOCOL_FIELDS}
+                                   if isinstance(record, dict) else {})
+        item['protocols'] = projected
+        out.append(item)
+    return out
+
+
 def tpl(request, template, **kwargs):
     data = load_data()
     if 'servers' in kwargs:
@@ -5576,7 +5611,10 @@ def users_page(request: Request):
     for u in users_list:
         u['connections_count'] = sum(1 for c in conns if c['user_id'] == u['id'])
     servers = data['servers']
-    return tpl(request, 'users.html', users=users_list, servers=servers)
+    # Полный `servers` нужен циклам Jinja и хелперу подписей протоколов;
+    # во встроенный JavaScript разрешён только `servers_public`.
+    return tpl(request, 'users.html', users=users_list, servers=servers,
+               servers_public=public_servers(servers))
 
 
 @app.get('/my', response_class=HTMLResponse, tags=["System Templates"])
@@ -16653,6 +16691,8 @@ def settings_page(request: Request):
         'settings.html',
         settings=data.get('settings', {}),
         servers=data.get('servers', []),
+        # Полные записи остаются для Jinja; браузер получает только белый список.
+        servers_public=public_servers(data.get('servers', [])),
         current_version=CURRENT_VERSION,
         backup_csrf=backup_csrf,
         storage_status=storage_status,
