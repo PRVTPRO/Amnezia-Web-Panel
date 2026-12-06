@@ -670,8 +670,11 @@
     }
 
     function escapeJs(value) {
-        return String(value ?? '').replace(/[\\'"\n\r<>]/g, ch => ({
-            '\\': '\\\\', "'": "\\'", '"': '\\"', '\n': '\\n', '\r': '\\r', '<': '\\x3c', '>': '\\x3e'
+        // Значение вставляется в double-quoted HTML-атрибут onclick, поэтому
+        // `&` и `"` — HTML-сущности. `\"` внутри атрибута не работает: HTML
+        // закрывает атрибут на первой кавычке независимо от backslash.
+        return String(value ?? '').replace(/[\\'"\n\r<>&]/g, ch => ({
+            '\\': '\\\\', "'": "\\'", '"': '&quot;', '\n': '\\n', '\r': '\\r', '<': '\\x3c', '>': '\\x3e', '&': '&amp;'
         }[ch]));
     }
 
@@ -1256,7 +1259,7 @@
                             <button class="btn btn-secondary btn-sm btn-icon" onclick="renameUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${_('rename')}">${ICON_PENCIL}</button>
                             <button class="btn btn-secondary btn-sm btn-icon" onclick="showUserConnectionConfig(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${_('config')}">📄</button>
                             <button class="btn btn-secondary btn-sm btn-icon ${toggleCls}" onclick="toggleUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', ${!enabled}, this)" title="${toggleTitle}">💡</button>
-                            <button class="btn btn-secondary btn-sm btn-icon" onclick="unlinkUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}', ${enabled})" title="${_('unlink_key_title').replace('{}', name).replace('{}', currentConnsUsername)}">✂️</button>
+                            <button class="btn btn-secondary btn-sm btn-icon" onclick="unlinkUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}', ${enabled})" title="${escapeHtml(_('unlink_key_title').replace('{}', name).replace('{}', currentConnsUsername))}">✂️</button>
                             <button class="btn btn-danger btn-sm btn-icon" onclick="removeUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}', ${enabled})" title="${_('delete')}">${ICON_TRASH}</button>
                         </div>
                     </div>

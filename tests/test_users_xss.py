@@ -31,6 +31,25 @@ BASE_TEMPLATE = ROOT / 'templates' / 'base.html'
 USERNAME_XSS = "x'><img src=x onerror=window.__xss=1>"
 EMAIL_XSS = '" onmouseover="window.__xss=2'
 DESCRIPTION_XSS = '<script>window.__xss=3</script>`backtick`'
+# Имя пира приходит с сервера (userData.clientName) и попадает в title кнопки
+# «Отвязать ключ» вместе с username. Кавычка там вырывалась из атрибута.
+CONNECTION_NAME_XSS = '" onmouseover="window.__connXss=1'
+# `&#39;` после HTML-декодирования атрибута onclick становится `'` и рвёт
+# single-quoted JS-литерал — escapeJs обязан экранировать `&`.
+CONNECTION_CLIENT_ID_ENTITY = "x&#39;, window.__js=1, &#39;"
+
+CONNECTIONS_PAYLOAD = {
+    'connections': [
+        {'id': 'conn-title', 'server_id': 0, 'protocol': 'awg3',
+         'client_id': 'peer-title', 'name': CONNECTION_NAME_XSS,
+         'peer_name': CONNECTION_NAME_XSS, 'server_name': 'node',
+         'protocol_name': 'AmneziaWG 3.1', 'enabled': True},
+        {'id': 'conn-entity', 'server_id': 0, 'protocol': 'awg3',
+         'client_id': CONNECTION_CLIENT_ID_ENTITY, 'name': 'Entity peer',
+         'peer_name': 'Entity peer', 'server_name': 'node',
+         'protocol_name': 'AmneziaWG 3.1', 'enabled': True},
+    ],
+}
 
 
 def _chunk(source, start, end):
@@ -99,6 +118,21 @@ class UsersTemplateStaticTests(unittest.TestCase):
         self.assertIn("escapeHtml(c.name || 'Unnamed')", chunk)
         self.assertIn('escapeHtml(err.message)', chunk)
         self.assertNotIn('value="${c.id}"', chunk)
+
+    def test_unlink_tooltip_is_html_escaped(self):
+        self.assertIn(
+            'title="${escapeHtml(_(\'unlink_key_title\')', self.source,
+            'title кнопки unlink собирается из имени пира и username без escapeHtml')
+        self.assertIn(".replace('{}', currentConnsUsername))}\"", self.source)
+
+    def test_escape_js_escapes_ampersand_entities(self):
+        chunk = _chunk(self.source, 'function escapeJs(',
+                       'async function refreshUsersList(')
+        self.assertIn("'&': '&amp;'", chunk,
+                      'escapeJs не экранирует &, поэтому &#39; декодируется в кавычку')
+        self.assertIn("""'"': '&quot;'""", chunk,
+                      'escapeJs не экранирует ", поэтому кавычка в имени рвёт атрибут onclick')
+        self.assertIn('<>&', chunk, 'символ & отсутствует в классе замены')
 
     def test_show_toast_writes_text_not_markup(self):
         chunk = _chunk(self.base, 'function showToast(', '/* ===== Modal Management')
@@ -217,9 +251,15 @@ class UsersPageBrowserTests(unittest.TestCase):
         elif path == '/api/users':
             route.fulfill(status=200, content_type='application/json',
                           body=json.dumps(self.users))
+        elif path == '/static/js/peer-queue.js':
+            # Очередь пиров к XSS не относится: заглушка, чтобы рендер строк
+            # connections не падал на отсутствующем PeerQueue.
+            route.fulfill(status=200, content_type='application/javascript',
+                          body='window.PeerQueue = {enqueue() {}, '
+                               'reapplyRowStates() {}};')
         elif path.endswith('/connections'):
             route.fulfill(status=200, content_type='application/json',
-                          body=json.dumps({'connections': []}))
+                          body=json.dumps(CONNECTIONS_PAYLOAD))
         elif path.startswith('/api/'):
             route.fulfill(status=200, content_type='application/json', body='{}')
         else:
@@ -282,6 +322,34 @@ class UsersPageBrowserTests(unittest.TestCase):
         self.assertEqual(len(dialogs), 1)
         self.assertTrue(dialogs[0])
         self.assertEqual(self.page.locator('#usersGrid .user-card').count(), 4)
+
+    def test_connection_actions_do_not_break_out_of_title_or_js(self):
+        self._open_users()
+        self.page.on('dialog', lambda dialog: dialog.dismiss())
+        self.page.locator('#user-victim-id [data-action="view-connections"]').click()
+        rows = self.page.locator('#userConnsList .client-item')
+        rows.first.wait_for()
+
+        # Без escapeHtml имя пира в title вырывалось из атрибута и создавало
+        # обработчик onmouseover на кнопке unlink.
+        self.assertEqual(self.page.locator('#userConnsList [onmouseover]').count(), 0)
+        self.assertEqual(self.page.locator('#userConnsList img').count(), 0)
+        unlink = rows.first.locator('.client-actions button').nth(3)
+        tip = unlink.get_attribute('title') or ''
+        self.assertIn(CONNECTION_NAME_XSS, tip)
+        self.assertIn(USERNAME_XSS, tip)
+        self.assertIsNone(unlink.get_attribute('onmouseover'))
+        rows.first.hover()
+        self.assertIsNone(self.page.evaluate('window.__connXss'))
+        self.assertIsNone(self.page.evaluate('window.__xss'))
+
+        # `&#39;` в client_id должен остаться текстом, а не закрыть JS-строку.
+        rename = rows.nth(1).locator('.client-actions button').first
+        onclick = rename.get_attribute('onclick') or ''
+        self.assertIn("'x&#39;, window.__js=1, &#39;'", onclick)
+        rename.click()
+        self.assertIsNone(self.page.evaluate('window.__js'))
+        self.assertEqual(self.page_errors, [])
 
     def test_show_toast_renders_payload_as_text_on_my_and_settings(self):
         payload = '<img src=x onerror="window.__toastXss=1">'
