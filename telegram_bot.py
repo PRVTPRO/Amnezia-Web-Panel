@@ -1372,7 +1372,7 @@ def _build_connections_keyboard(conns: list, data: dict, lang: str = "en",
     for c in conns:
         sid = c.get("server_id", 0)
         server_name = _tt(lang, "default_unknown")
-        if isinstance(sid, int) and sid < len(servers):
+        if isinstance(sid, int) and not isinstance(sid, bool) and 0 <= sid < len(servers):
             srv = servers[sid]
             server_name = srv.get("name") or srv.get("host", _tt(lang, "default_unknown"))[:20]
         proto = c.get("protocol", "").upper()
@@ -1749,7 +1749,7 @@ async def _handle_get_config(api: TelegramAPI, chat_id: int, message_id: int, ca
 
     servers = data.get("servers", [])
     sid = conn.get("server_id")
-    if not isinstance(sid, int) or sid >= len(servers):
+    if not isinstance(sid, int) or isinstance(sid, bool) or not 0 <= sid < len(servers):
         await api.send_message(chat_id, f"❌ {_tt(lang, 'server_not_found')}")
         return
 
@@ -1909,7 +1909,7 @@ async def _admin_user_detail(api: TelegramAPI, chat_id: int, message_id: int, us
     for c in conns[:20]:
         sid = c.get("server_id")
         server_name = _tt(lang, "default_unknown")
-        if isinstance(sid, int) and sid < len(servers):
+        if isinstance(sid, int) and not isinstance(sid, bool) and 0 <= sid < len(servers):
             server_name = servers[sid].get("name") or servers[sid].get("host") or _tt(lang, "default_unknown")
         rows.append([{"text": f"🔐 {c.get('name') or _tt(lang, 'default_connection')} · {c.get('protocol', '').upper()} · {server_name}", "callback_data": f"cfg:{c.get('id')}"}])
     rows.append([{"text": f"⬅️ {_tt(lang, 'btn_users')}", "callback_data": "adm:users"}])
