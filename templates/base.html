@@ -303,7 +303,11 @@
             toast.className = `toast toast-${type}`;
 
             const icons = { success: '✓', error: '✕', info: 'ℹ' };
-            toast.innerHTML = `<span>${icons[type] || 'ℹ'}</span> <span>${message}</span>`;
+            const icon = document.createElement('span');
+            icon.textContent = icons[type] || 'ℹ';
+            const text = document.createElement('span');
+            text.textContent = String(message ?? '');
+            toast.append(icon, text);
 
             container.appendChild(toast);
             setTimeout(() => {
@@ -403,7 +407,15 @@
 
             if (!res.ok) {
                 const err = new Error(data.error || data.detail || `HTTP ${res.status}`);
+                err.status = res.status;
                 err.payload = data;  // keep extra fields (e.g. import log)
+                // A busy peer worker tells us when to retry; keep it in ms so
+                // callers (the action queue) can sleep without reparsing.
+                const retryAfter = res.headers.get('Retry-After');
+                if (retryAfter !== null) {
+                    const seconds = Number(retryAfter);
+                    if (Number.isFinite(seconds) && seconds >= 0) err.retryAfter = seconds * 1000;
+                }
                 throw err;
             }
             return data;

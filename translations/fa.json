@@ -1932,5 +1932,12 @@
   "worker_mode_label": "حالت راه‌اندازی Worker",
   "worker_install_mode": "نصب از طریق SSH",
   "worker_connect_mode": "اتصال به Worker موجود",
-  "saved": "ذخیره شد"
+  "saved": "ذخیره شد",
+  "user_conns_live_updating": "به‌روزرسانی وضعیت زنده…",
+  "user_conns_live_failed": "وضعیت زنده به‌روزرسانی نشد. داده‌های ذخیره‌شده نمایش داده می‌شوند.",
+  "user_conns_state_unknown": "وضعیت در حال بررسی است",
+  "peer_queue_error_uncertain": "نتیجه مشخص نیست — ممکن است عملیات اعمال شده باشد. بعداً دوباره تلاش کنید.",
+  "peer_queue_state_uncertain": "نامشخص",
+  "owner_change_cancelled": "اتصال تغییر نام داد؛ مالک تغییر نکرد.",
+  "dns_via_exit_disabled_for_smart_route": "مسیریابی Smart Route مالک DNS کلاینت است؛ DNS از طریق خروجی خاموش شد."
 }

@@ -787,6 +787,37 @@ class UnlinkAndLifecycleTests(unittest.TestCase):
     def test_peer_id_format(self):
         self.assertEqual(peer_id_for('abc', 'awg2'), 'abc:awg2')
 
+    # ----- exit DNS vs Smart Route split -----
+
+    def test_dns_via_exit_is_refused_while_smart_route_owns_the_dns(self):
+        h = self.linked()
+        h.data['servers'][1]['protocols']['dns'] = {'installed': True}
+        h.record()['exit_link']['smart_route'] = True
+        with self.assertRaises(ExitLinkError) as ctx:
+            run(h.service.set_dns_via_exit(0, 'awg2', True))
+        self.assertEqual(ctx.exception.code, 'dns_via_exit_conflicts_split')
+        self.assertEqual(ctx.exception.status_code, 409)
+        # Turning it off is always allowed.
+        run(h.service.set_dns_via_exit(0, 'awg2', False))
+        self.assertFalse(h.record()['exit_link']['dns_via_exit'])
+
+    def test_relink_refuses_an_explicit_dns_request_on_a_split_instance(self):
+        h = self.linked()
+        h.data['servers'][1]['protocols']['dns'] = {'installed': True}
+        h.record()['exit_link']['smart_route'] = True
+        with self.assertRaises(ExitLinkError) as ctx:
+            run(h.service.link(0, 'awg2', 'exit-a', dns_via_exit=True))
+        self.assertEqual(ctx.exception.code, 'dns_via_exit_conflicts_split')
+
+    def test_relink_drops_an_inherited_dns_flag_on_a_split_instance(self):
+        h = self.linked()
+        h.data['servers'][1]['protocols']['dns'] = {'installed': True}
+        h.record()['exit_link']['dns_via_exit'] = True
+        h.record()['exit_link']['smart_route'] = True
+        result = run(h.service.relink_entry(0, 'awg2'))
+        self.assertIn('dns_via_exit_disabled_for_smart_route', result['warnings'])
+        self.assertFalse(h.record()['exit_link']['dns_via_exit'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1932,5 +1932,12 @@
   "worker_mode_label": "Режим настройки Worker",
   "worker_install_mode": "Установка по SSH",
   "worker_connect_mode": "Подключение к существующему",
-  "saved": "Сохранено"
+  "saved": "Сохранено",
+  "user_conns_live_updating": "Обновление live-статуса…",
+  "user_conns_live_failed": "Не удалось обновить live-статус. Показаны сохранённые данные.",
+  "user_conns_state_unknown": "Состояние уточняется",
+  "peer_queue_error_uncertain": "Исход операции неизвестен — возможно, она была применена. Повторите позже.",
+  "peer_queue_state_uncertain": "Неизвестно",
+  "owner_change_cancelled": "Соединение переименовано, владелец не изменён.",
+  "dns_via_exit_disabled_for_smart_route": "Split Smart Route управляет DNS клиентов; DNS через выход выключен."
 }
