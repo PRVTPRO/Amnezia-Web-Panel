@@ -57,6 +57,10 @@
     --space-2xl: 48px;
     --space-3xl: 64px;
 
+    /* Control height: one value for every button-like control, so a row of
+       buttons never mixes 27/34/36/37px heights again (issue #465). */
+    --control-h: 36px;
+
     /* Radius */
     --radius-sm: 8px;
     --radius-md: 12px;
@@ -164,8 +168,8 @@
 
 /* ===== Theme Toggle ===== */
 .theme-toggle {
-    width: 36px;
-    height: 36px;
+    width: var(--control-h);
+    height: var(--control-h);
     border: 1px solid var(--border-color);
     border-radius: var(--radius-full);
     background: rgba(255, 255, 255, 0.04);
@@ -358,7 +362,8 @@ a:hover {
     /* symbol glyphs like U+23F9 fall back to a font with much taller metrics,
        which stretches the line box downwards and leaves the label riding high */
     line-height: 1;
-    padding: 10px 20px;
+    min-height: var(--control-h);
+    padding: 0 20px;
     border: none;
     border-radius: var(--radius-md);
     font-family: var(--font-family);
@@ -427,14 +432,15 @@ a:hover {
 }
 
 .btn-sm {
-    padding: 6px 12px;
+    min-height: var(--control-h);
+    padding: 0 12px;
     font-size: 0.8rem;
     border-radius: var(--radius-sm);
 }
 
 .btn-icon {
-    width: 36px;
-    height: 36px;
+    width: var(--control-h);
+    height: var(--control-h);
     padding: 0;
     border-radius: var(--radius-sm);
     font-size: 1.1rem;
@@ -1047,7 +1053,7 @@ a:hover {
 }
 
 .page--servers .btn-sm {
-    padding: 6px 12px;
+    padding: 0 12px;
 }
 
 .modal-header {
@@ -1063,8 +1069,8 @@ a:hover {
 }
 
 .modal-close {
-    width: 32px;
-    height: 32px;
+    width: var(--control-h);
+    height: var(--control-h);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1104,7 +1110,7 @@ a:hover {
 /* Action rows read as a vertical menu: content on the left, not centred. */
 .sm-action {
     justify-content: flex-start;
-    padding: 12px 20px;
+    padding: 0 20px;
 }
 
 .sm-section {
@@ -2206,7 +2212,11 @@ a:hover {
 
 .tab {
     flex: 1;
-    padding: 10px 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: var(--control-h);
+    padding: 0 16px;
     border: none;
     background: transparent;
     color: var(--text-muted);
@@ -2377,7 +2387,11 @@ a:hover {
 
 .config-tab {
     flex: 1;
-    padding: 8px 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: var(--control-h);
+    padding: 0 12px;
     border: none;
     background: transparent;
     color: var(--text-muted);
@@ -2430,7 +2444,7 @@ a:hover {
 }
 
 .protocol-ctrl button.btn.btn-secondary.btn-sm {
-    padding: 6px 5px;
+    padding: 0 5px;
 }
 
 /* ===== User connections modal: room for a wide connections table ===== */
@@ -2481,7 +2495,11 @@ a:hover {
 }
 
 .qr-format-btn {
-    padding: 6px 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: var(--control-h);
+    padding: 0 14px;
     border: none;
     background: transparent;
     color: var(--text-muted);
@@ -2725,7 +2743,7 @@ body,
 }
 
 .nav-user .btn {
-    padding: 6px 14px;
+    padding: 0 14px;
     font-size: 0.8rem;
     font-weight: 600;
     border-radius: var(--radius-sm);
@@ -3651,7 +3669,11 @@ body,
 }
 
 .seg-group label.seg-btn {
-    padding: 6px 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: var(--control-h);
+    padding: 0 14px;
     font-size: 12px;
     font-weight: 600;
     color: var(--text-secondary);
