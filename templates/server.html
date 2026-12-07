@@ -4808,8 +4808,16 @@
     let smartRouteStatus = null;
     // True while the first Smart Route probe is in flight: the card is shown
     // with a skeleton badge instead of being hidden (no layout jump when the
-    // answer arrives).
+    // answer arrives), on a server data.json records as having it.
     let smartRoutePending = false;
+    // What data.json records of Smart Route as the page is rendered. The
+    // status endpoint answers "installed" only under that flag, so the
+    // skeleton is for a server that will keep the card. On any other it was a
+    // phantom: the card stood in the grid for as long as the probe took,
+    // and left it when the answer came. A record that is not a dict -- a bare
+    // true in a file someone edited by hand -- is no record, not an error.
+    {% set smartroute_record = server.get('smartroute') or {} %}
+    const SMARTROUTE_RECORDED = {{ 'true' if smartroute_record is mapping and smartroute_record.get('installed') else 'false' }};
     // Last /check protocols payload: lets the exit-node marks be repainted after
     // a Smart Route action without running a second (SSH-heavy) check.
     let lastProtocolsInfo = {};
@@ -4820,8 +4828,10 @@
     let rknBlockLoadId = 0, rknBlockBusy = false;
     // Server-level WARP app state (GET /api/servers/{id}/warp/status).
     // data.json keeps only the installed projection; everything else is a
-    // job-poll over the status endpoint.
-    let warpStatus = {installed: {{ (server.get('warp') or {}).get('installed', False) | tojson }}};
+    // job-poll over the status endpoint. A record of the same damaged kind
+    // is no record here either.
+    {% set warp_record = server.get('warp') if server.get('warp') is mapping else {} %}
+    let warpStatus = {installed: {{ warp_record.get('installed', False) | tojson }}};
     let warpLoadId = 0, warpBusy = false, warpStatusAt = 0, warpTosPending = null;
     const WARP_STATUS_TTL = 5000;
 
@@ -5506,8 +5516,10 @@
 
         // Smart Route card: host-level app, installed-state comes from the
         // smartroute status endpoint rather than the protocol check. While the
-        // first probe is in flight the card is visible with a skeleton badge.
-        const srPending = smartRoutePending && !smartRouteStatus;
+        // first probe is in flight the card is visible with a skeleton badge
+        // on a server data.json records as having it. Anywhere else the probe
+        // can only answer "not installed", and the card stays out of the grid.
+        const srPending = SMARTROUTE_RECORDED && smartRoutePending && !smartRouteStatus;
         const srInstalled = !!(smartRouteStatus && smartRouteStatus.installed);
         const srCard = document.getElementById('proto-smartroute');
         if (srCard) {
@@ -12943,7 +12955,9 @@
     // ========== Init ==========
     // The Smart Route card is host-level and answers from the queue, so mark it
     // pending before the first paint: it then appears as a skeleton instead of
-    // popping in (or being hidden and reappearing) a second later.
+    // popping in (or being hidden and reappearing) a second later. That is for
+    // a server data.json records as having it (SMARTROUTE_RECORDED); on the
+    // others the answer is "not installed", and the card stays out.
     smartRoutePending = true;
     applyInstalledAppsVisibility();
     // /check owns the critical lane; the queued probes below start only after

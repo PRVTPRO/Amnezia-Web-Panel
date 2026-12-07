@@ -118,6 +118,39 @@ class ServerPageRenderTests(unittest.TestCase):
         self.assertIsNotNone(pending_line, 'pending is not recomputed in finally')
         self.assertIn('!probeFailed', pending_line.group(0))
 
+    def test_page_is_rendered_with_whether_data_json_records_smart_route(self):
+        """The skeleton of the Smart Route card is for a server data.json
+        records as having it. The page is told so as it is rendered, and the
+        flag alone decides: a record with no flag in it is no record."""
+        marker = 'const SMARTROUTE_RECORDED = '
+        with TestClient(panel.app) as client:
+            self.assertEqual(client.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'}).status_code, 200)
+            self.assertIn(marker + 'false;', self.render(client, '/server/0'))
+            for record, expected in (({'installed': True, 'enabled': True}, 'true'),
+                                     ({'installed': False}, 'false'),
+                                     ({'enabled': True}, 'false')):
+                with self.subTest(record=record):
+                    data = panel.load_data()
+                    data['servers'][0]['smartroute'] = dict(record)
+                    panel.save_data(data)
+                    self.assertIn(marker + expected + ';', self.render(client, '/server/0'))
+
+    def test_a_record_that_is_not_a_dict_is_no_record_and_no_error(self):
+        """data.json is a file people edit by hand. A Smart Route or WARP
+        record which is not a dict -- a bare true, a string, a list -- took
+        the whole page down with a 500. It is no record."""
+        with TestClient(panel.app) as client:
+            self.assertEqual(client.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'}).status_code, 200)
+            for key in ('smartroute', 'warp'):
+                for damaged in (True, 'yes', [1]):
+                    with self.subTest(key=key, damaged=damaged):
+                        data = panel.load_data()
+                        data['servers'][0][key] = damaged
+                        panel.save_data(data)
+                        page = self.render(client, '/server/0')
+                        self.assertIn('const SMARTROUTE_RECORDED = false;', page)
+                        self.assertIn('let warpStatus = {installed: false};', page)
+
 
 if __name__ == '__main__':
     unittest.main()
