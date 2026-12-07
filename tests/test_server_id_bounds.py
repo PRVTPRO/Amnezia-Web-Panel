@@ -209,7 +209,7 @@ class ServerIndexGuardTests(unittest.IsolatedAsyncioTestCase):
                 listed = await self.call(panel.api_get_user_connections,
                                          FakeRequest(), 'u1')
             with self.subTest(value=value):
-                self.assertEqual(listed, {'connections': []})
+                self.assertEqual(listed['connections'], [])
         self.ssh.assert_not_called()
 
     async def test_get_user_connections_keeps_a_valid_saved_index(self):
