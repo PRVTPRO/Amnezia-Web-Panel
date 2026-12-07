@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 
 from managers.awg_manager import AWG_DEFAULTS
 from managers.smartroute_manager import (
+    SMARTR_MIN_PREFIXES,
     SmartRouteManager, normalize_cidrs, validate_custom_routes)
 
 logger = logging.getLogger(__name__)
@@ -1006,6 +1007,33 @@ class SmartRouteService:
                 host_error = f'host status unreadable: {err}'
             if not isinstance(host, dict):
                 host = {}
+
+            if not host_error:
+                prefix_status = (host.get('status')
+                                 if isinstance(host.get('status'), dict) else host)
+                # Консервативная проверка: пропускаем только хост, который сам
+                # прислал счётчик в легаси-поле prefixes_v4, и только когда он
+                # заведомо мал. Пустой/неизвестный счёт (включая хосты без этого
+                # поля — сейчас это норма для агрегатора) не доказательство
+                # сломанной базы, поэтому такой хост не пропускается и self-heal
+                # для него работает как прежде.
+                raw_count = prefix_status.get('prefixes_v4')
+                list_error = host.get('error')
+                try:
+                    list_count = int(raw_count)
+                    countable = True
+                except (TypeError, ValueError):
+                    list_count, countable = 0, False
+                if countable:
+                    self._remember_prefix_list(uid, list_error, list_count)
+                if countable and 0 < list_count < SMARTR_MIN_PREFIXES:
+                    logger.warning(
+                        "smartroute: reconcile of %s skipped - prefix list is not "
+                        "usable (v4=%s error=%s)", label, list_count, list_error or 'none')
+                    report.append({'server': label, 'protocol': '-',
+                                   'skipped': 'prefix-list',
+                                   'prefixes_v4': list_count, 'error': list_error})
+                    continue
 
             expected, expected_known = self._known_count(host, 'merged_v4')
             expected_exit, expected_exit_known = self._known_count(host, 'forced_exit_v4')
