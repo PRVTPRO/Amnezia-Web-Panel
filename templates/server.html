@@ -3103,7 +3103,7 @@
                 <summary class="btn btn-secondary btn-sm">⇅ {{ _('sort') }}</summary>
                 <div class="connection-sort-menu">
                     <label for="connSortField">{{ _('sort_by') }}</label>
-                    <select class="form-select" id="connSortField" onchange="applyConnectionSort(); closeConnectionSortPopup()">
+                    <select class="form-select" id="connSortField" onchange="onConnectionSortChange()">
                         <option value="name">{{ _('sort_name') }}</option>
                         <option value="created">{{ _('sort_created') }}</option>
                         <option value="handshake">{{ _('sort_handshake') }}</option>
@@ -3116,7 +3116,7 @@
                         <option value="expiry">{{ _('sort_expiry') }}</option>
                     </select>
                     <label for="connSortDirection">{{ _('sort_direction') }}</label>
-                    <select class="form-select" id="connSortDirection" onchange="applyConnectionSort(); closeConnectionSortPopup()">
+                    <select class="form-select" id="connSortDirection" onchange="onConnectionSortChange()">
                         <option value="asc">{{ _('sort_ascending') }}</option>
                         <option value="desc">{{ _('sort_descending') }}</option>
                     </select>
@@ -7550,9 +7550,11 @@
         const emptyDesc = document.getElementById('entityListEmptyDesc');
         if (emptyDesc) emptyDesc.textContent = isProxy
             ? _('proxy_accounts_empty_desc') : _('no_connections_desc');
-        // Сортировка: у учёток есть не все поля пира, лишние пункты гасим.
-        updateConnectionSortOptions(isProxy ? 'proxy' : (protoSelect ? protoSelect.value : ''));
-        if (isProxy) applyConnectionSort();
+        // VPN sort options are set in loadConnections after the instance is selected.
+        if (isProxy) {
+            updateConnectionSortOptions('proxy');
+            applyConnectionSort();
+        }
     }
 
     function scrollToEntityList() {
@@ -11550,6 +11552,7 @@
         quota: 'sortQuota',
         expiry: 'sortExpiry'
     };
+    let activeConnectionSortKey = '';
 
     function connectionSortAvailable(field, proto) {
         // Учётки прокси — отдельный источник списка: у них есть имя, дата,
@@ -11581,10 +11584,37 @@
         Array.from(select.options).forEach(option => {
             option.disabled = !connectionSortAvailable(option.value, proto);
         });
-        const selected = select.selectedOptions;
-        if (selected && selected.length && selected[0].disabled) {
-            select.value = 'name';
+
+        const serverUid = document.body?.dataset.serverUid;
+        const key = serverUid && proto ? `awp.connectionSort:${serverUid}:${proto}` : '';
+        if (key === activeConnectionSortKey) return;
+        activeConnectionSortKey = key;
+
+        let preference;
+        try {
+            if (key) preference = JSON.parse(window.localStorage.getItem(key));
+        } catch (e) {
+            // Sorting still works when storage is unavailable or the entry is invalid.
         }
+        const field = preference?.field;
+        select.value = typeof field === 'string' && connectionSortAvailable(field, proto) ? field : 'name';
+        const direction = document.getElementById('connSortDirection');
+        if (direction) direction.value = preference?.direction === 'desc' ? 'desc' : 'asc';
+    }
+
+    function onConnectionSortChange() {
+        if (activeConnectionSortKey) {
+            try {
+                window.localStorage.setItem(activeConnectionSortKey, JSON.stringify({
+                    field: document.getElementById('connSortField').value,
+                    direction: document.getElementById('connSortDirection').value
+                }));
+            } catch (e) {
+                // A storage error must not prevent the immediate sort.
+            }
+        }
+        applyConnectionSort();
+        closeConnectionSortPopup();
     }
 
     function closeConnectionSortPopup() {

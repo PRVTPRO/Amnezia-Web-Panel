@@ -1,6 +1,8 @@
 """Regression tests for connection-list sorting controls and protocol support."""
 import json
 import os
+import shutil
+import subprocess
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -51,6 +53,89 @@ class ConnectionSortingTests(unittest.TestCase):
         self.assertIn('data-sort-name', self.template)
         self.assertIn('sensitivity: \'base\'', body)
         self.assertNotIn('localStorage', body)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node.js required')
+    def test_sort_preference_is_restored_per_connection_list(self):
+        self.assertEqual(self.template.count('onchange="onConnectionSortChange()"'), 2)
+        start = self.template.index('const CONNECTION_SORT_ATTRIBUTES')
+        end = self.template.index('function formatHandshakeCompact(', start)
+        script = 'const sorting = ' + json.dumps(self.template[start:end]) + ';\n' + '''
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const saved = new Map();
+const storage = {
+    getItem: key => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+};
+
+function openPage(serverUid, localStorage = storage) {
+    const field = { value: 'name', options: ['name', 'total', 'ip', 'handshake'].map(value => ({ value })) };
+    const direction = { value: 'asc' };
+    let rows = [
+        { dataset: { sortName: 'Alpha', sortTotal: '20' } },
+        { dataset: { sortName: 'Beta', sortTotal: '10' } },
+    ];
+    const list = {
+        querySelectorAll: () => rows,
+        appendChild: row => { rows = rows.filter(item => item !== row).concat(row); },
+    };
+    const elements = { connSortField: field, connSortDirection: direction, entityListInner: list };
+    const document = {
+        body: { dataset: { serverUid } },
+        getElementById: id => elements[id],
+        addEventListener() {},
+        querySelector() {},
+    };
+    const ctx = vm.createContext({ protoBase: key => key, document, window: { localStorage } });
+    vm.runInContext(sorting, ctx);
+    return {
+        show(proto) { ctx.updateConnectionSortOptions(proto); ctx.applyConnectionSort(); },
+        choose(by, order) { field.value = by; direction.value = order; ctx.onConnectionSortChange(); },
+        selection: () => [field.value, direction.value],
+        first: () => rows[0].dataset.sortName,
+    };
+}
+
+let page = openPage('server-a');
+page.show('awg3');
+page.choose('total', 'asc');
+assert.equal(page.first(), 'Beta');
+page.choose('name', 'desc');
+page.choose('total', 'desc');
+page = openPage('server-a');
+page.show('awg3');
+assert.deepEqual(page.selection(), ['total', 'desc']);
+assert.equal(page.first(), 'Alpha');
+page.show('awg3__2');
+assert.deepEqual(page.selection(), ['name', 'asc']);
+page.show('proxy');
+assert.deepEqual(page.selection(), ['name', 'asc']);
+page.choose('ip', 'asc');
+page.show('awg3');
+assert.deepEqual(page.selection(), ['total', 'desc']);
+page.show('awg3');
+assert.equal(saved.size, 2);
+
+page = openPage('server-b');
+page.show('awg3');
+assert.deepEqual(page.selection(), ['name', 'asc']);
+
+for (const value of ['not JSON', JSON.stringify({ field: 'handshake', direction: 'sideways' })]) {
+    saved.set('awp.connectionSort:server-a:proxy', value);
+    page = openPage('server-a');
+    page.show('proxy');
+    assert.deepEqual(page.selection(), ['name', 'asc']);
+}
+
+const blocked = () => { throw new Error('Storage unavailable'); };
+page = openPage('server-a', { getItem: blocked, setItem: blocked });
+page.show('awg3');
+page.choose('total', 'asc');
+page.show('awg3');
+assert.equal(page.first(), 'Beta');
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_all_sort_labels_exist_in_every_locale(self):
         for lang in ('ru', 'en', 'fr', 'fa', 'zh'):
