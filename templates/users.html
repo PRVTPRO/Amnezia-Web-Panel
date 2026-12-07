@@ -453,7 +453,9 @@
     let searchQuery = '';
     let searchTimeout = null;
 
-    const serversData = {{ servers | tojson }};
+    // В JavaScript отдаём только белый список `servers_public`: полные записи
+    // серверов содержат SSH-секреты и не должны сериализоваться в эту страницу.
+    const serversData = {{ servers_public | tojson }};
     const protocolLabels = {{ server_protocol_labels | tojson }};
 
     function populateTimeSelect(selectId) {
