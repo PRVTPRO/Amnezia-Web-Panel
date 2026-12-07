@@ -1,8 +1,14 @@
 import asyncio
 import copy
 import unittest
+from unittest import mock
 
-from exit_link_service import ExitLinkError, ExitLinkService, peer_id_for
+from exit_link_service import (
+    ExitLinkError,
+    ExitLinkService,
+    _transit_mtu_or_fail,
+    peer_id_for,
+)
 from app import backfill_server_uids, find_server_by_uid, protocol_base
 
 AWG_PROTOCOLS = ('awg', 'awg2', 'awg3', 'awg_legacy')
@@ -817,6 +823,27 @@ class UnlinkAndLifecycleTests(unittest.TestCase):
         result = run(h.service.relink_entry(0, 'awg2'))
         self.assertIn('dns_via_exit_disabled_for_smart_route', result['warnings'])
         self.assertFalse(h.record()['exit_link']['dns_via_exit'])
+
+
+class TransitMtuGateTests(unittest.TestCase):
+    """The link gate must fail instead of substituting a made-up ceiling."""
+
+    UNFEASIBLE = {'feasible': False, 'mtu': None, 'link': 1370,
+                  'link_known': True, 'overhead': 96, 'deficit': 6,
+                  'suggestions': ['lower padding']}
+
+    def test_unfeasible_formula_becomes_an_exit_link_error(self):
+        with mock.patch('exit_link_service.transit_mtu',
+                        return_value=self.UNFEASIBLE):
+            with self.assertRaises(ExitLinkError) as ctx:
+                _transit_mtu_or_fail({})
+        self.assertEqual(ctx.exception.code, 'exit_mtu_unfeasible')
+        self.assertIn('deficit=6', str(ctx.exception))
+
+    def test_feasible_formula_returns_the_mtu(self):
+        with mock.patch('exit_link_service.transit_mtu',
+                        return_value={'feasible': True, 'mtu': 1400}):
+            self.assertEqual(_transit_mtu_or_fail({}), 1400)
 
 
 if __name__ == '__main__':

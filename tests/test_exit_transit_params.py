@@ -221,7 +221,7 @@ class ApplyTransitParamsTests(unittest.TestCase):
         self.assertEqual(port, '55520')
         self.assertEqual(net, '10.9.0.0/24')
         self.assertTrue(is_awg31_params(params))
-        self.assertEqual(transit_mtu(params), 1400)
+        self.assertEqual(transit_mtu(params)['mtu'], 1400)
         self.assertEqual(mgr.synced, 1)
         self.assertEqual(mgr.restarted, 0)
         self.assertEqual(result['applied'], 'syncconf')
@@ -250,7 +250,7 @@ class ApplyTransitParamsTests(unittest.TestCase):
         def configure(port, net, params):
             mgr.written.append((port, str(net), params))
             state['version'] = '3.1' if is_awg31_params(params) else '2.0'
-            state['mtu'] = transit_mtu(params)
+            state['mtu'] = transit_mtu(params)['mtu']
 
         mgr.get_info = get_info
         mgr._configure_exit_container = configure

@@ -18,7 +18,7 @@ from collections import defaultdict
 from datetime import datetime
 
 import exit_failover as failover_policy
-from managers.awg_manager import is_awg31_params, transit_mtu
+from managers.awg_manager import MTUBudgetError, is_awg31_params, mtu_or_fail, transit_mtu
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +34,19 @@ class ExitLinkError(Exception):
         super().__init__(message)
         self.code = code
         self.status_code = status_code
+
+
+def _transit_mtu_or_fail(params):
+    """Транзитный MTU или пользовательская ошибка вместо подстановки 1420.
+
+    Раньше unfeasible-формула молча заменялась на EXIT_MTU_LIMIT, и ссылка
+    записывалась с потолком, который линк не несёт. Теперь это отказ с
+    подробностями (link/overhead/deficit) и стабильным кодом.
+    """
+    try:
+        return mtu_or_fail(transit_mtu(params))
+    except MTUBudgetError as err:
+        raise ExitLinkError('exit_mtu_unfeasible', str(err))
 
 
 IPV4_RE = re.compile(r'^\d{1,3}(?:\.\d{1,3}){3}$')
@@ -481,7 +494,7 @@ class ExitLinkService:
                             f'be moved to 2.0: {err}')
                     live_exit = dict(live_exit or {})
                     live_exit['awg_params'] = exit_params
-                    live_exit['mtu'] = transit_mtu(exit_params)
+                    live_exit['mtu'] = _transit_mtu_or_fail(exit_params)
                     live_exit['protocol_version'] = '2.0'
                     warnings.append('exit_awg3_downgraded')
                     if failed_entries:
@@ -490,13 +503,18 @@ class ExitLinkService:
                         logger.warning("2.0 fallback left entries behind: %s",
                                        ', '.join(failed_entries))
                         warnings.append('exit_awg3_downgrade_incomplete')
-            link_mtu = int((live_exit or {}).get('mtu')
-                           or (exit_rec or {}).get('mtu')
-                           or transit_mtu(exit_params) or EXIT_MTU_LIMIT)
-            if mtu > link_mtu and not force:
+            # MTU выходного туннеля - сохранённое значение или результат
+            # транзитной формулы. Unfeasible-бюджет не подменяется потолком
+            # 1420: иначе None маскировался бы под валидный MTU и ссылка
+            # записывалась бы с потолком, который линк не несёт.
+            stored_mtu = (live_exit or {}).get('mtu') or (exit_rec or {}).get('mtu')
+            exit_tunnel_mtu = (int(stored_mtu) if stored_mtu
+                               else _transit_mtu_or_fail(exit_params))
+            if mtu > exit_tunnel_mtu and not force:
                 raise ExitLinkError('exit_mtu_too_big',
-                                    f'Client MTU {mtu} exceeds the link MTU {link_mtu}; '
-                                    f'lower it in the AWG settings or link anyway')
+                                    f'Client MTU {mtu} exceeds the exit tunnel MTU '
+                                    f'{exit_tunnel_mtu}; lower it in the AWG settings '
+                                    f'or link anyway')
 
             # The peer on a previous exit is dropped only after the new link is
             # confirmed (below): until then the old exit is what Repair falls
@@ -549,7 +567,7 @@ class ExitLinkService:
                 'endpoint_port': peer['port'] or exit_rec.get('port'),
                 'obfuscation': bool(peer.get('obfuscation')),
                 'awg_params': peer.get('awg_params') or {},
-                'mtu': peer.get('mtu') or link_mtu,
+                'mtu': peer.get('mtu') or exit_tunnel_mtu,
                 'protocol_version': peer.get('protocol_version'),
                 'dns_via_exit': dns_via_exit,
             }

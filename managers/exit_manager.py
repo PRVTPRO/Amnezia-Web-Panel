@@ -17,6 +17,7 @@ from managers.awg_manager import (
     generate_psk,
     generate_transit_params,
     is_awg31_params,
+    mtu_or_fail,
     transit_mtu,
     transit_param_lines,
 )
@@ -181,7 +182,7 @@ class ExitManager(AWGManager):
             "PrivateKey = $(cat wireguard_server_private_key.key)\n"
             f"Address = {self._subnet_gateway(net)}\n"
             f"ListenPort = {port}\n"
-            f"MTU = {transit_mtu(awg_params)}\n"
+            f"MTU = {mtu_or_fail(transit_mtu(awg_params))}\n"
             f"{transit_param_lines(awg_params) if awg_params else ''}"
         )
 
@@ -259,6 +260,14 @@ fi
                         'The link would fall back to userspace amneziawg-go.'),
                 }
 
+        awg_params = None
+        if obfuscation:
+            awg_params = generate_transit_params(awg3=bool(awg3))
+            # Отказ по MTU - до установки Docker, подготовки хоста и удаления
+            # старого контейнера: unfeasible-бюджет не должен доходить до
+            # записи transit0.conf или перезапуска сервиса.
+            mtu_or_fail(transit_mtu(awg_params))
+
         results = []
         if not self.check_docker_installed():
             results.append("Installing Docker...")
@@ -310,10 +319,6 @@ fi
         results.append("Waiting for container to start...")
         self._wait_container_running(self.CONTAINER_NAME)
         results.append("Container started")
-
-        awg_params = None
-        if obfuscation:
-            awg_params = generate_transit_params(awg3=bool(awg3))
 
         try:
             results.append("Configuring transit endpoint...")
@@ -396,7 +401,7 @@ fi
             'subnet': self._read_config_key(self.PROTOCOL, 'Subnet'),
             'obfuscation': (self._read_config_key(self.PROTOCOL, 'Obfuscation') or 'off') == 'on',
             'protocol_version': self._protocol_version(params),
-            'mtu': transit_mtu(params),
+            'mtu': mtu_or_fail(transit_mtu(params)),
             'awg_params': params,
         }
 
