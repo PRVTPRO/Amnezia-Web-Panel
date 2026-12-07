@@ -18,7 +18,7 @@ from collections import defaultdict
 from datetime import datetime
 
 import exit_failover as failover_policy
-from managers.awg_manager import is_awg31_params, mtu_or_fail, transit_mtu
+from managers.awg_manager import MTUBudgetError, is_awg31_params, mtu_or_fail, transit_mtu
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ def _transit_mtu_or_fail(params):
     """
     try:
         return mtu_or_fail(transit_mtu(params))
-    except RuntimeError as err:
+    except MTUBudgetError as err:
         raise ExitLinkError('exit_mtu_unfeasible', str(err))
 
 
