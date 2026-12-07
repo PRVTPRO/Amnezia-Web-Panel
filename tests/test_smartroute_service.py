@@ -439,6 +439,14 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.svc.is_enabled_in_data(self.store['data'], 0))
         self.assertFalse(self.svc.is_enabled_in_data(self.store['data'], 42))
 
+    async def test_status_not_installed_skips_the_ssh_probe(self):
+        self.store['data']['servers'][0]['smartroute']['installed'] = False
+        with mock.patch.object(smartroute_service, 'SmartRouteManager',
+                               side_effect=AssertionError('SSH probe must not run')):
+            out = await self.svc.status(0)
+        self.assertFalse(out['installed'])
+        self.assertEqual(out['host'], {})
+
     async def test_set_own_subnets_validates(self):
         with self.assertRaises(SmartRouteError) as ctx:
             await self.svc.set_own_subnets(0, ['not-a-cidr'])

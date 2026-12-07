@@ -209,6 +209,15 @@ class ExitLinkService:
         if not link:
             raise ExitLinkError('not_linked', 'This instance is not linked to an exit node')
         enabled = bool(enabled)
+        if enabled and link.get('smart_route'):
+            # Split routing owns the client DNS (one RU resolver routed
+            # directly). Turning DNS via the exit back on would send those
+            # queries out of the exit and silently defeat the split.
+            raise ExitLinkError(
+                'dns_via_exit_conflicts_split',
+                'Disable Smart Route for this instance before routing its DNS '
+                'through the exit node',
+                409)
         if enabled:
             exit_srv, _ = self._exit(data, link.get('exit_uid'))
             self._require_exit_dns(exit_srv)
@@ -382,6 +391,19 @@ class ExitLinkService:
             dns_via_exit = bool(previous.get('dns_via_exit') if requested_dns is None else requested_dns)
             peer_id = peer_id_for(entry['uid'], protocol)
             warnings, log = [], []
+            if dns_via_exit and previous.get('smart_route'):
+                # Same invariant as set_dns_via_exit(): split routing and DNS
+                # via the exit are mutually exclusive. An inherited flag is
+                # dropped so a repair cannot re-create the conflict; an
+                # explicit request is refused.
+                if explicit_dns:
+                    raise ExitLinkError(
+                        'dns_via_exit_conflicts_split',
+                        'Disable Smart Route for this instance before routing '
+                        'its DNS through the exit node',
+                        409)
+                dns_via_exit = False
+                warnings.append('dns_via_exit_disabled_for_smart_route')
             if dns_via_exit:
                 try:
                     self._require_exit_dns(exit_srv)

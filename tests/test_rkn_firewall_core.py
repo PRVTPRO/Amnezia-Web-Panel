@@ -2764,6 +2764,120 @@ class ScanAgentReasonTests(unittest.TestCase):
         self.assertNotIn('logging_disabled', text)
 
 
+class ScanLogSinceTests(unittest.TestCase):
+    """Регрессия: journald 245/252 не разбирает ISO-метку с T/Z в --since.
+
+    Раньше запрос падал (rc=1, stderr заглушён), в rkn-scans.json не писалось
+    ничего, а маркер всё равно сдвигался — окно терялось навсегда.
+    """
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='rkn-agent-since-'))
+        self.conf = self.tmp / 'conf'
+        self.conf.mkdir()
+        (self.conf / 'log_in').write_text('on', encoding='utf-8')
+        (self.conf / 'log_out').write_text('on', encoding='utf-8')
+        (self.conf / 'nets.map').write_text(
+            '203.000.113.000\t203.000.113.255\tTEST-NET\n', encoding='utf-8')
+        self.out = self.tmp / 'scans.json'
+        self.since = self.tmp / 'scanlog.since'
+        self.jc_log = self.tmp / 'jc.log'
+        self.bin = self.tmp / 'bin'
+        self.bin.mkdir()
+        (self.bin / 'flock').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        (self.bin / 'flock').chmod(0o755)
+        self._write_journalctl()
+        self.env = dict(os.environ, CONF_DIR=str(self.conf),
+                        OUT_FILE=str(self.out), SINCE_FILE=str(self.since),
+                        FAKE_JC_LOG=str(self.jc_log),
+                        RKN_AGENT_LOCK_FILE=str(self.tmp / 'agent.lock'),
+                        PATH=str(self.bin) + os.pathsep + os.environ.get('PATH', ''))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _write_journalctl(self):
+        """Фейковый journalctl старого systemd: T/Z в --since — ошибка."""
+        body = (
+            '#!/usr/bin/env bash\n'
+            'since=""\n'
+            'while [ $# -gt 0 ]; do\n'
+            '    if [ "$1" = "--since" ]; then since="${2:-}"; shift 2; continue; fi\n'
+            '    shift\n'
+            'done\n'
+            '[ -n "${FAKE_JC_LOG:-}" ] && printf \'%s\\n\' "$since" >> "$FAKE_JC_LOG"\n'
+            'case "$since" in\n'
+            '    *T*|*Z*) echo "Failed to parse timestamp: $since" >&2; exit 1 ;;\n'
+            'esac\n'
+            'if [ "${FAKE_JC_FAIL_MARKER:-}" = "1" ] && [ "${since#-}" = "$since" ]; then\n'
+            '    echo "Failed to parse timestamp: $since" >&2; exit 1\n'
+            'fi\n'
+            '[ "${FAKE_JC_EMPTY:-}" = "1" ] && exit 0\n'
+            'echo "Dec 04 12:00:01 host kernel: RKN_EXTRA_IN SRC=203.0.113.7 DPT=443"\n'
+            'exit 0\n'
+        )
+        path = self.bin / 'journalctl'
+        path.write_text(body, encoding='utf-8')
+        path.chmod(0o755)
+
+    def _write_agent(self):
+        body = (pathlib.Path(__file__).resolve().parents[1] / 'scripts'
+                / 'rknblock' / 'rkn-agent.sh').read_bytes()
+        body = body.replace(b'\r\n', b'\n').decode('utf-8')
+        path = self.tmp / 'agent.sh'
+        path.write_text(body, encoding='utf-8')
+        path.chmod(0o755)
+        return str(path)
+
+    def _run(self, **overrides):
+        env = dict(self.env, **overrides)
+        return subprocess.run([BASH, self._write_agent()], capture_output=True,
+                              text=True, timeout=60, env=env)
+
+    def _since_args(self):
+        if not self.jc_log.exists():
+            return []
+        text = self.jc_log.read_text(encoding='utf-8')
+        return [line for line in text.splitlines() if line]
+
+    def test_marker_normalized_and_hits_written(self):
+        old = '2026-12-04T12:00:00Z'
+        self.since.write_text(old, encoding='utf-8')
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        text = self.out.read_text(encoding='utf-8')
+        rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+        hits = [r for r in rows if r.get('ip') == '203.0.113.7']
+        self.assertTrue(hits, 'нет строки с попаданием: %s' % text)
+        row = hits[-1]
+        self.assertEqual(row['dir'], 'in')
+        self.assertEqual(row['dpt'], 443)
+        self.assertEqual(row['org'], 'TEST-NET')
+        last = self._since_args()[-1]
+        self.assertIn(' ', last)
+        self.assertNotIn('T', last)
+        self.assertNotIn('Z', last)
+        self.assertNotEqual(self.since.read_text(encoding='utf-8').strip(), old)
+
+    def test_marker_not_advanced_when_query_fails(self):
+        old = '2026-12-04 12:00:00'
+        self.since.write_text(old, encoding='utf-8')
+        before = self.since.read_bytes()
+        proc = self._run(FAKE_JC_FAIL_MARKER='1')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.since.read_bytes(), before,
+                         'маркер сдвинулся при упавшем запросе — окно потеряно')
+        text = self.out.read_text(encoding='utf-8')
+        self.assertIn('journalctl_since_failed:' + old, text)
+
+    def test_no_false_reason_on_quiet_window(self):
+        old = '2026-12-04T12:00:00Z'
+        self.since.write_text(old, encoding='utf-8')
+        proc = self._run(FAKE_JC_EMPTY='1')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        text = self.out.read_text(encoding='utf-8') if self.out.exists() else ''
+        self.assertNotIn('journalctl_since_failed', text)
+        self.assertNotEqual(self.since.read_text(encoding='utf-8').strip(), old)
+
+
 class LockBusyStderrTests(SandboxCase):
     """Регрессия: lock() глушил stderr, и сообщение о занятой блокировке
     не доходило до вызывающего (видно только в логе)."""

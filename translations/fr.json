@@ -1934,5 +1934,9 @@
   "worker_connect_mode": "Connexion à un Worker existant",
   "user_conns_live_updating": "Mise à jour du statut en direct…",
   "user_conns_live_failed": "Impossible de mettre à jour le statut en direct. Les données enregistrées sont affichées.",
-  "user_conns_state_unknown": "État en cours de vérification"
+  "user_conns_state_unknown": "État en cours de vérification",
+  "peer_queue_error_uncertain": "Résultat inconnu — l'opération a peut-être été appliquée. Réessayez plus tard.",
+  "peer_queue_state_uncertain": "Incertain",
+  "owner_change_cancelled": "Connexion renommée ; le propriétaire n'a pas été modifié.",
+  "dns_via_exit_disabled_for_smart_route": "Le split Smart Route gère le DNS des clients ; le DNS via la sortie a été désactivé."
 }

@@ -407,7 +407,15 @@
 
             if (!res.ok) {
                 const err = new Error(data.error || data.detail || `HTTP ${res.status}`);
+                err.status = res.status;
                 err.payload = data;  // keep extra fields (e.g. import log)
+                // A busy peer worker tells us when to retry; keep it in ms so
+                // callers (the action queue) can sleep without reparsing.
+                const retryAfter = res.headers.get('Retry-After');
+                if (retryAfter !== null) {
+                    const seconds = Number(retryAfter);
+                    if (Number.isFinite(seconds) && seconds >= 0) err.retryAfter = seconds * 1000;
+                }
                 throw err;
             }
             return data;

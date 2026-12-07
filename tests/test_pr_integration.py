@@ -84,11 +84,15 @@ class IntegrationTests(unittest.TestCase):
 
     def test_merge_keeps_editor_linking_and_forced_poll_refresh(self):
         source = (ROOT / 'templates/server.html').read_text(encoding='utf-8')
-        editor = source.split('async function saveRenameConnection(', 1)[1].split('async function ', 1)[0]
-        self.assertIn('connections/unlink', editor)
+        editor = source.split('async function saveRenameConnection(', 1)[1].split(
+            '\n    function configDownloadStem(', 1)[0]
+        self.assertIn('unlinkPeerOwner(', editor)
         self.assertIn('connections/add', editor)
-        self.assertIn('await loadConnections(true, true)', editor)
-        self.assertLess(editor.index('connections/add'), editor.index('await loadConnections(true, true)'))
+        self.assertIn('loadConnections(true, true)', editor)
+        self.assertLess(editor.index('connections/add'), editor.index('loadConnections(true, true)'))
+        # The actual unlink request now lives in the helper the rename calls.
+        helper = source.split('async function unlinkPeerOwner(', 1)[1].split('\n    async function ', 1)[0]
+        self.assertIn('connections/unlink', helper)
         self.assertIn("if (isPoll && !force && listEl.querySelector('.rename-editor')) return;", source)
         self.assertIn("PeerQueue.enqueue({", source)
         self.assertIn("action: enable ? 'enable' : 'disable'", source)
