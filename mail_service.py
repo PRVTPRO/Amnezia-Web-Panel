@@ -515,7 +515,10 @@ class MailService:
             sid = conn.get('server_id', 0)
             protocol = conn.get('protocol', 'awg')
             name = conn.get('name') or self._protocol_display_name(protocol)
-            if sid >= len(servers):
+            # Сохранённое подключение может содержать отрицательный или
+            # нечисловой server_id; servers[-1] молча обратился бы по SSH
+            # к последнему узлу.
+            if isinstance(sid, bool) or not isinstance(sid, int) or not 0 <= sid < len(servers):
                 errors.append(f"{name}: server {sid} not found")
                 continue
             server = servers[sid]

@@ -3304,7 +3304,10 @@ def _user_connection_identity(data, user_id):
         if conn['user_id'] != user_id:
             continue
         sid = conn['server_id']
-        identity = traffic_server_identity(data['servers'][sid]) if 0 <= sid < len(data['servers']) else None
+        # bool is an int in Python: True would resolve to servers[1].
+        usable = (isinstance(sid, int) and not isinstance(sid, bool)
+                  and 0 <= sid < len(data['servers']))
+        identity = traffic_server_identity(data['servers'][sid]) if usable else None
         result.append((conn['id'], conn['protocol'], conn['client_id'], identity))
     return sorted(result)
 
@@ -3447,7 +3450,7 @@ async def perform_mass_operations(delete_uids: List[str] = None, toggle_uids: Li
         # We re-load data inside to be absolutely sure about current state
         # but for performance we'll use the passed srv_id
         current_data = load_data()
-        if srv_id >= len(current_data['servers']): return
+        if not 0 <= srv_id < len(current_data['servers']): return
         srv = current_data['servers'][srv_id]
         
         try:
@@ -4215,7 +4218,7 @@ class AddUserRequest(BaseModel):
     description: Optional[str] = None
     traffic_limit: Optional[float] = 0
     traffic_reset_strategy: Optional[str] = 'never'
-    server_id: Optional[int] = None
+    server_id: Optional[int] = Field(None, ge=0, strict=True)
     protocol: Optional[str] = None
     connection_name: Optional[str] = None
     expiration_date: Optional[str] = None
@@ -4246,7 +4249,7 @@ class BackupDownloadRequest(BaseModel):
 
 class InstanceCopyRequest(BaseModel):
     protocol: str
-    target_server_id: int
+    target_server_id: int = Field(ge=0, strict=True)
 
 
 class AppearanceSettings(BaseModel):
@@ -4330,7 +4333,7 @@ class SelfServiceSettings(BaseModel):
 
 
 class SelfServiceConnectionRequest(BaseModel):
-    server_id: int
+    server_id: int = Field(ge=0, strict=True)
     protocol: str = 'awg'
     name: str = 'VPN Connection'
 
@@ -4392,7 +4395,7 @@ def _normalize_telegram_id(value):
 
 class AddUserConnectionRequest(BaseModel):
     server_uid: Optional[str] = None
-    server_id: int
+    server_id: int = Field(ge=0, strict=True)
     protocol: str = 'awg'
     name: str = 'VPN Connection'
     client_id: Optional[str] = None
@@ -5626,11 +5629,11 @@ def my_connections_page(request: Request):
     conns = [c for c in data.get('user_connections', []) if c['user_id'] == user['id']]
     # Enrich with server names
     for c in conns:
-        sid = c.get('server_id', 0)
-        if sid < len(data['servers']):
-            c['server_name'] = data['servers'][sid].get('name', data['servers'][sid].get('host', ''))
-        else:
+        server, _ = _server_or_404(data, c.get('server_id', 0))
+        if server is None:
             c['server_name'] = 'Unknown'
+        else:
+            c['server_name'] = server.get('name', server.get('host', ''))
     return tpl(request, 'my_connections.html', connections=conns)
 
 
@@ -6274,6 +6277,22 @@ def _server_identity(server_id, server_uid=None):
     return server, None
 
 
+def _server_or_404(data, server_id):
+    """Разрешить индекс сервера из запроса или сохранённых данных.
+
+    Python считает `-1` допустимым индексом списка, а `True`/`False` — 1/0,
+    поэтому прямое `servers[server_id]` молча выбирает последний или второй узел.
+    Для существующего индекса возвращается `(server, None)`, иначе —
+    `(None, ответ 404)`.
+    """
+    if isinstance(server_id, bool) or not isinstance(server_id, int):
+        return None, JSONResponse({'error': 'Server not found'}, status_code=404)
+    servers = data.get('servers') or []
+    if not 0 <= server_id < len(servers):
+        return None, JSONResponse({'error': 'Server not found'}, status_code=404)
+    return servers[server_id], None
+
+
 async def _finish_server_operation(operation):
     """A disconnected HTTP caller must not abandon in-flight SSH mutations.
 
@@ -6571,7 +6590,7 @@ async def api_server_ping(request: Request, server_id: int):
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     data = load_data()
-    if server_id >= len(data['servers']):
+    if not 0 <= server_id < len(data['servers']):
         return JSONResponse({'error': 'Server not found'}, status_code=404)
     server = data['servers'][server_id]
     host = server['host']
@@ -6835,7 +6854,7 @@ def api_reboot_server(request: Request, server_id: int):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         ssh = get_ssh(server)
@@ -6960,7 +6979,7 @@ def api_server_stats(request: Request, server_id: int):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         ssh = get_ssh(server)
@@ -7190,7 +7209,8 @@ def _rkn_server_index(data, server_id, server_uid, expected=None):
     """Resolve a server after a long SSH call: uid survives reorder/delete,
     legacy index-only callers still need one persisted, unambiguous UID."""
     servers = data.get('servers', [])
-    if server_uid is None and isinstance(server_id, int) and 0 <= server_id < len(servers):
+    if (server_uid is None and isinstance(server_id, int)
+            and not isinstance(server_id, bool) and 0 <= server_id < len(servers)):
         server_uid = servers[server_id].get('uid')
     matches = [idx for idx, srv in enumerate(servers) if server_uid and srv.get('uid') == server_uid]
     if len(matches) != 1:
@@ -8555,7 +8575,7 @@ async def api_rkn_scan_flags(request: Request):
 
 def _cheburcheck_server_index(server_id, data):
     servers = data.get('servers', [])
-    if 0 <= server_id < len(servers):
+    if isinstance(server_id, int) and not isinstance(server_id, bool) and 0 <= server_id < len(servers):
         return server_id
     for i, s in enumerate(servers):
         if str(s.get('uid')) == str(server_id):
@@ -9106,7 +9126,7 @@ def api_check_server(request: Request, server_id: int):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         server_uid = server.get('uid') or f'#{server_id}'
@@ -9404,7 +9424,7 @@ def api_used_ports(request: Request, server_id: int):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         ssh = get_ssh(data['servers'][server_id])
         ssh.connect()
@@ -9474,7 +9494,7 @@ def api_xray_selfsteal_plan(request: Request, server_id: int, protocol: str = 'x
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         protocols = server.get('protocols') or {}
@@ -9535,7 +9555,7 @@ def api_xray_selfsteal_apply(request: Request, server_id: int, req: XraySelfstea
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         protocols = server.get('protocols') or {}
@@ -9784,7 +9804,7 @@ def api_ipv4_status(request: Request, server_id: int):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         ssh = get_ssh(server)
@@ -9819,7 +9839,7 @@ async def api_ipv4_egress(request: Request, server_id: int,
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         _install_ops_load()
         if _install_running(server_id):
@@ -9918,7 +9938,7 @@ async def api_ipv4_ingress(request: Request, server_id: int,
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         ip = (req.ip or '').strip()
@@ -9955,7 +9975,7 @@ async def api_ipv4_ingress_recreate(request: Request, server_id: int):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         _install_ops_load()
         if _install_running(server_id):
@@ -10333,7 +10353,7 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
     op = None
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         if not is_valid_protocol(req.protocol):
             return JSONResponse({'error': 'Invalid protocol type'}, status_code=400)
@@ -10712,7 +10732,7 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
             except Exception as e:
                 logger.warning(f"re-link after reinstall failed: {e}")
                 fresh = load_data()
-                rec = (fresh['servers'][server_id].get('protocols') or {}).get(install_protocol) if server_id < len(fresh['servers']) else None
+                rec = (fresh['servers'][server_id].get('protocols') or {}).get(install_protocol) if 0 <= server_id < len(fresh['servers']) else None
                 if rec and rec.get('exit_link'):
                     rec['exit_link']['stale'] = 'relink_failed'
                     save_data(fresh)
@@ -10750,7 +10770,7 @@ def api_socks5_get_credentials(request: Request, server_id: int, protocol: str =
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         protocol = protocol if is_valid_protocol(protocol) and protocol_base(protocol) == 'socks5' else 'socks5'
@@ -10773,7 +10793,7 @@ def api_socks5_update_credentials(request: Request, server_id: int, req: Socks5S
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         protocol = req.protocol if is_valid_protocol(req.protocol) and protocol_base(req.protocol) == 'socks5' else 'socks5'
@@ -11371,7 +11391,7 @@ def api_exit_peers(request: Request, server_id: int, req: ProtocolRequest):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         ssh = get_ssh(data['servers'][server_id])
         ssh.connect()
@@ -11398,7 +11418,7 @@ def api_exit_peer_add(request: Request, server_id: int, req: ExitPeerAddRequest)
         return JSONResponse({'error': 'peer_id and public_key are required'}, status_code=400)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         ssh = get_ssh(data['servers'][server_id])
         ssh.connect()
@@ -11425,7 +11445,7 @@ def api_exit_peer_remove(request: Request, server_id: int, req: ExitPeerRemoveRe
         return JSONResponse({'error': 'public_key or peer_id is required'}, status_code=400)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         ssh = get_ssh(data['servers'][server_id])
         ssh.connect()
@@ -12187,7 +12207,7 @@ def api_awg_settings_get(request: Request, server_id: int, req: ProtocolRequest)
         return JSONResponse({'error': 'Not an AmneziaWG protocol'}, status_code=400)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         ssh = get_ssh(data['servers'][server_id])
         ssh.connect()
@@ -12211,7 +12231,7 @@ def api_awg_settings_save(request: Request, server_id: int, req: AwgSettingsRequ
         return JSONResponse({'error': 'Not an AmneziaWG protocol'}, status_code=400)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         if srv_warp_ctx(server, req.protocol).get('active'):
@@ -13137,7 +13157,7 @@ def api_protocol_backups_list(request: Request, server_id: int, req: ProtocolReq
     ssh = None
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         ssh = get_ssh(server)
@@ -13164,7 +13184,7 @@ def api_protocol_backup_create(request: Request, server_id: int, req: ProtocolRe
     ssh = None
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         container = protocol_container_name(req.protocol)
         if not container:
@@ -13202,7 +13222,7 @@ def api_protocol_backup_download(request: Request, server_id: int, req: BackupDo
     remote_path = f'{manager.BACKUP_ROOT}/{safe_proto}/{filename}'
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         ssh = get_ssh(server)
@@ -13852,7 +13872,7 @@ def api_container_toggle(request: Request, server_id: int, req: ContainerToggleR
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         container = protocol_container_name(req.protocol)
         if not container:
@@ -13944,7 +13964,7 @@ def api_server_config(request: Request, server_id: int, req: ProtocolRequest, se
         ssh = get_ssh(server)
         ssh.connect()
         current = load_data()
-        if (server_id >= len(current['servers']) or
+        if (not 0 <= server_id < len(current['servers']) or
                 traffic_server_identity(current['servers'][server_id]) != traffic_server_identity(server)):
             return JSONResponse({'error': 'Server identity changed; refresh the inventory'}, status_code=409)
         if protocol_base(req.protocol) == 'xray':
@@ -13973,7 +13993,7 @@ def api_server_config(request: Request, server_id: int, req: ProtocolRequest, se
             mgr = AWGManager(ssh)
             config = mgr._get_server_config(req.protocol)
         latest = load_data()
-        if (server_id >= len(latest['servers']) or
+        if (not 0 <= server_id < len(latest['servers']) or
                 traffic_server_identity(latest['servers'][server_id]) != traffic_server_identity(server)):
             return JSONResponse({'error': 'Server identity changed; refresh the inventory'}, status_code=409)
         return {'config': config}
@@ -14001,7 +14021,7 @@ async def api_ssh_cooldown(request: Request, server_id: int):
     if not (5 <= seconds <= 300):
         return JSONResponse({'error': 'Value must be between 5 and 300 seconds'}, status_code=400)
     data = load_data()
-    if server_id >= len(data['servers']):
+    if not 0 <= server_id < len(data['servers']):
         return JSONResponse({'error': 'Server not found'}, status_code=404)
     data['servers'][server_id]['ssh_cooldown_base'] = seconds
     save_data(data)
@@ -14030,7 +14050,7 @@ async def api_peer_poll_interval(request: Request, server_id: int):
             {'error': 'Value must be one of ' + ','.join(map(str, PEER_POLL_INTERVALS))},
             status_code=400)
     data = load_data()
-    if server_id >= len(data['servers']):
+    if not 0 <= server_id < len(data['servers']):
         return JSONResponse({'error': 'Server not found'}, status_code=404)
     data['servers'][server_id]['peer_poll_interval'] = seconds
     save_data(data)
@@ -14044,7 +14064,7 @@ def api_host_tuning(request: Request, server_id: int):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         ssh = get_ssh(server)
@@ -14068,7 +14088,7 @@ def api_wgeasy_preview(request: Request, server_id: int, req: WgEasyPreviewReque
     from managers.wgeasy_import import WgEasyError
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         ssh = get_ssh(server)
@@ -14110,7 +14130,7 @@ def api_rename_protocol(request: Request, server_id: int, req: RenameProtocolReq
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         proto = req.protocol.strip()
@@ -14145,7 +14165,7 @@ async def api_set_protocol_public_endpoint(request: Request, server_id: int, req
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         proto = req.protocol.strip()
@@ -14554,7 +14574,7 @@ async def api_check_protocol_port(request: Request, server_id: int, port: str = 
     if not port:
         return JSONResponse({'error': 'Port is required'}, status_code=400)
     data = load_data()
-    if server_id >= len(data['servers']):
+    if not 0 <= server_id < len(data['servers']):
         return JSONResponse({'error': 'Server not found'}, status_code=404)
     server = data['servers'][server_id]
     ssh = None
@@ -14590,7 +14610,7 @@ def api_wgeasy_import(request: Request, server_id: int, req: WgEasyImportRequest
     log = []
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         if 'protocols' not in server:
@@ -14736,7 +14756,7 @@ def api_server_config_save(request: Request, server_id: int, req: ServerConfigSa
         # Lifecycle serialization excludes cooperating peer/inventory writes.
         # Recheck current identity/ownership after the potentially slow connect.
         current = load_data()
-        if (server_id >= len(current['servers']) or
+        if (not 0 <= server_id < len(current['servers']) or
                 traffic_server_identity(current['servers'][server_id]) != traffic_server_identity(server)):
             return JSONResponse({'error': 'Server identity changed; refresh the inventory'}, status_code=409)
         if ownership(current) != original_ownership:
@@ -14767,7 +14787,7 @@ def api_server_config_save(request: Request, server_id: int, req: ServerConfigSa
             else:
                 actual = mgr._get_server_config(req.protocol)
             latest = load_data()
-            if (server_id >= len(latest['servers']) or
+            if (not 0 <= server_id < len(latest['servers']) or
                     traffic_server_identity(latest['servers'][server_id]) != traffic_server_identity(server)):
                 return JSONResponse({'error': 'Server identity changed; refresh the inventory'}, status_code=409)
             if ownership(latest) != original_ownership:
@@ -14891,7 +14911,7 @@ def api_nginx_site_get(request: Request, server_id: int, req: ProtocolRequest):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         if protocol_base(req.protocol) != 'nginx':
             return JSONResponse({'error': 'Invalid protocol type'}, status_code=400)
@@ -14915,7 +14935,7 @@ def api_nginx_site_save(request: Request, server_id: int, req: NginxSiteSaveRequ
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         if protocol_base(req.protocol) != 'nginx':
             return JSONResponse({'error': 'Invalid protocol type'}, status_code=400)
@@ -14939,7 +14959,7 @@ def api_get_connections(request: Request, server_id: int, protocol: str = Query(
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         ssh = get_ssh(server)
@@ -15003,7 +15023,7 @@ def api_add_connection(request: Request, server_id: int, req: AddConnectionReque
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         proto_info = server.get('protocols', {}).get(req.protocol, {})
@@ -15101,7 +15121,7 @@ def api_edit_connection(request: Request, server_id: int, req: EditConnectionReq
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         
@@ -15133,7 +15153,7 @@ def api_clear_conn_warnings(request: Request, server_id: int, req: ConnectionAct
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         ssh = get_ssh(server)
@@ -15710,7 +15730,7 @@ def api_get_connection_config(request: Request, server_id: int, req: ConnectionA
         if expected_uid is not None:
             fresh = load_data()
             latest = fresh.get('servers', [])
-            current = latest[server_id] if server_id < len(latest) else {}
+            current = latest[server_id] if 0 <= server_id < len(latest) else {}
             actual = (
                 current.get('uid'),
                 current.get('host'),
@@ -15752,7 +15772,7 @@ def api_toggle_connection(request: Request, server_id: int, req: ToggleConnectio
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         if not req.client_id:
@@ -15881,7 +15901,7 @@ def api_add_user(request: Request, req: AddUserRequest):
 
         # Auto-create connection if server & protocol specified
         if req.server_id is not None and req.protocol:
-            if req.server_id < len(data['servers']):
+            if 0 <= req.server_id < len(data['servers']):
                 server = data['servers'][req.server_id]
                 proto_info = server.get('protocols', {}).get(req.protocol, {})
                 port = proto_info.get('port', '55424')
@@ -16093,7 +16113,7 @@ async def api_add_user_connection(request: Request, user_id: str, req: AddUserCo
         user = next((u for u in data['users'] if u['id'] == user_id), None)
         if not user:
             return JSONResponse({'error': 'User not found'}, status_code=404)
-        if req.server_id >= len(data['servers']):
+        if not 0 <= req.server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][req.server_id]
 
@@ -16187,7 +16207,7 @@ async def api_add_user_connection(request: Request, user_id: str, req: AddUserCo
 
 
 class UnlinkConnectionRequest(BaseModel):
-    server_id: int
+    server_id: int = Field(ge=0, strict=True)
     protocol: str = 'awg'
     client_id: str = ''
     stop: bool = False
@@ -16313,34 +16333,23 @@ def api_get_user_connections(request: Request, user_id: str, live: str = '1'):
         # Skip links to uninstalled instances: the peer is gone with the
         # container, and every action on such a phantom ends in
         # 'Client not found'. (Uninstall purges them; this is the belt.)
-        if 0 <= sid < len(data['servers']):
-            srv = data['servers'][sid]
-            if c.get('protocol') not in (srv.get('protocols') or {}):
-                continue
+
+        # Corrupted saved indices (None/str/bool/negative/out of range)
+        # are phantom links too: they must not resolve to an unrelated node.
+        server, _error = _server_or_404(data, sid)
+        if server is None:
+            continue
+
+        if c.get('protocol') not in (server.get('protocols') or {}):
+            continue
+
         row = {field: c[field] for field in db_fields if field in c}
-        if 0 <= sid < len(data['servers']):
-            row['server_name'] = data['servers'][sid].get('name', '')
-            row['protocol_name'] = server_protocol_names(
-                data['servers'][sid]).get(c.get('protocol', 'awg'), '')
+        row['server_name'] = server.get('name', '')
+        row['protocol_name'] = server_protocol_names(
+            server
+        ).get(c.get('protocol', 'awg'), '')
         conns.append(row)
 
-    if str(live) == '0':
-        return {'connections': conns, 'live_pending': True}
-
-    def apply_fields(c, cl, live):
-        ud = cl.get('userData', {}) or {}
-        c['peer_name'] = ud.get('clientName') or cl.get('name', '')
-        enabled = cl.get('enabled', ud.get('enabled', True))
-        c['enabled'] = enabled if enabled is not None else True
-        c['allowed_ips'] = ud.get('allowedIps', '')
-        c['latest_handshake'] = ud.get('latestHandshake', '') if live else ''
-        c['data_received'] = ud.get('dataReceived', '') if live else ''
-        c['data_sent'] = ud.get('dataSent', '') if live else ''
-        c['max_speed'] = ud.get('maxSpeed', 0) or 0
-
-    # One pooled session and one AWG manager per server. AWG state for the
-    # protocols this user actually has is prefetched once; the key list then
-    # reads clientsTable from that batch without wg show/connection probes.
     from collections import defaultdict
     by_server = defaultdict(lambda: defaultdict(list))
     for c in conns:
@@ -16348,9 +16357,10 @@ def api_get_user_connections(request: Request, user_id: str, live: str = '1'):
 
     complete = True
     for sid, proto_groups in by_server.items():
-        if not (0 <= sid < len(data['servers'])):
+        server, _error = _server_or_404(data, sid)
+        if server is None:
             continue
-        server = data['servers'][sid]
+
         ssh = None
         try:
             ssh = get_ssh(server)
@@ -16485,14 +16495,15 @@ def api_my_connections(request: Request):
     conns = [c for c in data.get('user_connections', []) if c['user_id'] == user['id']]
     for c in conns:
         sid = c.get('server_id', 0)
-        if sid < len(data['servers']):
-            c['server_name'] = data['servers'][sid].get('name', '')
-            c['protocol_name'] = server_protocol_names(data['servers'][sid]).get(c.get('protocol', 'awg'), '')
-        else:
-            c['server_name'] = 'Unknown'
+        # A corrupted saved id must not resolve to servers[-1] or raise
+        # TypeError; the row stays visible but loses its server label.
+        server, _error = _server_or_404(data, sid)
         record = {}
-        if 0 <= sid < len(data['servers']):
-            record = (data['servers'][sid].get('protocols') or {}).get(c.get('protocol')) or {}
+        if server is None:
+            c['server_name'] = 'Unknown'
+        else:
+            c['server_name'] = server.get('name', '')
+            record = (server.get('protocols') or {}).get(c.get('protocol')) or {}
         c['protocol_name'] = protocol_display_name(c.get('protocol', ''), record.get('header_protection'), record.get('protocol_version'))
     return {'connections': conns}
 
@@ -16608,11 +16619,11 @@ def api_share_connections(token: str, request: Request):
             
     conns = [dict(c) for c in data.get('user_connections', []) if c['user_id'] == user['id']]
     for c in conns:
-        sid = c['server_id']
-        if sid < len(data['servers']):
-            c['server_name'] = data['servers'][sid].get('name') or data['servers'][sid]['host']
-        else:
+        server, _ = _server_or_404(data, c['server_id'])
+        if server is None:
             c['server_name'] = 'Unknown'
+        else:
+            c['server_name'] = server.get('name') or server['host']
             
     return {'connections': conns, 'username': user['username']}
 
@@ -16633,7 +16644,9 @@ def api_share_config(token: str, connection_id: str, request: Request):
         
     try:
         sid = conn['server_id']
-        server = data['servers'][sid]
+        server, error = _server_or_404(data, sid)
+        if error:
+            return error
         proto_info = server.get('protocols', {}).get(conn['protocol'], {})
         port = proto_info.get('port', '55424')
         pub_host, pub_port = protocol_public_endpoint(server, conn['protocol'])
@@ -16664,9 +16677,9 @@ def api_my_connection_config(request: Request, connection_id: str):
         if not conn:
             return JSONResponse({'error': 'Connection not found'}, status_code=404)
         sid = conn['server_id']
-        if sid >= len(data['servers']):
-            return JSONResponse({'error': 'Server not found'}, status_code=404)
-        server = data['servers'][sid]
+        server, error = _server_or_404(data, sid)
+        if error:
+            return error
         proto_info = server.get('protocols', {}).get(conn['protocol'], {})
         port = proto_info.get('port', '55424')
         pub_host, pub_port = protocol_public_endpoint(server, conn['protocol'])
@@ -17880,7 +17893,7 @@ def api_get_server_clients(request: Request, server_id: int, protocol: str):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
-        if server_id >= len(data['servers']):
+        if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         server = data['servers'][server_id]
         ssh = get_ssh(server)
