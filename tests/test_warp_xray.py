@@ -467,9 +467,9 @@ class WarpBindingTests(unittest.TestCase):
         ws.apply_warp_binding(config, OUTBOUND)
         tags = [rule.get('outboundTag') or 'balancer' for rule in config['routing']['rules']]
         self.assertEqual(tags, ['api', 'warp-out', 'warp-out', 'balancer'])
-        # A block rule further down does not pull the tunnel past the rule
-        # that precedes it: only the block rules that open the list stay
-        # in charge.
+        # A block rule further down goes ahead of the tunnel as a copy --
+        # below, it was never reached for client traffic -- and stays where
+        # it was written: the tunnel taken out, the routing is as it was.
         config = plain_config()
         config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
         config['routing']['rules'] += [
@@ -477,9 +477,147 @@ class WarpBindingTests(unittest.TestCase):
             {'type': 'field', 'inboundTag': ['proxy'], 'network': 'udp', 'port': '443',
              'outboundTag': 'block'},
         ]
+        before = copy.deepcopy(config)
         ws.apply_warp_binding(config, OUTBOUND)
         tags = [rule.get('outboundTag') for rule in config['routing']['rules']]
-        self.assertEqual(tags, ['api', 'warp-out', 'warp-out', 'direct', 'block'])
+        self.assertEqual(tags, ['api', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
+        # the operator's own rule, to the last field
+        self.assertEqual(config['routing']['rules'][1], before['routing']['rules'][2])
+        ws.remove_warp_binding(config)
+        self.assertEqual(config, before)
+
+    def test_every_block_rule_is_in_charge_and_no_rule_of_the_operator_moves(self):
+        # Only the block rules that opened the list used to stay in charge.
+        # A block written below a rule of any other kind, or one for some of
+        # the inbounds only, was bypassed for client traffic just the same.
+        # Moving them ahead fixed that and lost the operator's order: a
+        # private destination on port 25 that went direct went block.
+        config = plain_config()
+        config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
+        config['inbounds'].append({'port': 8444, 'protocol': 'vless', 'tag': 'other'})
+        config['routing']['rules'] += [
+            {'type': 'field', 'inboundTag': ['proxy'], 'domain': ['geosite:category-ads'],
+             'outboundTag': 'block'},
+            {'type': 'field', 'inboundTag': ['proxy'], 'ip': ['geoip:private'],
+             'outboundTag': 'direct'},
+            {'type': 'field', 'inboundTag': ['proxy', 'other'], 'network': 'udp',
+             'port': '443', 'outboundTag': 'block'},
+            {'type': 'field', 'ip': ['geoip:cn'], 'outboundTag': 'direct'},
+            {'type': 'field', 'network': 'tcp,udp', 'port': '25', 'outboundTag': 'block'},
+            {'type': 'field', 'inboundTag': ['other'], 'ip': ['geoip:private'],
+             'outboundTag': 'direct'},
+        ]
+        before = copy.deepcopy(config)
+        once = ws.apply_warp_binding(copy.deepcopy(config), OUTBOUND)
+        rules = once['routing']['rules']
+        self.assertEqual([rule.get('outboundTag') for rule in rules],
+                         ['api', 'block', 'block', 'block', 'warp-out', 'warp-out',
+                          'direct', 'block', 'direct', 'block', 'direct'])
+        # Ahead of the tunnel: a copy of each block rule written below a rule
+        # of another kind, in the order they were written, each whole.
+        self.assertEqual(rules[2:4],
+                         [before['routing']['rules'][i] for i in (3, 5)])
+        # The operator's rules stay where they were written, every one.
+        self.assertEqual(rules[1], before['routing']['rules'][1])
+        self.assertEqual(rules[6:], before['routing']['rules'][2:])
+        # both inbounds are carried, the probe goes first
+        self.assertEqual(rules[4]['inboundTag'], ['warp-probe'])
+        self.assertEqual(rules[5]['inboundTag'], ['proxy', 'other'])
+        # binding what is bound copies nothing again
+        self.assertEqual(ws.apply_warp_binding(copy.deepcopy(once), OUTBOUND), once)
+        # Taken out, the tunnel takes its copies along: the configuration is
+        # what it was, to the last field.
+        ws.remove_warp_binding(once)
+        self.assertEqual(once, before)
+
+    def test_a_block_rule_the_operator_wrote_twice_is_theirs_twice(self):
+        # The same block rule opening the list and written again below it.
+        # Binding makes a copy of the one below, a third one ahead of the
+        # tunnel; taking the operator's own for it would lose them a rule.
+        # Unbinding takes a copy out, whichever of the two equal ones ahead
+        # of the tunnel is called that, and the routing is back as it was.
+        rule = {'type': 'field', 'inboundTag': ['proxy'], 'port': '25',
+                'outboundTag': 'block'}
+        config = plain_config()
+        config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
+        config['routing']['rules'] += [
+            copy.deepcopy(rule),
+            {'type': 'field', 'inboundTag': ['proxy'], 'outboundTag': 'direct'},
+            copy.deepcopy(rule),
+        ]
+        before = copy.deepcopy(config)
+        once = ws.apply_warp_binding(copy.deepcopy(config), OUTBOUND)
+        self.assertEqual([item.get('outboundTag') for item in once['routing']['rules']],
+                         ['api', 'block', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
+        # the operator's two, exactly where they were written
+        self.assertEqual(once['routing']['rules'][1], before['routing']['rules'][1])
+        self.assertEqual(once['routing']['rules'][6], before['routing']['rules'][3])
+        self.assertEqual(ws.apply_warp_binding(copy.deepcopy(once), OUTBOUND), once)
+        ws.remove_warp_binding(once)
+        self.assertEqual(once, before)
+
+    def test_a_tunnel_of_the_operator_s_own_is_no_binding_of_the_panel_s(self):
+        # A rule of the operator's own sending traffic into a tunnel leaves
+        # no copies in the configuration, and the block rule they wrote
+        # twice is theirs twice. Taken out, that rule goes alone. The
+        # panel's binding in its place makes a copy, as for any other
+        # configuration, and nothing of the operator's goes with it.
+        rule = {'type': 'field', 'inboundTag': ['proxy'], 'port': '25',
+                'outboundTag': 'block'}
+        config = plain_config()
+        config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
+        config['routing']['rules'] += [
+            copy.deepcopy(rule),
+            {'type': 'field', 'inboundTag': ['proxy'], 'outboundTag': 'direct'},
+            copy.deepcopy(rule),
+            {'type': 'field', 'inboundTag': ['proxy'], 'outboundTag': 'warp-out'},
+        ]
+        self.assertFalse(ws.config_warp_managed(config))
+        own = copy.deepcopy(config)
+        self.assertTrue(ws.remove_warp_binding(own))
+        self.assertEqual(own['routing']['rules'], config['routing']['rules'][:4])
+        # bound by the panel: a third of the rule ahead of the tunnel
+        before = copy.deepcopy(config)
+        once = ws.apply_warp_binding(copy.deepcopy(config), OUTBOUND)
+        self.assertEqual([item.get('outboundTag') for item in once['routing']['rules']],
+                         ['api', 'block', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
+        self.assertEqual(ws.apply_warp_binding(copy.deepcopy(once), OUTBOUND), once)
+        ws.remove_warp_binding(once)
+        expected = copy.deepcopy(before)
+        del expected['routing']['rules'][4]
+        self.assertEqual(once, expected)
+
+    def test_a_block_rule_for_an_inbound_that_is_not_there_breaks_nothing(self):
+        # A rule for an inbound the configuration does not have matches
+        # nothing, so the tunnel need not copy it. Opening the list, it must
+        # not hide the copies made for the rules below it either.
+        config = plain_config()
+        config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
+        config['routing']['rules'] += [
+            {'type': 'field', 'inboundTag': ['ghost'], 'port': '25', 'outboundTag': 'block'},
+            {'type': 'field', 'inboundTag': ['proxy'], 'outboundTag': 'direct'},
+            {'type': 'field', 'inboundTag': ['proxy'], 'port': '25', 'outboundTag': 'block'},
+        ]
+        before = copy.deepcopy(config)
+        once = ws.apply_warp_binding(copy.deepcopy(config), OUTBOUND)
+        self.assertEqual([item.get('outboundTag') for item in once['routing']['rules']],
+                         ['api', 'block', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
+        self.assertEqual(once['routing']['rules'][2], before['routing']['rules'][3])
+        self.assertEqual(ws.apply_warp_binding(copy.deepcopy(once), OUTBOUND), once)
+        ws.remove_warp_binding(once)
+        self.assertEqual(once, before)
+
+    def test_what_was_never_bound_keeps_its_repeated_rules(self):
+        # Two equal block rules in a configuration the panel never bound are
+        # the operator's, both of them: there are no copies of the panel's.
+        rule = {'type': 'field', 'inboundTag': ['proxy'], 'port': '25',
+                'outboundTag': 'block'}
+        config = plain_config()
+        config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
+        config['routing']['rules'] += [copy.deepcopy(rule), copy.deepcopy(rule)]
+        before = copy.deepcopy(config)
+        self.assertFalse(ws.remove_warp_binding(config))
+        self.assertEqual(config, before)
 
     def test_binding_is_idempotent_and_leaves_no_trace_when_removed(self):
         config = plain_config()
@@ -499,6 +637,24 @@ class WarpBindingTests(unittest.TestCase):
         ws.apply_warp_binding(config, OUTBOUND)
         self.assertEqual(live_secret(config), PRIVATE_KEY)
         self.assertEqual(len([o for o in config['outbounds'] if ws.is_warp_outbound(o)]), 1)
+
+    def test_whose_tunnel_a_configuration_carries(self):
+        self.assertFalse(ws.config_warp_managed(plain_config()))
+        self.assertTrue(ws.config_warp_managed(bound_config()))
+        self.assertFalse(ws.config_warp_managed(None))
+        # The outbound under the panel's tag and a rule of the operator's own
+        # sending traffic into it: bound, and none of the panel's.
+        own = plain_config()
+        own['outbounds'].insert(0, copy.deepcopy(OUTBOUND))
+        own['routing']['rules'].append(
+            {'type': 'field', 'inboundTag': ['proxy'], 'outboundTag': 'warp-out'})
+        self.assertTrue(ws.config_warp_bound(own))
+        self.assertFalse(ws.config_warp_managed(own))
+        # the probe gone from the inbounds, its rule left behind
+        edited = bound_config()
+        edited['inbounds'] = [item for item in edited['inbounds']
+                              if item['tag'] != 'warp-probe']
+        self.assertTrue(ws.config_warp_managed(edited))
 
     def test_throwaway_and_trace_verdict(self):
         key = ws.warp_throwaway_key()
@@ -917,6 +1073,7 @@ class XrayManagerWarpTests(unittest.TestCase):
         tmp = tempfile.mkdtemp().replace('\\', '/')
         self.addCleanup(shutil.rmtree, tmp, True)
         warp, capture = tmp + '/warp', tmp + '/capture'
+        stdin = tmp + '/stdin'
         os.mkdir(warp)
         account, kept = warp + '/account.toml', warp + '/client_id'
         answer_file = tmp + '/device.json'
@@ -925,6 +1082,7 @@ class XrayManagerWarpTests(unittest.TestCase):
             return '''set -eu
 umask 077
 curl() {
+  cat > "$STDIN"
   printf '%s\\n' "$@" > "$CAPTURE"
   out=""
   while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift;; esac; shift; done
@@ -951,10 +1109,11 @@ __SCRIPT__
 
         def run(answer, status='200', mode='ask'):
             """The script once, in ``mode``, against an identity as it stands."""
-            for path in (capture, answer_file):
+            for path in (capture, answer_file, stdin):
                 if os.path.exists(path):
                     os.remove(path)
-            env = dict(os.environ, CAPTURE=capture, ANSWER=answer, STATUS=status)
+            env = dict(os.environ, CAPTURE=capture, ANSWER=answer, STATUS=status,
+                       STDIN=stdin)
             result = subprocess.run(['bash', '-c', harness(mode)], capture_output=True,
                                     text=True, env=env, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -968,6 +1127,13 @@ __SCRIPT__
                 return []
             with open(capture, encoding='utf-8') as handle:
                 return handle.read().rstrip('\n').split('\n')
+
+        def fed():
+            """What curl was read on its stdin; None when it was not asked."""
+            if not os.path.exists(stdin):
+                return None
+            with open(stdin, encoding='utf-8') as handle:
+                return handle.read()
 
         def kept_text():
             with open(kept, encoding='utf-8') as handle:
@@ -984,10 +1150,14 @@ __SCRIPT__
                 self.assertEqual(asked(), [
                     '-s', '-m', '20', '--http1.1', '--tlsv1.2', '--tls-max', '1.2',
                     '-o', answer_file, '-w', '%{http_code}',
-                    '-H', 'Authorization: Bearer tok',
+                    # a config read on stdin carries the one header that
+                    # must not be the argument of a process
+                    '-K', '-',
                     '-H', 'User-Agent: okhttp/3.12.1',
                     '-H', 'CF-Client-Version: a-6.3-1922',
                     'https://api.cloudflareclient.com/v0a1922/reg/' + DEVICE_ID])
+                self.assertEqual(fed(), 'header = "Authorization: Bearer tok"\n')
+                self.assertNotIn('tok', ' '.join(asked()))
                 self.assertEqual(kept_text(), CLIENT_FILE)
                 if os.name != 'nt':                   # kept to the account's owner
                     self.assertEqual(oct(os.stat(kept).st_mode & 0o777), '0o600')
@@ -1249,6 +1419,77 @@ class XrayRuntimeTests(unittest.TestCase):
         # why the link failed matters less than the instance being cut off
         self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
 
+    # A link that comes to nothing leaves on the card what the configuration
+    # is left carrying.
+    def test_a_link_tried_again_after_a_stop_still_finds_the_instance_cut_off(self):
+        # The panel stopped after the configuration changed and before the
+        # link was recorded, under the build that left no note of it. Tried
+        # again, there is nothing to prove and nothing to write; and when the
+        # live core carries nothing the instance is as cut off as before.
+        # The record used to clear it here.
+        self.with_identity()
+        self.host.files[CONFIG_PATH] = json.dumps(bound_config())
+        def mark(state):
+            ws.proto_record(state, 'srv-1', 'xray')['warp']['registered'] = True
+        self.store.mutate(mark)
+        self.host.probe_trace = ''
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual((self.host.writes, self.host.scripts), ([], []))
+        self.assertTrue(ws.config_warp_bound(self.live()))
+        record = self.record()
+        self.assertIsNone(ws.warp_link(record))
+        self.assertTrue(record['warp']['needs_rebind'])
+        self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
+        # what a cut-off instance asks for: repair brings it back linked
+        self.host.probe_trace = None
+        run_coro(self.runtime.repair(0, 'srv-1', 'xray'))
+        self.assertTrue(ws.warp_link(self.record())['active'])
+        self.assertFalse(self.record()['warp']['needs_rebind'])
+
+    def test_a_stop_right_after_the_configuration_changed_finds_the_instance_marked(self):
+        # The note goes down right before the configuration changes, so a
+        # panel that stops anywhere after it leaves the card saying the
+        # instance is cut off, with repair to adopt the tunnel.
+        self.with_identity()
+        made = self.runtime.xray_manager_factory
+        def stopped(ssh, protocol):
+            manager = made(ssh, protocol)
+            def stop(*_, **__):
+                raise KeyboardInterrupt('the panel stopped here')
+            manager.warp_probe = stop
+            return manager
+        self.runtime.xray_manager_factory = stopped
+        with self.assertRaises(KeyboardInterrupt):
+            run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertTrue(ws.config_warp_bound(self.live()))
+        record = self.record()
+        self.assertIsNone(ws.warp_link(record))
+        self.assertTrue(record['warp']['needs_rebind'])
+        self.assertEqual(record['warp']['repair_state'],
+                         {'state': 'error', 'last_error': 'srv_warp_needs_rebind',
+                          'queue_reason': None})
+
+    def test_a_refused_link_leaves_a_cut_off_instance_cut_off(self):
+        self.restored()
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual(self.host.writes, [])
+        record = self.record()
+        self.assertTrue(record['warp']['needs_rebind'])
+        self.assertIsNone(ws.warp_link(record))
+        self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
+
+    def test_a_link_taken_back_leaves_a_cut_off_instance_cut_off(self):
+        self.restored()
+        self.host.alive.add(PRIVATE_KEY)
+        self.host.probe_trace = ''      # proven and written, and the live core says no
+        run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertEqual(len(self.host.writes), 2)
+        self.assertEqual(live_secret(self.live()), ws.warp_throwaway_key())
+        record = self.record()
+        self.assertTrue(record['warp']['needs_rebind'])
+        self.assertIsNone(ws.warp_link(record))
+        self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
+
     # A tunnel the operator wired in by hand shares the outbound's tag with
     # the panel's. What happens to it when a link is refused, fails and is
     # undone, or was never made: nothing.
@@ -1256,6 +1497,19 @@ class XrayRuntimeTests(unittest.TestCase):
 
     def own_tunnel(self):
         own = bound_config(key=self.OWN_KEY)
+        self.host.files[CONFIG_PATH] = json.dumps(own)
+        return own
+
+    def hand_made_tunnel(self):
+        """A tunnel the operator wired in by hand: the outbound under the
+        panel's tag and a rule of their own sending one inbound through it,
+        with nothing of the panel's in it."""
+        own = plain_config()
+        outbound = copy.deepcopy(OUTBOUND)
+        outbound['settings']['secretKey'] = self.OWN_KEY
+        own['outbounds'].insert(0, outbound)
+        own['routing']['rules'].append(
+            {'type': 'field', 'inboundTag': ['proxy'], 'outboundTag': 'warp-out'})
         self.host.files[CONFIG_PATH] = json.dumps(own)
         return own
 
@@ -1433,7 +1687,10 @@ class XrayRuntimeTests(unittest.TestCase):
         self.host.container_state = (True, False)
         run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
         self.assertNotIn(WARP_DIR + '/account.toml', self.host.files)
+        # the configuration is looked at first, on the host for a container
+        # that is stopped: direct, so there is no tunnel to take out
         self.assertEqual(self.host.commands, [
+            'docker exec amnezia-xray cat %s' % CONFIG_PATH, 'cat %s' % CONFIG_PATH,
             'rm -rf %s' % WARP_DIR, 'docker exec amnezia-xray rm -rf %s' % WARP_DIR])
         record = self.record()
         self.assertFalse(record['warp']['registered'])
@@ -1455,6 +1712,77 @@ class XrayRuntimeTests(unittest.TestCase):
         self.assertEqual(self.live(), plain_config())
         self.assertNotIn(WARP_DIR + '/account.toml', self.host.files)
         self.assertFalse(self.record()['warp']['registered'])
+
+    # Deleting WARP has to take the panel's tunnel out of the configuration
+    # before the identity goes: an instance left inside it is cut off, and
+    # nothing on the card would say so.
+    def restored(self):
+        """What a restore leaves an instance whose backup carried the tunnel:
+        the tunnel with a key that belongs to nobody, no identity, no link --
+        only the flag."""
+        self.host.files[CONFIG_PATH] = json.dumps(bound_config(key=ws.warp_throwaway_key()))
+        def mark(state):
+            ws.proto_record(state, 'srv-1', 'xray')['warp']['needs_rebind'] = True
+        self.store.mutate(mark)
+
+    def test_uninstall_takes_the_tunnel_out_of_an_instance_a_restore_cut_off(self):
+        self.restored()
+        run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
+        self.assertEqual(self.live(), plain_config())
+        record = self.record()
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertIsNone(ws.warp_link(record))
+        self.assertFalse(record['warp']['registered'])
+
+    def test_uninstall_that_cannot_take_the_tunnel_out_keeps_what_it_knew(self):
+        # The identity too: the instance is still cut off, and a later unlink
+        # or repair has something to take out or bind.
+        self.with_identity()
+        self.restored()
+        self.host.fail_unbind_write = True
+        with self.assertLogs('warp_runtime', level='ERROR') as logs:
+            run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
+        self.assertIn('the tunnel stayed in the configuration of xray', logs.output[0])
+        self.assertTrue(ws.config_warp_bound(self.live()))
+        self.assertTrue(self.record()['warp']['needs_rebind'])
+        self.assertIn(WARP_DIR + '/account.toml', self.host.files)
+
+    def test_uninstall_that_cannot_unlink_keeps_the_link_recorded(self):
+        self.link()
+        self.host.fail_unbind_write = True
+        with self.assertLogs('warp_runtime', level='ERROR'):
+            run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
+        self.assertTrue(ws.config_warp_bound(self.live()))
+        record = self.record()
+        self.assertTrue(ws.warp_link(record)['active'])
+        self.assertTrue(record['warp']['registered'])
+        self.assertIn(WARP_DIR + '/account.toml', self.host.files)
+
+    def test_uninstall_takes_the_panel_s_binding_out_even_with_no_record(self):
+        # A link interrupted after the configuration changed, under the build
+        # that left no note of it, or a state file lost: the marks its binding
+        # leaves say whose tunnel it is.
+        self.host.files[CONFIG_PATH] = json.dumps(bound_config())
+        run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
+        self.assertEqual(self.live(), plain_config())
+
+    def test_uninstall_leaves_a_tunnel_of_the_instance_s_own_alone(self):
+        own = self.hand_made_tunnel()
+        self.with_identity()
+        run_coro(self.runtime.uninstall(0, 'srv-1', 'xray'))
+        self.assertEqual(self.live(), own)
+        self.assertEqual(self.host.writes, [])
+
+    def test_uninstall_of_a_gone_instance_clears_its_cut_off_record(self):
+        # Deleted as a protocol while cut off: nothing is left to take the
+        # tunnel out of, and the record must not stay behind as a phantom.
+        def mark(state):
+            ws.proto_record(state, 'srv-1', 'xray__2')['warp']['needs_rebind'] = True
+        self.store.mutate(mark)
+        run_coro(self.runtime.uninstall(0, 'srv-1'))
+        self.assertFalse(ws.proto_record(
+            self.store.load(), 'srv-1', 'xray__2')['warp']['needs_rebind'])
+        self.assertEqual(self.host.writes, [])
 
     # -- repair ----------------------------------------------------------------
     def test_repair_adopts_a_bound_configuration_of_a_registered_instance(self):
@@ -1566,15 +1894,17 @@ class BackupWarpKeyTests(unittest.TestCase):
         # The live identity is read from the absolute path the staged copy
         # came from; relocate that one path for the local run.
         section = section.replace('account="$(dirname "', 'account="$LIVE$(dirname "')
+        # Windows answers to python3 with a store shortcut and nothing else:
+        # the interpreter running these tests stands in, for the test only.
+        shim = 'python3() { python "$@"; }\n' if os.name == 'nt' else ''
         key = PRIVATE_KEY
         own = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
         config = {'outbounds': [bound_config()['outbounds'][0],
                                 {'tag': 'mine', 'protocol': 'wireguard',
                                  'settings': {'secretKey': own}}]}
         config['outbounds'][0]['settings']['secretKey'] = key
-        text = json.dumps(config, indent=2)
 
-        def staged(tmp, account):
+        def staged(tmp, account, text=json.dumps(config, indent=2)):
             for sub in ('host', 'container'):
                 path = pathlib.Path(tmp) / sub / 'opt/amnezia/xray/server.json'
                 path.parent.mkdir(parents=True)
@@ -1584,12 +1914,26 @@ class BackupWarpKeyTests(unittest.TestCase):
                 live.parent.mkdir(parents=True)
                 live.write_text(account, encoding='utf-8')
 
-        def run(tmp):
-            proc = subprocess.run(
-                ['bash', '-c', 'set -eu\numask 077\nwarp_throwaway="$1"\nwork_dir="$2"\nLIVE="$3"\n' + section,
+        def keys(tmp):
+            """The WireGuard keys of both staged copies, in file order, with
+            no sibling left behind."""
+            found = []
+            for sub in ('host', 'container'):
+                path = pathlib.Path(tmp) / sub / 'opt/amnezia/xray/server.json'
+                outbounds = json.loads(path.read_text(encoding='utf-8'))['outbounds']
+                found.append([item['settings']['secretKey'] for item in outbounds])
+                self.assertFalse(pathlib.Path(str(path) + '.awp-scrub').exists())
+            return found
+
+        def run(tmp, path=None):
+            return subprocess.run(
+                ['bash', '-c', 'set -eu\numask 077\n' + ('' if path else shim)
+                 + 'warp_throwaway="$1"\nwork_dir="$2"\nLIVE="$3"\n' + section,
                  'scrub', ws.warp_throwaway_key(), tmp, tmp + '/live'],
-                capture_output=True, text=True, timeout=60)
-            return proc
+                capture_output=True, text=True, timeout=60,
+                env=dict(os.environ, PATH=path) if path else None)
+
+        both = [[ws.warp_throwaway_key(), own]] * 2
 
         # The identity as wgcf writes it, single quotes and all, and as a
         # hand-written file may have it: with either only the WARP key goes.
@@ -1599,23 +1943,37 @@ class BackupWarpKeyTests(unittest.TestCase):
             with self.subTest(account=account[:16]), tempfile.TemporaryDirectory() as tmp:
                 staged(tmp, account)
                 self.assertEqual(run(tmp).returncode, 0)
-                for sub in ('host', 'container'):
-                    outbounds = json.loads((pathlib.Path(tmp) / sub / 'opt/amnezia/xray/server.json').read_text(encoding='utf-8'))['outbounds']
-                    self.assertEqual(outbounds[0]['settings']['secretKey'], ws.warp_throwaway_key())
-                    self.assertEqual(outbounds[1]['settings']['secretKey'], own)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            staged(tmp, None)                      # identity gone: scrub everything
-            self.assertEqual(run(tmp).returncode, 0)
-            outbounds = json.loads((pathlib.Path(tmp) / 'host/opt/amnezia/xray/server.json').read_text(encoding='utf-8'))['outbounds']
-            self.assertEqual([o['settings']['secretKey'] for o in outbounds],
-                             [ws.warp_throwaway_key()] * 2)
+                self.assertEqual(keys(tmp), both)
 
         with tempfile.TemporaryDirectory() as tmp:
             staged(tmp, "private_key = 's|d \\1 &x'\n")   # unparsable: as good as gone
             self.assertEqual(run(tmp).returncode, 0)
-            outbounds = json.loads((pathlib.Path(tmp) / 'host/opt/amnezia/xray/server.json').read_text(encoding='utf-8'))['outbounds']
-            self.assertEqual(outbounds[0]['settings']['secretKey'], ws.warp_throwaway_key())
+            self.assertEqual(keys(tmp), both)
+
+        # The identity gone: the outbound is found by its tag, wherever in it
+        # the tag is written and however the file is laid out, and the keys
+        # of the operator's own outbounds stay theirs. This used to scrub
+        # every WireGuard key of the configuration.
+        tunnel = {'protocol': 'wireguard', 'settings': {'secretKey': key}, 'tag': 'warp-out'}
+        mixed = {'outbounds': [config['outbounds'][1], tunnel,
+                               {'tag': 'mine2', 'protocol': 'wireguard',
+                                'settings': {'secretKey': own}}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            staged(tmp, None, json.dumps(mixed, separators=(',', ':')))
+            self.assertEqual(run(tmp).returncode, 0)
+            self.assertEqual(keys(tmp), [[own, ws.warp_throwaway_key(), own]] * 2)
+
+        # Nothing to parse it with: no backup, and no key touched at all.
+        with tempfile.TemporaryDirectory() as tmp:
+            staged(tmp, None)
+            bin_dir = pathlib.Path(tmp) / 'bin'
+            bin_dir.mkdir()
+            (bin_dir / 'python3').write_text('#!/bin/sh\nexit 127\n', encoding='utf-8',
+                                             newline='\n')
+            os.chmod(bin_dir / 'python3', 0o755)    # a command only with the bit
+            proc = run(tmp, str(bin_dir) + os.pathsep + os.environ.get('PATH', ''))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(keys(tmp), [[key, own]] * 2)
 
     def test_restore_reports_a_tunnel_in_the_archive(self):
         from managers.backup_manager import BackupManager
@@ -1747,7 +2105,7 @@ class XrayWarpApiTests(unittest.TestCase):
         self.assertTrue(xray['dns_via_warp'])
         self.assertFalse(xray['client_mtu'])
 
-        self.panel._warp_note_restored({'uid': 'srv-uid'}, 'xray')
+        self.panel._warp_note_restored({'uid': 'srv-uid'}, 'xray', True)
         xray = self.status()['xray']
         self.assertEqual(xray['state'], 'error')
         self.assertTrue(xray['needs_rebind'])
@@ -1756,6 +2114,29 @@ class XrayWarpApiTests(unittest.TestCase):
         self.assertEqual(xray['last_error'], 'srv_warp_needs_rebind')
         # the card keeps its buttons: the instance is cut off, not absent
         self.assertEqual(self.client.get('/api/servers/0/warp/status?server_uid=srv-uid').json()['aggregate'], 'degraded')
+
+    def restore(self, warp_outbound=False):
+        """The restore endpoint, the server answering as little as it can."""
+        with mock.patch.object(self.panel, 'get_ssh', return_value=mock.Mock()), \
+             mock.patch.object(self.panel, 'BackupManager') as manager, \
+             mock.patch.object(self.panel.exit_link_svc, 'reconcile_after_restore',
+                               mock.AsyncMock(return_value={})):
+            result = {'status': 'success', 'protocol': 'xray', 'filename': 'x-1.tar.gz'}
+            if warp_outbound:
+                result['warp_outbound'] = True
+            manager.return_value.restore_backup.return_value = result
+            response = self.client.post('/api/servers/0/backups/restore',
+                                        json={'protocol': 'xray', 'filename': 'x-1.tar.gz'})
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def linked(self):
+        def mark(state):
+            rec = ws.proto_record(state, 'srv-uid', 'xray')
+            rec['warp'].update(registered=True, needs_rebind=False, repair_state={
+                'state': 'ok', 'last_error': None, 'queue_reason': None})
+            rec['warp_link'] = {'active': True, 'dataplane_ok': True}
+            rec['client_mtu_warp'] = 1280
+        self.panel.warp_state_store.mutate(mark)
 
     def test_named_protocol_accepts_xray_and_no_other_newcomer(self):
         server = self.panel.load_data()['servers'][0]
@@ -1784,17 +2165,82 @@ class XrayWarpApiTests(unittest.TestCase):
         self.assertIsNone(ws.warp_link(record))
         self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
 
-    def test_restored_backup_without_a_tunnel_leaves_the_record_alone(self):
-        with mock.patch.object(self.panel, 'get_ssh', return_value=mock.Mock()), \
-             mock.patch.object(self.panel, 'BackupManager') as manager, \
-             mock.patch.object(self.panel.exit_link_svc, 'reconcile_after_restore',
-                               mock.AsyncMock(return_value={})):
-            manager.return_value.restore_backup.return_value = {
-                'status': 'success', 'protocol': 'xray', 'filename': 'x-1.tar.gz'}
-            response = self.client.post('/api/servers/0/backups/restore',
-                                        json={'protocol': 'xray', 'filename': 'x-1.tar.gz'})
-        self.assertEqual(response.status_code, 200, response.text)
+    # The archive owns the configuration directory and never carries the
+    # identity: whatever configuration it holds, the link and the registration
+    # the panel remembered are gone with it.
+    def test_restored_direct_backup_takes_the_link_off_the_record(self):
+        # Linked and registered, and then an older direct configuration put
+        # back: the identity went with the directory and client traffic is on
+        # the server's own address, where the card still said Connected.
+        self.linked()
+        self.assertEqual(self.status()['xray']['state'], 'connected')
+        self.restore()
+        record = self.record()
+        self.assertIsNone(ws.warp_link(record))
+        self.assertFalse(record['warp']['registered'])
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertIsNone(record['warp']['repair_state'])
+        self.assertIsNone(record['client_mtu_warp'])
+        self.assertEqual(self.status()['xray']['state'], 'not_installed')
+
+    def test_restored_direct_backup_clears_the_cut_off_flag_and_its_error(self):
+        self.panel._warp_note_restored({'uid': 'srv-uid'}, 'xray', True)
+        self.restore()
+        record = self.record()
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertIsNone(record['warp']['repair_state'])
+        self.assertEqual(self.status()['xray']['state'], 'not_installed')
+
+    def test_restored_direct_backup_clears_the_reason_a_failed_link_left(self):
+        # A link that came to nothing leaves its reason on the record, and
+        # that alone: no link, no registration, no cut-off flag. The restore
+        # left it alone, and the card went on naming a tunnel that was gone
+        # with the configuration directory.
+        def mark(state):
+            ws.proto_record(state, 'srv-uid', 'xray')['warp'].update(
+                registered=False, needs_rebind=False, repair_state={
+                    'state': 'error', 'last_error': 'srv_warp_link_failed',
+                    'queue_reason': None})
+        self.panel.warp_state_store.mutate(mark)
+        self.assertEqual(self.status()['xray']['last_error'], 'srv_warp_link_failed')
+        self.restore()
+        record = self.record()
+        self.assertIsNone(record['warp']['repair_state'])
+        self.assertFalse(record['warp']['needs_rebind'])
+        self.assertEqual(self.status()['xray']['last_error'], '')
+        self.assertEqual(self.status()['xray']['state'], 'not_installed')
+
+    def test_restored_direct_backup_writes_nothing_for_an_instance_warp_never_touched(self):
+        self.restore()
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'state.json')))
         self.assertFalse(self.record()['warp'].get('needs_rebind'))
+
+    def test_restored_tunnel_over_a_link_leaves_no_link_behind(self):
+        self.linked()
+        self.restore(warp_outbound=True)
+        record = self.record()
+        self.assertIsNone(ws.warp_link(record))
+        self.assertFalse(record['warp']['registered'])
+        self.assertTrue(record['warp']['needs_rebind'])
+        self.assertEqual(record['warp']['repair_state']['last_error'], 'srv_warp_needs_rebind')
+        self.assertEqual(self.status()['xray']['state'], 'error')
+
+    def test_config_editor_no_longer_reasserts_a_tunnel_the_restore_removed(self):
+        # With the link left on record, every save through the editor put the
+        # tunnel back into the configuration the operator had just restored.
+        from managers.xray_manager import XrayManager
+        self.linked()
+        self.restore()
+        kept = []
+        with mock.patch.object(self.panel, 'get_ssh', return_value=mock.Mock()), \
+             mock.patch.object(XrayManager, 'warp_keep_bound',
+                               lambda mgr, config: kept.append('tunnel')), \
+             mock.patch.object(XrayManager, '_save_server_json',
+                               lambda mgr, data: kept.append('saved')):
+            response = self.client.post('/api/servers/0/server_config/save?server_uid=srv-uid',
+                                        json={'protocol': 'xray', 'config': json.dumps(plain_config())})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(kept, ['saved'])
 
     def test_deleting_the_instance_takes_its_identity_along(self):
         ssh = mock.Mock()
