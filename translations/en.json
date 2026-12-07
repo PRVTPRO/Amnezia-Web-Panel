@@ -1932,5 +1932,8 @@
   "worker_mode_label": "Worker setup mode",
   "worker_install_mode": "Install via SSH",
   "worker_connect_mode": "Connect existing",
+  "peer_queue_error_uncertain": "Outcome unknown — the operation may have been applied. Try again later.",
+  "peer_queue_state_uncertain": "Uncertain",
+  "owner_change_cancelled": "Connection renamed; the owner was not changed.",
   "dns_via_exit_disabled_for_smart_route": "Smart Route split owns the client DNS; DNS via the exit was turned off."
 }
