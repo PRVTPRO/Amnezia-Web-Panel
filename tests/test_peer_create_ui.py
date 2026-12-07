@@ -10,8 +10,15 @@ class CreateOperationUI(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'node is required')
     def test_timeout_reuses_operation_and_success_starts_new_intent(self):
         source = (Path(__file__).resolve().parents[1] / 'templates/users.html').read_text(encoding='utf-8')
-        function = 'async function doAddUserConnection()' + source.split(
-            'async function doAddUserConnection()', 1)[1].split('\n    // var on purpose:', 1)[0]
+        tail = source.split('async function doAddUserConnection()', 1)[1]
+        # Stop at the next top-level declaration: the page has more globals
+        # after this function, and re-evaluating them would redeclare consts.
+        cuts = [tail.find(m) for m in (
+            '\n    const ', '\n    let ', '\n    var ', '\n    function ',
+            '\n    async function ', '\n    // ') if tail.find(m) >= 0]
+        if cuts:
+            tail = tail[:min(cuts)]
+        function = 'async function doAddUserConnection()' + tail
         script = r'''
 const vm = require('node:vm');
 const assert = require('node:assert/strict');

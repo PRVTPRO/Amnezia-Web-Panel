@@ -29,6 +29,20 @@ reason() {
     printf '{"t":"%s","dir":"sys","note":"%s"}\n' "$ts" "$1" >> "$OUT_FILE" 2>/dev/null || true
 }
 
+# journald 245/252 не разбирает ISO-метку с T/Z ("Failed to parse timestamp").
+# Переводим её в локальное время вида "YYYY-MM-DD HH:MM:SS"; всё остальное
+# (например "-65 minutes") возвращаем без изменений.
+norm_since() {
+    case "$1" in
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z)
+            local loc
+            loc="$(date -d "$1" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" || loc=""
+            if [ -n "$loc" ]; then printf '%s\n' "$loc"; else printf '%s\n' "$1"; fi
+            ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
 # Проверки канала — ДО раннего выхода по отсутствию карты: «нечего писать»
 # и «канал сломан» различаются причиной, а не молчанием.
 # Флаги журналирования лежат в $CONF_DIR; по умолчанию on.
@@ -50,7 +64,17 @@ fi
 
 [ -f "$MAP_FILE" ] || exit 0   # списки ещё не подгружались
 
-journalctl -k --no-pager --since "$since" 2>/dev/null | grep "RKN_EXTRA" | \
+since_loc="$(norm_since "$since")"
+JOURNAL_TMP="$(mktemp "${TMPDIR:-/tmp}/rkn-agent.XXXXXX" 2>/dev/null)" || JOURNAL_TMP=""
+[ -n "$JOURNAL_TMP" ] || JOURNAL_TMP="${OUT_FILE}.jc.$$"
+if ! journalctl -k --no-pager --since "$since_loc" >"$JOURNAL_TMP" 2>/dev/null; then
+    # Запрос не выполнен: окно не съедаем, маркер не двигаем, пишем причину.
+    reason "journalctl_since_failed:$since_loc"
+    rm -f "$JOURNAL_TMP"
+    exit 0
+fi
+
+grep "RKN_EXTRA" "$JOURNAL_TMP" | \
 MAP_FILE="$MAP_FILE" TS="$ts" awk '
 function pad(o) { return sprintf("%03d.%03d.%03d.%03d", o[1], o[2], o[3], o[4]) }
 BEGIN {
@@ -82,6 +106,7 @@ function lookup(ip,   q, i) {
     printf "{\"t\":\"%s\",\"dir\":\"%s\",\"ip\":\"%s\",\"dpt\":%d,\"org\":\"%s\"}\n", ENVIRON["TS"], dir, src, dpt, org
 }
 ' >> "$OUT_FILE"
+rm -f "$JOURNAL_TMP"
 
 # Подрезка, чтобы лог не рос бесконечно
 lines=$(wc -l < "$OUT_FILE")

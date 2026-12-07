@@ -48,6 +48,8 @@ class NativeSpeedRace(unittest.TestCase):
                        Request=object, asyncio=asyncio, DATA_LOCK=asyncio.Lock(), JSONResponse=JSONResponse, DATA_FILE=str(self.data_file),
                        DEFAULT_MAIL_SETTINGS={}, DEFAULT_SELF_SERVICE_SETTINGS={},
                        _check_admin=lambda request: self.admin,
+                       protocol_base=lambda protocol: protocol.split('__')[0],
+                       AWG_PROTOCOLS=('awg', 'awg2', 'awg3', 'awg_legacy'),
                        logger=SimpleNamespace(warning=lambda *a: None, exception=lambda *a: None))
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), 'exec'), self.ns)
         self.user = dict(id='synthetic-user', username='before', enabled=False,
@@ -55,7 +57,7 @@ class NativeSpeedRace(unittest.TestCase):
                          expiration_date='2030-01-01T00:00:00')
         self.conn = dict(id='synthetic-connection', user_id=self.user['id'], server_id=0,
                          protocol='awg3', client_id='synthetic-peer', name='Keep this name')
-        self.ns['save_data'](dict(users=[self.user], servers=[{'host': 'mock.invalid'}],
+        self.ns['save_data'](dict(users=[self.user], servers=[{'host': 'mock.invalid', 'protocols': {'awg3': {'installed': True}}}],
                                   user_connections=[self.conn]))
 
         def disconnect():
@@ -68,10 +70,23 @@ class NativeSpeedRace(unittest.TestCase):
                 if not self.release.wait(5):
                     raise TimeoutError('synthetic SSH gate timeout')
 
-        def manager_call(manager, method, protocol, client_id, value):
+        def manager_call(manager, method, protocol, client_id, value=None, **kwargs):
+            if value is None and kwargs.get('max_speed') is not None:
+                value = kwargs['max_speed']
             self.calls.append((method, protocol, client_id, value))
             if method == 'rename_client':
                 if self.rename_error: raise OSError('synthetic rename failure')
+                requested_speed = kwargs.get('max_speed')
+                if requested_speed is not None:
+                    self.speed = requested_speed
+                    if self.fail_speed:
+                        return {'name': value,
+                                'client_id': self.next_client_id or client_id,
+                                'limits_applied': False,
+                                'speed_warning': 'synthetic speed warning'}
+                    return {'name': value,
+                            'client_id': self.next_client_id or client_id,
+                            'limits_applied': True, 'max_speed': requested_speed}
                 return {'name': value, 'client_id': self.next_client_id or client_id}
             self.assertEqual(method, 'set_speed_limit')
             if self.fail_speed:
@@ -131,7 +146,12 @@ class NativeSpeedRace(unittest.TestCase):
         response = self.update_speed()
         self.assertEqual(response['status'], 'success')
         self.assertNotIn('speed_warning', response)
+        self.assertTrue(response['limits_applied'])
+        self.assertEqual(response['max_speed'], 20)
         self.assertEqual(self.speed, 20)
+        # One serialized write: never a separate set_speed_limit call.
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0], 'rename_client')
         persisted = self.ns['load_data']()
         self.assertEqual(persisted['user_connections'][0], self.conn)
         self.assertEqual(persisted['users'][0], self.user)
@@ -147,9 +167,11 @@ class NativeSpeedRace(unittest.TestCase):
     def test_speed_warning_must_preserve_concurrent_user_fields(self):
         self.fail_speed = True
         response, expected, persisted = self.run_race()
-        self.assertEqual(response['status'], 'success')
+        # One serialized write: a failed limit downgrades the status to partial
+        # and reports the warning, the rename itself is persisted.
+        self.assertEqual(response['status'], 'partial')
         self.assertIn('speed_warning', response)
-        self.assertEqual(self.speed, 0)
+        self.assertEqual(response['name'], self.conn['name'])
         self.assertEqual(persisted['users'][0], expected,
                          'even a failed speed change restored stale user fields')
 

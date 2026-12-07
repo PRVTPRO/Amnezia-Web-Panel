@@ -9,6 +9,7 @@ Replicates the logic from:
 """
 
 import json
+import math
 import os
 import secrets
 import struct
@@ -591,19 +592,142 @@ def warp_fix_saved_config(config_text, warp_ctx):
     return fixed.replace('\n', '\r\n') if crlf else fixed
 
 
-def safe_client_mtu(awg_params, link_mtu=DEFAULT_LINK_MTU):
+class MTUBudgetError(RuntimeError):
+    """Известный линк не несёт минимальный MTU: конфиг писать нельзя.
+
+    ``code`` - стабильный идентификатор для UI/i18n, ``budget`` - исходный
+    словарь бюджета (link/overhead/deficit) для отчёта. Текст сообщения
+    английский, как у остальных ошибок менеджеров; подробности и подсказка
+    остаются в самом сообщении.
+    """
+
+    code = 'mtu_unfeasible'
+
+    def __init__(self, budget):
+        budget = budget if isinstance(budget, dict) else {}
+        self.budget = dict(budget)
+        link = budget.get('link', 'unknown')
+        overhead = budget.get('overhead', 'unknown')
+        deficit = budget.get('deficit', 'unknown')
+        super().__init__(
+            f'MTU budget is unfeasible: link={link} overhead={overhead} '
+            f'deficit={deficit}; the link cannot carry the {MIN_CLIENT_MTU}-byte '
+            'IPv6 floor. Lower ContentPaddingAddition or '
+            'TransportPacketJunkSize (S4), or use a link with a larger MTU.')
+
+
+def mtu_or_fail(budget):
+    """Вернуть конкретный MTU или отказаться писать конфиг.
+
+    Все места, которые подставляют бюджет в ``MTU = ...`` или передают его в
+    контейнер, обязаны идти через этот helper: ``None`` из unfeasible-бюджета
+    иначе превращается в строку ``MTU = None``.
+    """
+    if not isinstance(budget, dict):
+        raise MTUBudgetError({})
+    if budget.get('feasible') is False or budget.get('mtu') is None:
+        raise MTUBudgetError(budget)
+    try:
+        return int(budget['mtu'])
+    except (TypeError, ValueError, OverflowError):
+        raise MTUBudgetError(budget)
+
+
+def _link_budget(link_mtu):
+    """Реальный MTU канала и признак, что путь действительно известен.
+
+    ``None``, bool, неразбираемое значение, inf/NaN и любой неположительный
+    MTU означают неизвестный путь: для обратной совместимости арифметика
+    по-прежнему берёт DEFAULT_LINK_MTU, но результат нельзя объявлять
+    unfeasible - сравнивать не с чем, и новая установка не должна
+    блокироваться на догадке. bool отсекается отдельно: True — это int(1),
+    и без проверки он прошёл бы за линк в один байт. Верхнего потолка здесь
+    нет: jumbo-линк должен оставаться валидным вводом.
+    """
+    if link_mtu is None or isinstance(link_mtu, bool):
+        return DEFAULT_LINK_MTU, False
+    try:
+        if isinstance(link_mtu, float) and not math.isfinite(link_mtu):
+            return DEFAULT_LINK_MTU, False
+        budget = int(link_mtu)
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_LINK_MTU, False
+    if budget <= 0:
+        return DEFAULT_LINK_MTU, False
+    return budget, True
+
+
+def _mtu_suggestions(overhead, room):
+    """Что подкрутить, если линк не несёт минимальный MTU.
+
+    Единственная часть overhead под контролем панели - служебные байты AWG:
+    заголовки WG/IP/UDP (60) и пол IPv6 (1280) фиксированы, поэтому не
+    влезающей установке остаётся снижать S4 или ContentPaddingAddition.
+    """
+    return [
+        f'overhead {overhead} leaves only {room} of the link',
+        'lower ContentPaddingAddition and/or TransportPacketJunkSize (S4)',
+    ]
+
+
+def _mtu_budget(overhead, link, known, cap=None, align=1):
+    """Структурированный бюджет MTU, общий для клиентской и транзитной формул.
+
+    На входе ``link`` - реальный MTU канала; в результате ``mtu`` - значение
+    формулы (транзитный потолок или клиентский бюджет), а не измеренный
+    путь. Вызывающий, увидев ``feasible=False``, обязан отказаться писать
+    конфиг, а не молча зажимать значение до пола: старый ``max(MIN_CLIENT_MTU,
+    ...)`` прятал переполнение и давал туннель, который падал только на самых
+    крупных пакетах («подключается, объёмная передача встаёт»).
+
+    Модель намеренно консервативная: она резервирует худший пакет, а не
+    каждый. По README upstream amneziawg-go у transport-пакетов трейлер - нули
+    внутри шифрованного payload, а при заданном ContentPaddingAddition
+    приоритет у него, поэтому именно добавка раздувает самый большой пакет.
+    """
+    raw = link - overhead
+    if known and raw < MIN_CLIENT_MTU:
+        return {
+            'feasible': False,
+            'mtu': None,
+            'link': link,
+            'link_known': True,
+            'overhead': overhead,
+            'deficit': MIN_CLIENT_MTU - raw,
+            'suggestions': _mtu_suggestions(overhead, raw),
+        }
+    room = raw // align * align
+    if cap is not None:
+        room = min(cap, room)
+    if not known:
+        # Путь неизвестен: держим значение не ниже пола IPv6, чтобы строгий
+        # клиент не отказался импортировать конфиг.
+        room = max(MIN_CLIENT_MTU, room)
+    return {
+        'feasible': True,
+        'mtu': room,
+        'link': link,
+        'link_known': known,
+        'overhead': overhead,
+        'deficit': 0,
+        'suggestions': [],
+    }
+
+
+def safe_client_mtu(awg_params, link_mtu=None):
     """Largest client MTU whose worst-case data packet still fits the link.
+
+    ``link_mtu`` - необязательный реальный MTU аплинка сервера. Если он не
+    задан, берётся исторических 1500, но путь считается неизвестным: ответ
+    остаётся консервативным и никогда не объявляется unfeasible.
 
     ContentPaddingAddition is a range, so the oversized packets are only the
     ones that happen to draw its upper end: the tunnel looks healthy, small
     requests succeed, and bulk transfers stall. Sizing against the maximum is
     what keeps that from happening.
     """
-    try:
-        link = int(link_mtu)
-    except (TypeError, ValueError):
-        link = DEFAULT_LINK_MTU
-    return max(MIN_CLIENT_MTU, link - transport_overhead(awg_params))
+    link, known = _link_budget(link_mtu)
+    return _mtu_budget(transport_overhead(awg_params), link, known)
 
 
 def generate_awg_params(use_ranges=False, awg3=False, i1_domain=None,
@@ -628,10 +752,19 @@ def generate_awg_params(use_ranges=False, awg3=False, i1_domain=None,
     jmax = random.randint(jmin + 10, jmin + 50)
     # AWG 3.1 enables header protection, which puts a floor under the junk sizes.
     s_min = AWG3_MIN_JUNK_SIZE if awg3 else 10
-    s1 = random.randint(s_min, 50)
-    s2 = random.randint(s_min, 50)
-    s3 = random.randint(s_min, 50)
-    s4 = random.randint(s_min, 50)
+    if awg3:
+        # Официальная документация AmneziaWG: при включённом RandomTrailers
+        # рекомендуется одинаковый размер для всех четырёх S (S1 = S2 = S3 = S4).
+        # Если размеры разные, пакет, добитый до одного из них, можно принять за
+        # пакет другого типа и неверно классифицировать. Один скаляр на все
+        # четыре поля применяется только к новым инсталляциям: уже сохранённые
+        # параметры инстансов не переписываются.
+        s1 = s2 = s3 = s4 = random.randint(s_min, 50)
+    else:
+        s1 = random.randint(s_min, 50)
+        s2 = random.randint(s_min, 50)
+        s3 = random.randint(s_min, 50)
+        s4 = random.randint(s_min, 50)
 
     if use_ranges:
         # AWG 2.0: H1-H4 as non-overlapping ranges (min-max)
@@ -760,7 +893,9 @@ def rewrite_transit_conf(text, awg_params):
     version = '3.1' if is_awg31_params(awg_params) else (
         '2.0' if awg_params else 'wireguard')
     block = transit_param_lines(awg_params)
-    mtu = transit_mtu(awg_params)
+    # Unfeasible-бюджет обязан остановить перезапись до того, как в конфиг
+    # попадёт строка "MTU = None".
+    mtu = mtu_or_fail(transit_mtu(awg_params))
     out, in_interface, inserted = [], False, False
     for line in text.splitlines():
         stripped = line.strip()
@@ -794,19 +929,19 @@ def rewrite_transit_conf(text, awg_params):
     return '\n'.join(out) + '\n'
 
 
-def transit_mtu(params, link_mtu=DEFAULT_LINK_MTU):
-    """exit0 MTU that still fits the transit obfuscation overhead.
+def transit_mtu(params, link_mtu=None):
+    """MTU exit0, который ещё несёт overhead обфускации транзита.
 
-    The contract is the same as safe_client_mtu: size against the *maximum*
-    ContentPaddingAddition/S4, otherwise only the unlucky packets are dropped.
-    Without 3.1 keys the answer is the historic 1420.
+    Контракт тот же, что у safe_client_mtu: считать по *максимуму*
+    ContentPaddingAddition/S4, по реальному MTU аплинка когда он известен, и
+    держать исторический потолок 1420. Overhead транзита считается только по
+    его собственному набору параметров (S4=12, CPA 8-24 для 3.1) и никогда не
+    смешивается с клиентским бюджетом. ``link_mtu`` - реальный MTU аплинка,
+    а возвращённый ``mtu`` - готовый потолок транзитного туннеля.
     """
-    try:
-        link = int(link_mtu)
-    except (TypeError, ValueError):
-        link = DEFAULT_LINK_MTU
-    room = (link - transport_overhead(params)) // 8 * 8
-    return max(MIN_CLIENT_MTU, min(EXIT_MTU, room))
+    link, known = _link_budget(link_mtu)
+    return _mtu_budget(transport_overhead(params), link, known,
+                       cap=EXIT_MTU, align=8)
 
 
 def generate_transit_params(awg3=False):
@@ -2561,6 +2696,98 @@ docker --version
             return bool(self._parse_exit_link_output(entry.get('exit') or ''))
         return bool(self.exit_link_info(protocol_type))
 
+    def prefetch_awg_usage(self, protocol_types):
+        """Dump `show all` for several instances in ONE remote command.
+
+        The user key list is served by the light path (clientsTable only), so it
+        has no handshake/transfer. One `show` per instance would add a round trip
+        per instance; this composite keeps it at a single command per server.
+        The dump is returned to the caller and never stored on the pooled SSH
+        object: two concurrent requests to the same host would overwrite each
+        other's usage. The per-instance exit code is kept, because an empty dump
+        (no peers) is not a failure while a non-zero code is.
+        """
+        entries = []
+        seen = set()
+        for proto in protocol_types or []:
+            container = self._container_name(proto)
+            if not container or container in seen:
+                continue
+            seen.add(container)
+            # Skip a container known to be stopped, but do NOT force a
+            # `docker ps` just for this check: on a legacy-only cold request
+            # prefetch_awg_state is empty and that would add a second command.
+            ps = getattr(self.ssh, '_docker_ps_cache', None)
+            states = ps[1] if ps else None
+            if states is not None and container in states:
+                if states[container] != 'running':
+                    continue
+            else:
+                # No shared docker ps snapshot (for example a legacy-only
+                # request, where prefetch_awg_state skips the instance): ask
+                # for the state directly. A stopped container makes `show all`
+                # fail, which used to mark the whole light answer incomplete.
+                state = self._snapshot_state(container)
+                if state and not state[1]:
+                    continue
+            entries.append((proto, container, self._wg_binary(proto)))
+        cache = {'_ts': time.time(), 'usage': {}}
+        if not entries:
+            return cache
+        marker = '@@USAGE_' + uuid.uuid4().hex + '@@'
+        script = []
+        for proto, container, binary in entries:
+            script.append(f'echo "{marker} {proto}"')
+            script.append(f'docker exec {container} {binary} show all 2>/dev/null')
+            script.append('rc=$?')
+            script.append('echo')
+            script.append(f'echo "@@RC@@ {proto} $rc"')
+        out, err, code = self._run_script('\n'.join(script), timeout=60)
+        if code != 0:
+            logger.warning(
+                "prefetch_awg_usage composite command failed (exit %s): %s",
+                code, err)
+            return None
+        # A marker or a payload can arrive without a trailing newline, so split
+        # on the marker anywhere in the stream instead of only at line start.
+        usage = {}
+        current = None
+        buffer = []
+        for piece in re.split(
+                '(' + re.escape(marker) + r'[^\n]*|@@RC@@ [^\n]+)', out or ''):
+            if piece.startswith(marker):
+                if current is not None:
+                    usage[current]['out'] = '\n'.join(buffer)
+                current = piece[len(marker):].strip()
+                usage[current] = {'out': '', 'rc': None}
+                buffer = []
+            elif piece.startswith('@@RC@@ ') and current is not None:
+                parts = piece.split()
+                if len(parts) == 3 and parts[1] == current:
+                    try:
+                        usage[current]['rc'] = int(parts[2])
+                    except ValueError:
+                        usage[current]['rc'] = None
+            elif current is not None:
+                buffer.append(piece)
+        if current is not None:
+            usage[current]['out'] = '\n'.join(buffer)
+        cache['usage'] = usage
+        return cache
+
+    def usage_for(self, protocol_type, cache=None):
+        """Return (parsed show data, exit code) from a usage dump.
+
+        `cache` is the value returned by `prefetch_awg_usage` for THIS request;
+        looking it up on the SSH object would mix concurrent requests.
+        `None` for the data means the prefetch did not run for this instance;
+        `rc == 0` with empty data means "no peers", not a failure.
+        """
+        entry = ((cache or {}).get('usage') or {}).get(protocol_type)
+        if entry is None:
+            return None, None
+        return self._parse_wg_show(entry.get('out') or ''), entry.get('rc')
+
     def _run_script(self, script, timeout=30):
         """Композитный скрипт на удалённом хосте.
 
@@ -3015,10 +3242,17 @@ done
                 awg_params.pop(key, None)
             awg_params.update(normalize_special_junk(special_junk))
 
-        # An explicit MTU from the UI wins. Otherwise derive one from the
-        # obfuscation actually in use: AWG_DEFAULTS['mtu'] (1376) predates
-        # ContentPaddingAddition and overflows a 1500-byte link on 3.x.
-        mtu = str(mtu or safe_client_mtu(awg_params)).strip()
+        # Явно заданный из UI MTU побеждает. Иначе выводим его из фактической
+        # обфускации: AWG_DEFAULTS['mtu'] (1376) старше ContentPaddingAddition и
+        # переполняет линк 1500 на 3.x. На момент установки реальный MTU
+        # аплинка неизвестен, поэтому safe_client_mtu остаётся консервативным;
+        # mtu_or_fail всё равно стоит здесь, чтобы будущая передача реального
+        # линка не превратила unfeasible-бюджет в строку "MTU = None" и не
+        # дошла до записи конфига/SSH.
+        if mtu:
+            mtu = str(mtu).strip()
+        else:
+            mtu = str(mtu_or_fail(safe_client_mtu(awg_params)))
         dns = (dns or '').strip() or self._default_dns()
 
         container_name = self._container_name(protocol_type)
@@ -3927,7 +4161,7 @@ x_warp_up() {
             f"# DnsViaExit = {'on' if link.get('dns_via_exit') else 'off'}",
             f"PrivateKey = {ENTRY_PRIVATE_KEY_PLACEHOLDER}",
             f"Address = {link['transit_ip']}/{link.get('subnet_cidr', 24)}",
-            f"MTU = {link.get('mtu') or transit_mtu(link.get('awg_params'))}",
+            f"MTU = {link.get('mtu') or mtu_or_fail(transit_mtu(link.get('awg_params')))}",
             'Table = off',
         ]
         if link.get('obfuscation'):
@@ -4430,8 +4664,12 @@ x_warp_up() {
                 f"(truncated read or corrupt file)")
         raise RuntimeError(f"clientsTable in {container_name} has an unsupported JSON type")
 
-    def _save_clients_table(self, protocol_type, clients_table):
-        """Save the clients table to the server."""
+    def _save_clients_table(self, protocol_type, clients_table, apply_bw_limits=True):
+        """Save the clients table to the server.
+
+        apply_bw_limits=False persists metadata and invalidates caches but
+        leaves tc/bwlimits untouched (used for a pure rename).
+        """
         container_name = self._container_name(protocol_type)
         clients_table_path = self._clients_table_path()
         try:
@@ -4441,6 +4679,9 @@ x_warp_up() {
             with _awg_batch_lock_of(self.ssh):
                 if getattr(self.ssh, '_awg_batch', None) is not None:
                     self.ssh._awg_batch = None
+
+        if not apply_bw_limits:
+            return None
 
         # Keep per-peer bandwidth limits in sync (best effort)
         try:
@@ -4487,11 +4728,16 @@ while read -r ip4 ip6 mbps; do
 done < "$BW"
 """
 
-    def _apply_bw_limits(self, protocol_type, clients_table):
-        """Write the flat bwlimits file into the container and apply via tc."""
-        container_name = self._container_name(protocol_type)
+    @staticmethod
+    def _canonical_bwlimit_lines(clients_table):
+        """Канонические строки bwlimits для clientsTable.
+
+        Извлечение полностью совпадает с _apply_bw_limits: userData.maxSpeed > 0,
+        clientIp, clientIpv6 или '-', скорость через %g. Сортировка делает
+        результат независимым от порядка пиров, чтобы сравнивать два состояния.
+        """
         lines = []
-        for client in clients_table:
+        for client in clients_table or []:
             ud = client.get('userData', {}) or {}
             try:
                 mbps = float(ud.get('maxSpeed') or 0)
@@ -4504,28 +4750,47 @@ done < "$BW"
             if not ip4:
                 continue
             lines.append(f"{ip4} {ip6} {mbps:g}")
-        content = "\n".join(lines) + ("\n" if lines else "")
-        self.ssh.upload_file(content, "/tmp/_amnz_bwlimits")
-        _, err, code = self.ssh.run_sudo_command(
-            f"docker cp /tmp/_amnz_bwlimits {container_name}:{self._bwlimits_path()}"
-        )
-        self.ssh.run_command("rm -f /tmp/_amnz_bwlimits")
-        if code != 0:
-            raise RuntimeError(f"Failed to save bandwidth limits: {err}")
-        if self.check_container_running(protocol_type):
-            body = self._tc_apply_body(self._bwlimits_path(), self._resolve_config_path(protocol_type))
-            self.ssh.upload_file(body, "/tmp/_amnz_tc.sh")
-            _, err, code = self.ssh.run_sudo_command(
-                f"docker cp /tmp/_amnz_tc.sh {container_name}:/tmp/_amnz_tc.sh && "
-                f"docker exec {container_name} bash /tmp/_amnz_tc.sh",
-                timeout=60
-            )
-            self.ssh.run_command("rm -f /tmp/_amnz_tc.sh")
-            if code != 0:
-                raise RuntimeError(f"Failed to apply bandwidth limits: {err}")
-        else:
-            raise RuntimeError('Bandwidth limits deferred: container is not running')
+        return tuple(sorted(lines))
 
+    def _apply_bw_limits(self, protocol_type, clients_table):
+        """Write the flat bwlimits file into the container and apply via tc."""
+        container_name = self._container_name(protocol_type)
+        lines = self._canonical_bwlimit_lines(clients_table)
+        content = "\n".join(lines) + ("\n" if lines else "")
+        # Per-invocation staging names on the host: concurrent applies must not
+        # clobber each other's host-side files. Inside the container writes are
+        # serialized by _serialized_table_write, so a fixed script path is safe
+        # and avoids leaving one stale temp script per invocation.
+        token = secrets.token_hex(8)
+        bw_tmp = f"/tmp/_amnz_bwlimits.{token}"
+        tc_tmp = f"/tmp/_amnz_tc.sh.{token}"
+        container_tc = "/tmp/_amnz_tc.sh"
+        self.ssh.upload_file(content, bw_tmp)
+        try:
+            _, err, code = self.ssh.run_sudo_command(
+                f"docker cp {bw_tmp} {container_name}:{self._bwlimits_path()}"
+            )
+            if code != 0:
+                raise RuntimeError(f"Failed to save bandwidth limits: {err}")
+            if self.check_container_running(protocol_type):
+                body = self._tc_apply_body(self._bwlimits_path(), self._resolve_config_path(protocol_type))
+                self.ssh.upload_file(body, tc_tmp)
+                _, err, code = self.ssh.run_sudo_command(
+                    f"docker cp {tc_tmp} {container_name}:{container_tc} && "
+                    f"docker exec {container_name} bash {container_tc}",
+                    timeout=60
+                )
+                if code != 0:
+                    raise RuntimeError(f"Failed to apply bandwidth limits: {err}")
+            else:
+                raise RuntimeError('Bandwidth limits deferred: container is not running')
+        finally:
+            # Best effort only: cleanup must never replace the primary error.
+            for path in (bw_tmp, tc_tmp):
+                try:
+                    self.ssh.run_command(f"rm -f {path}")
+                except Exception:
+                    pass
     @_serialized_table_write
     def set_speed_limit(self, protocol_type, client_id, max_speed):
         """Set per-peer bandwidth limit in Mbit/s (0 = unlimited).
@@ -4868,6 +5133,27 @@ done < "$BW"
                                       self._wg_binary(protocol_type),
                                       self._interface_name(protocol_type, path))
 
+    def get_clients_basic(self, protocol_type):
+        """Cheap clientsTable projection for ownership/key lists.
+
+        Reads only clientsTable (normally from a prefetch batch) and fills the
+        display-only allowedIps when legacy rows lack it. It deliberately does
+        not run wg show or connection monitoring. Returned rows still contain
+        private key/psk fields, so callers must project only an allow-list.
+        """
+        clients_table = self._get_clients_table(protocol_type)
+        for client in clients_table:
+            ud = client.setdefault('userData', {})
+            if ud.get('allowedIps'):
+                continue
+            ip4 = ud.get('clientIp') or ''
+            ip6 = ud.get('clientIpv6') or ''
+            if ip4:
+                ud['allowedIps'] = f'{ip4}/32' + (f', {ip6}/128' if ip6 else '')
+            elif ip6:
+                ud['allowedIps'] = f'{ip6}/128'
+        return clients_table
+
     def get_clients(self, protocol_type):
         """Display data with cache fallbacks; accounting uses get_traffic_snapshot."""
         clients_table = self._get_clients_table(protocol_type)
@@ -5199,21 +5485,12 @@ done < "$BW"
             show_cmd='awg show 2>/dev/null || wg show 2>/dev/null',
             host_key=getattr(self.ssh, 'host', '') or '',
         )
-    def _wg_show(self, protocol_type):
-        """Run 'wg show all' and parse output."""
-        container_name = self._container_name(protocol_type)
-        wg_bin = self._wg_binary(protocol_type)
-
-        out, err, code = self.ssh.run_sudo_command(
-            f"docker exec -i {container_name} bash -c '{wg_bin} show all'"
-        )
-        if code != 0 or not out.strip():
-            return {}
-
+    def _parse_wg_show(self, out):
+        """Parse `wg/awg show all` output into {public_key: fields}."""
         result = {}
         current_peer = None
 
-        for line in out.split('\n'):
+        for line in (out or '').split('\n'):
             line = line.strip()
             if line.startswith('peer:'):
                 current_peer = line.split(':', 1)[1].strip()
@@ -5239,6 +5516,18 @@ done < "$BW"
                     result[current_peer]['endpoint'] = '' if value in ('', '(none)') else value
 
         return result
+
+    def _wg_show(self, protocol_type):
+        """Run 'wg show all' and parse output."""
+        container_name = self._container_name(protocol_type)
+        wg_bin = self._wg_binary(protocol_type)
+
+        out, err, code = self.ssh.run_sudo_command(
+            f"docker exec -i {container_name} bash -c '{wg_bin} show all'"
+        )
+        if code != 0 or not out.strip():
+            return {}
+        return self._parse_wg_show(out)
 
     def peer_is_active(self, protocol_type, client_id):
         """Read the live interface, not the clientsTable enabled cache."""
@@ -5585,6 +5874,9 @@ PersistentKeepalive = 25
         config_path = self._resolve_config_path(protocol_type)
         iface = self._interface_name(protocol_type, config_path)
         clients_table = self._get_clients_table(protocol_type)
+        # Snapshot before mutations: an unchanged limit set does not
+        # deserve a tc rebuild.
+        limits_before = self._canonical_bwlimit_lines(clients_table)
         table_changed = False
 
         if enable:
@@ -5764,7 +6056,10 @@ PersistentKeepalive = 25
                 table_changed = True
                 break
         if table_changed:
-            self._save_clients_table(protocol_type, clients_table)
+            limits_after = self._canonical_bwlimit_lines(clients_table)
+            self._save_clients_table(
+                protocol_type, clients_table,
+                apply_bw_limits=limits_after != limits_before)
 
     @_serialized_table_write
     def remove_client(self, protocol_type, client_id):
@@ -5819,8 +6114,12 @@ PersistentKeepalive = 25
 
         # Update clients table
         clients_table = self._get_clients_table(protocol_type)
+        limits_before = self._canonical_bwlimit_lines(clients_table)
         clients_table = [c for c in clients_table if c.get('clientId') != client_id]
-        self._save_clients_table(protocol_type, clients_table)
+        limits_after = self._canonical_bwlimit_lines(clients_table)
+        self._save_clients_table(
+            protocol_type, clients_table,
+            apply_bw_limits=limits_after != limits_before)
 
         return True
 
@@ -5963,9 +6262,14 @@ PersistentKeepalive = 25
             # an instance behind an exit link cannot carry more than the link
             'exit_linked': bool(link_info),
             'exit_mtu': EXIT_MTU,
-            # What the current obfuscation costs per packet, so the UI can
-            # flag an MTU that cannot fit a standard 1500-byte link.
-            'safe_mtu': safe_client_mtu(params),
+            # server_uplink_mtu (1500 - константа, а не измеренный аплинк) и
+            # exit_tunnel_mtu (считался от клиентских параметров и мог занижать
+            # или завышать значение) убраны: корректного источника в этой
+            # функции сейчас нет, поля вернутся вместе с реальным линком.
+            # Что текущая обфускация стоит на пакет, чтобы UI мог пометить MTU,
+            # не влезающий в стандартный линк 1500. Путь здесь неизвестен,
+            # поэтому значение остаётся консервативным бюджетом.
+            'safe_mtu': mtu_or_fail(safe_client_mtu(params)),
             'transport_overhead': transport_overhead(params),
         }
         for key in SPECIAL_JUNK_KEYS:
@@ -6215,10 +6519,14 @@ PersistentKeepalive = 25
         return {'status': 'success'}
 
     @_serialized_table_write
-    def rename_client(self, protocol_type, client_id, new_name):
-        """Rename a client. The name lives only in the clientsTable
-        (userData.clientName); keys, IPs and the WireGuard config itself
-        are untouched, so existing configs keep working."""
+    def rename_client(self, protocol_type, client_id, new_name, max_speed=None):
+        """Rename a client, optionally updating its speed in the same write.
+
+        The name lives only in the clientsTable (userData.clientName); keys,
+        IPs and the WireGuard config itself are untouched. tc/bwlimits are
+        re-applied whenever a speed is requested (idempotent retry); a
+        pure rename leaves them untouched.
+        """
         clients_table = self._get_clients_table(protocol_type)
         client = next((c for c in clients_table if c.get('clientId') == client_id), None)
         if client is None:
@@ -6236,11 +6544,46 @@ PersistentKeepalive = 25
                 }
             }
             clients_table.append(client)
-        else:
-            client.setdefault('userData', {})['clientName'] = new_name
-        self._save_clients_table(protocol_type, clients_table)
-        return {'status': 'success', 'name': new_name}
+        ud = client.setdefault('userData', {})
+        ud['clientName'] = new_name
 
+        try:
+            current_speed = round(float(ud.get('maxSpeed') or 0), 1)
+        except (TypeError, ValueError):
+            current_speed = 0.0
+        speed_changed = False
+        if max_speed is not None:
+            try:
+                requested = float(max_speed)
+            except (TypeError, ValueError):
+                raise RuntimeError('max_speed must be finite, 0..1000000 Mbit/s, in steps of 0.1')
+            if (not math.isfinite(requested) or not 0 <= requested <= 1000000
+                    or round(requested, 1) != requested):
+                raise RuntimeError('max_speed must be finite, 0..1000000 Mbit/s, in steps of 0.1')
+            normalized = round(requested, 1)
+            speed_changed = normalized != current_speed
+            if speed_changed:
+                if normalized == 0:
+                    ud.pop('maxSpeed', None)
+                else:
+                    ud['maxSpeed'] = normalized
+            current_speed = normalized
+
+        # An explicit speed request always re-applies the limits, even when
+        # the stored value is unchanged: a retry after a failed apply must be
+        # able to repair tc, and re-applying the same set is idempotent.
+        apply_limits = max_speed is not None or speed_changed
+        warning = self._save_clients_table(
+            protocol_type, clients_table, apply_bw_limits=apply_limits)
+        result = {
+            'status': 'partial' if warning else 'success',
+            'name': new_name,
+            'max_speed': current_speed,
+            'limits_applied': bool(apply_limits and not warning),
+        }
+        if warning:
+            result['speed_warning'] = warning
+        return result
     def get_server_status(self, protocol_type):
         """Get detailed status of the AWG server."""
         container_name = self._container_name(protocol_type)

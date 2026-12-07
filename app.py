@@ -3709,6 +3709,41 @@ def _script_json(value):
             .replace('\u2028', '\\u2028')
             .replace('\u2029', '\\u2029'))
 
+
+# Поля сервера и записи протокола, которые разрешено сериализовать во
+# встроенный JavaScript страницы. Всё остальное (legacy password/private_key,
+# конверт ssh_credentials с ciphertext/nonce/revision, has_password/
+# has_private_key и прочее) остаётся на сервере: /users и /settings доступны
+# роли support.
+PUBLIC_SERVER_FIELDS = ('uid', 'name', 'host', 'ssh_port')
+PUBLIC_PROTOCOL_FIELDS = ('installed', 'header_protection', 'protocol_version')
+
+
+def public_servers(servers):
+    """Белый список полей ``servers`` для ``{{ servers_public | tojson }}``.
+
+    Порядок и длина сохраняются: JavaScript обращается к серверу по позиционному
+    индексу (``serversData[serverId]``). Повреждённые записи (None, сервер или
+    протокол не в виде словаря) превращаются в пустые объекты вместо исключения,
+    поэтому даже частично повреждённый data.json не мешает рендеру страницы.
+    """
+    out = []
+    for server in servers or []:
+        if not isinstance(server, dict):
+            out.append({})
+            continue
+        item = {key: server.get(key) for key in PUBLIC_SERVER_FIELDS}
+        protocols = server.get('protocols')
+        projected = {}
+        if isinstance(protocols, dict):
+            for name, record in protocols.items():
+                projected[name] = ({key: record.get(key) for key in PUBLIC_PROTOCOL_FIELDS}
+                                   if isinstance(record, dict) else {})
+        item['protocols'] = projected
+        out.append(item)
+    return out
+
+
 def tpl(request, template, **kwargs):
     data = load_data()
     if 'servers' in kwargs:
@@ -5579,7 +5614,10 @@ def users_page(request: Request):
     for u in users_list:
         u['connections_count'] = sum(1 for c in conns if c['user_id'] == u['id'])
     servers = data['servers']
-    return tpl(request, 'users.html', users=users_list, servers=servers)
+    # Полный `servers` нужен циклам Jinja и хелперу подписей протоколов;
+    # во встроенный JavaScript разрешён только `servers_public`.
+    return tpl(request, 'users.html', users=users_list, servers=servers,
+               servers_public=public_servers(servers))
 
 
 @app.get('/my', response_class=HTMLResponse, tags=["System Templates"])
@@ -8037,24 +8075,37 @@ def _forget_xray_identity(ssh, protocol):
         logger.exception("Failed to remove the WARP identity of %s", protocol)
 
 
-def _warp_note_restored(server, protocol):
-    """Record that a restored Xray instance egresses through a tunnel it has
-    no identity for. Never fails the restore."""
+def _warp_note_restored(server, protocol, bound):
+    """Record what a restore left an Xray instance egressing through.
+
+    The archive owns the whole configuration directory and never carries the
+    identity, so the link and the registration the panel remembered went
+    with the directory: a restored tunnel cuts the instance off until it is
+    bound again, and without one the instance is merely unlinked, whatever
+    the card said of it before. Never fails the restore."""
     try:
         def note(state):
             record = proto_record(state, server.get('uid'), protocol)
-            record['warp']['needs_rebind'] = True
-            record['warp']['registered'] = False
-            record['warp']['repair_state'] = {
-                'state': 'error',
-                'last_error': 'srv_warp_needs_rebind',
-                'queue_reason': None,
-            }
+            warp = record['warp']
+            if not (bound or warp_link(record) or warp.get('registered')
+                    or warp.get('needs_rebind') or warp.get('repair_state')):
+                # Nothing remembered is nothing to invalidate. A reason a
+                # failed link left is remembered: it names a tunnel too.
+                return SKIP_SAVE
+            warp['registered'] = False
+            warp['conf_hash'] = None
+            warp['needs_rebind'] = bool(bound)
+            # An earlier reason was about a tunnel that is gone with the rest
+            warp['repair_state'] = (
+                {'state': 'error', 'last_error': 'srv_warp_needs_rebind',
+                 'queue_reason': None} if bound else None)
             record['warp_link'] = None
+            record['client_mtu_warp'] = None
+            record['warp_egress_regen'] = {}
 
         warp_state_store.mutate(note)
     except Exception:
-        logger.exception("Failed to note the restored WARP outbound of %s", protocol)
+        logger.exception("Failed to note what a restore left %s on", protocol)
 
 
 def _drop_warp_instance_state(uid, protocol, ssh=None):
@@ -13297,12 +13348,14 @@ async def api_protocol_backup_restore(request: Request, server_id: int, req: Bac
             return JSONResponse({'error': result.get('message', 'Failed to restore backup')}, status_code=500)
         ssh.disconnect()
         ssh = None
-        if result.get('warp_outbound'):
-            # The archive carries the tunnel's outbound with a key that
-            # belongs to nobody and never the identity itself (see
-            # BackupManager): the restored Xray instance is cut off until it
-            # is bound again, and the card has to say so.
-            _warp_note_restored(server, req.protocol)
+        if protocol_base(req.protocol) == 'xray':
+            # The archive owns the configuration directory and never carries
+            # the identity, whatever configuration it holds (see
+            # BackupManager): what the panel remembered of a link or of a
+            # registration went with the directory, and a restored tunnel
+            # cuts the instance off until it is bound again.
+            _warp_note_restored(server, req.protocol,
+                                bool(result.get('warp_outbound')))
         # The archive owns the files an exit link lives in, so the restored
         # container and data.json can now disagree. Never fails the restore.
         try:
@@ -15438,6 +15491,9 @@ async def api_rename_connection(request: Request, server_id: int, req: RenameCon
             return JSONResponse({'error': 'New name is required'}, status_code=400)
         if not req.client_id:
             return JSONResponse({'error': 'Client ID is required'}, status_code=400)
+        if req.protocol not in (server.get('protocols') or {}):
+            return JSONResponse({'error': 'Protocol not installed'}, status_code=404)
+        awg_rename = protocol_base(req.protocol) in AWG_PROTOCOLS
         connection_ids = {
             conn['id'] for conn in data.get('user_connections', [])
             if conn.get('id') and conn.get('client_id') == req.client_id
@@ -15449,6 +15505,13 @@ async def api_rename_connection(request: Request, server_id: int, req: RenameCon
             try:
                 ssh.connect()
                 manager = get_protocol_manager(ssh, req.protocol)
+                if awg_rename and req.max_speed >= 0:
+                    # Один сериализованный write берёт имя и скорость сразу:
+                    # второй set_speed_limit гнался бы с этим rename.
+                    result = _manager_call(manager, 'rename_client', req.protocol,
+                                           req.client_id, new_name,
+                                           max_speed=req.max_speed) or {}
+                    return result, result.get('speed_warning')
                 result = _manager_call(manager, 'rename_client', req.protocol, req.client_id, new_name) or {}
                 speed_warning = None
                 if req.max_speed >= 0 and hasattr(manager, 'set_speed_limit'):
@@ -15477,9 +15540,21 @@ async def api_rename_connection(request: Request, server_id: int, req: RenameCon
                     changed = True
             if changed:
                 save_data(current)
-        resp = {'status': 'success', 'name': stored_name, 'client_id': new_client_id}
+        resp = {
+            'status': ('partial' if result.get('status') == 'partial' or speed_warning else 'success'),
+            'name': stored_name,
+            'client_id': new_client_id,
+        }
+        if 'limits_applied' in result:
+            resp['limits_applied'] = bool(result['limits_applied'])
+        elif req.max_speed >= 0 and not awg_rename:
+            resp['limits_applied'] = not bool(speed_warning)
         if speed_warning:
             resp['speed_warning'] = speed_warning
+        if 'max_speed' in result:
+            resp['max_speed'] = result['max_speed']
+        elif req.max_speed >= 0 and not awg_rename and not speed_warning:
+            resp['max_speed'] = req.max_speed
         return resp
     except Exception as e:
         logger.exception("Error renaming connection")
@@ -16237,14 +16312,19 @@ async def api_unlink_user_connection(request: Request, user_id: str, req: Unlink
 
 
 @app.get('/api/users/{user_id}/connections', tags=["Users"])
-def api_get_user_connections(request: Request, user_id: str):
+def api_get_user_connections(request: Request, user_id: str, live: str = '1'):
     user = _request_user(request)
     if not user:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     # Users can only see their own, admin/support can see all
     if user['role'] in ('user', 'none') and user['id'] != user_id:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    if live not in (0, 1, '0', '1'):
+        return JSONResponse({'error': 'live must be 0 or 1'}, status_code=400)
+
     data = load_data()
+    db_fields = ('id', 'user_id', 'server_id', 'protocol', 'client_id',
+                 'name', 'created_at')
     conns = []
     for c in data.get('user_connections', []):
         if c['user_id'] != user_id:
@@ -16253,67 +16333,156 @@ def api_get_user_connections(request: Request, user_id: str):
         # Skip links to uninstalled instances: the peer is gone with the
         # container, and every action on such a phantom ends in
         # 'Client not found'. (Uninstall purges them; this is the belt.)
-        # Corrupted saved indices (None/str/bool/negative/out of range) are
-        # phantom links too: the record must not reach the list, or a later
-        # action would resolve it to an unrelated node.
+
+        # Corrupted saved indices (None/str/bool/negative/out of range)
+        # are phantom links too: they must not resolve to an unrelated node.
         server, _error = _server_or_404(data, sid)
         if server is None:
             continue
+
         if c.get('protocol') not in (server.get('protocols') or {}):
             continue
-        conns.append(c)
+
+        row = {field: c[field] for field in db_fields if field in c}
+        row['server_name'] = server.get('name', '')
+        row['protocol_name'] = server_protocol_names(
+            server
+        ).get(c.get('protocol', 'awg'), '')
+        conns.append(row)
+
+    from collections import defaultdict
+    by_server = defaultdict(lambda: defaultdict(list))
     for c in conns:
-        sid = c.get('server_id', 0)
+        by_server[c.get('server_id', 0)][c.get('protocol', 'awg')].append(c)
+
+    complete = True
+    for sid, proto_groups in by_server.items():
         server, _error = _server_or_404(data, sid)
         if server is None:
-            c['server_name'] = 'Unknown'
             continue
-        c['server_name'] = server.get('name', '')
-        c['protocol_name'] = server_protocol_names(server).get(c.get('protocol', 'awg'), '')
 
-    # Enrich with live peer data (IP, enabled, handshake, transfer, speed
-    # limit) from each server the user has connections on. One SSH session
-    # per (server, protocol) group; unreachable servers degrade gracefully —
-    # the DB fields above are still returned.
-    from collections import defaultdict
-    groups = defaultdict(list)
-    for c in conns:
-        groups[(c.get('server_id', 0), c.get('protocol', 'awg'))].append(c)
-    for (sid, proto), items in groups.items():
+        ssh = None
         try:
-            server, _error = _server_or_404(data, sid)
-            if server is None:
-                continue
             ssh = get_ssh(server)
             ssh.connect()
-            try:
-                manager = get_protocol_manager(ssh, proto)
-                clients = _manager_call(manager, 'get_clients', proto)
-            finally:
-                ssh.disconnect()
-        except Exception as e:
-            logger.warning(f"Could not enrich connections from server {sid}/{proto}: {e}")
-            continue
-        by_id = {cl.get('clientId'): cl for cl in clients}
-        for c in items:
-            cl = by_id.get(c.get('client_id'))
-            if not cl:
-                continue
-            ud = cl.get('userData', {}) or {}
-            # Peer names live in userData.clientName (same place the server
-            # page reads them); fall back to a top-level key just in case.
-            c['peer_name'] = ud.get('clientName') or cl.get('name', '')
-            # Managers store the flag in userData.enabled; fall back to the
-            # top-level key just in case another manager sets it there.
-            enabled = cl.get('enabled', ud.get('enabled', True))
-            c['enabled'] = enabled if enabled is not None else True
-            c['allowed_ips'] = ud.get('allowedIps', '')
-            c['latest_handshake'] = ud.get('latestHandshake', '')
-            c['data_received'] = ud.get('dataReceived', '')
-            c['data_sent'] = ud.get('dataSent', '')
-            c['max_speed'] = ud.get('maxSpeed', 0) or 0
-    return {'connections': conns}
+            awg_protos = [p for p in proto_groups if protocol_base(p) in AWG_PROTOCOLS]
+            awg_manager = None
+            usage_cache = None
+            if awg_protos:
+                awg_manager = get_protocol_manager(ssh, awg_protos[0])
+                prefetch_protos = []
+                seen_containers = set()
+                for proto in awg_protos:
+                    # The prefetch composite only reads awg0.conf; legacy
+                    # instances use wg0.conf and read their table directly.
+                    if protocol_base(proto) == 'awg_legacy':
+                        continue
+                    container = protocol_container_name(proto) or proto
+                    if container in seen_containers:
+                        continue
+                    seen_containers.add(container)
+                    prefetch_protos.append(proto)
+                if prefetch_protos:
+                    try:
+                        awg_manager.prefetch_awg_state(prefetch_protos)
+                    except Exception as e:
+                        logger.warning(
+                            f"Could not prefetch AWG state for server {sid}: {e}")
+                # Usage (handshake/transfer) for the light rows: one composite
+                # `show all` per server instead of one round trip per instance.
+                try:
+                    usage_cache = awg_manager.prefetch_awg_usage(awg_protos)
+                    if usage_cache is None:
+                        # The composite failed internally (SSH/exec/timeout).
+                        # Without this check the rows would keep empty usage
+                        # while live_complete stayed true: a false success.
+                        complete = False
+                except Exception as e:
+                    complete = False
+                    logger.warning(
+                        f"Could not prefetch AWG usage for server {sid}: {e}")
 
+            for proto, items in proto_groups.items():
+                try:
+                    base = protocol_base(proto)
+                    if base in AWG_PROTOCOLS and awg_manager is not None:
+                        basic = awg_manager.get_clients_basic(proto)
+                        basic_by_id = {cl.get('clientId'): cl for cl in basic}
+                        missing = [c.get('client_id') for c in items
+                                   if c.get('client_id') not in basic_by_id]
+                        heavy_by_id = {}
+                        # A non-empty table with a missing linked ID means a
+                        # conf-only/native peer: one heavy fallback for this
+                        # group only. Empty tables (stopped/absent containers)
+                        # never trigger wg show or conn-monitor.
+                        if basic and missing:
+                            try:
+                                heavy = _manager_call(awg_manager, 'get_clients', proto)
+                                heavy_by_id = {cl.get('clientId'): cl for cl in heavy}
+                            except Exception as e:
+                                complete = False
+                                logger.warning(
+                                    f"Could not enrich missing peers on {sid}/{proto}: {e}")
+                        # `show all` was prefetched once per server; the per-peer
+                        # usage is merged into the light row before applying, so
+                        # the key list carries handshake/transfer again.
+                        usage, usage_rc = awg_manager.usage_for(proto, usage_cache)
+                        if usage_rc not in (0, None):
+                            complete = False
+                            logger.warning(
+                                f"AWG usage dump failed for {sid}/{proto} "
+                                f"(exit {usage_rc})")
+                        # A non-zero exit code means the dump is not trustworthy;
+                        # rows keep the empty usage and the UI shows "—".
+                        usable_usage = usage if usage_rc == 0 else None
+                        for c in items:
+                            cid = c.get('client_id')
+                            if cid in basic_by_id:
+                                row = basic_by_id[cid]
+                                show = (usable_usage or {}).get(cid)
+                                if show:
+                                    row = dict(row)
+                                    user_data = dict(row.get('userData') or {})
+                                    user_data.update(show)
+                                    row['userData'] = user_data
+                                apply_fields(c, row, live=bool(show))
+                            elif cid in heavy_by_id:
+                                apply_fields(c, heavy_by_id[cid], live=True)
+                            else:
+                                # Stopped/absent instance or a peer removed since
+                                # the DB snapshot: nothing live to show is not a
+                                # failure, but the usage fields must still exist
+                                # so the UI renders "—" instead of an endless
+                                # skeleton.
+                                c['data_sent'] = ''
+                                c['data_received'] = ''
+                                c['latest_handshake'] = ''
+                    else:
+                        manager = get_protocol_manager(ssh, proto)
+                        clients = _manager_call(manager, 'get_clients', proto)
+                        by_id = {cl.get('clientId'): cl for cl in clients}
+                        for c in items:
+                            cl = by_id.get(c.get('client_id'))
+                            if cl:
+                                apply_fields(c, cl, live=True)
+                            else:
+                                c['data_sent'] = ''
+                                c['data_received'] = ''
+                                c['latest_handshake'] = ''
+                except Exception as e:
+                    complete = False
+                    logger.warning(f"Could not enrich connections from server {sid}/{proto}: {e}")
+                    continue
+        except Exception as e:
+            complete = False
+            logger.warning(f"Could not enrich connections from server {sid}: {e}")
+        finally:
+            if ssh:
+                try:
+                    ssh.disconnect()
+                except Exception:
+                    pass
+    return {'connections': conns, 'live_complete': complete}
 
 # ======================== MY CONNECTIONS API (for user role) ========================
 
@@ -16683,6 +16852,8 @@ def settings_page(request: Request):
         'settings.html',
         settings=data.get('settings', {}),
         servers=data.get('servers', []),
+        # Полные записи остаются для Jinja; браузер получает только белый список.
+        servers_public=public_servers(data.get('servers', [])),
         current_version=CURRENT_VERSION,
         backup_csrf=backup_csrf,
         storage_status=storage_status,

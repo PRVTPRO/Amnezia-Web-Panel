@@ -1972,8 +1972,9 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
     # the registration talked to Cloudflare from, with the request wgcf
     # itself makes to read a device back, headers and TLS 1.2 included, since
     # the API answers a client it does not recognise with a 403. The token
-    # stays in the container: it goes from the file into the request and
-    # nowhere else, and what comes back is deleted once the one field has
+    # stays in the container: it goes from the file into the request, on
+    # curl's stdin and never as the argument of a process, and nowhere else;
+    # what comes back is deleted once the one field has
     # been taken from it. What is kept is kept under the device id it belongs
     # to, so a client id left by an earlier account is never sent for a new
     # one. ``required`` and ``zeros`` say which of the two the device sends.
@@ -1996,7 +1997,9 @@ if [ "__MODE__" != ask ]; then
 fi
 if [ -n "$client" ]; then echo "device=$id"; echo "client_id=$client"; exit 0; fi
 if [ -z "$tok" ] || [ -z "$id" ]; then echo "account.toml has no token or no device id"; exit 0; fi
-status="$(curl -s -m 20 --http1.1 --tlsv1.2 --tls-max 1.2 -o /tmp/.warp-device.json -w '%{http_code}' -H "Authorization: Bearer $tok" -H 'User-Agent: okhttp/3.12.1' -H 'CF-Client-Version: a-6.3-1922' "https://api.cloudflareclient.com/v0a1922/reg/$id" 2>/dev/null)"
+# The token goes to curl on stdin, in a config it reads: as an argument it
+# would be read off the process by anything in the container while it runs.
+status="$(printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -s -m 20 --http1.1 --tlsv1.2 --tls-max 1.2 -o /tmp/.warp-device.json -w '%{http_code}' -K - -H 'User-Agent: okhttp/3.12.1' -H 'CF-Client-Version: a-6.3-1922' "https://api.cloudflareclient.com/v0a1922/reg/$id" 2>/dev/null)"
 client="$(grep -o '"client_id": *"[^"]*"' /tmp/.warp-device.json 2>/dev/null | head -n 1 | cut -d'"' -f4)"
 rm -f /tmp/.warp-device.json
 if [ -z "$client" ]; then echo "Cloudflare told no client id (http ${status:-000})"; exit 0; fi

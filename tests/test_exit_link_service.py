@@ -1,8 +1,14 @@
 import asyncio
 import copy
 import unittest
+from unittest import mock
 
-from exit_link_service import ExitLinkError, ExitLinkService, peer_id_for
+from exit_link_service import (
+    ExitLinkError,
+    ExitLinkService,
+    _transit_mtu_or_fail,
+    peer_id_for,
+)
 from app import backfill_server_uids, find_server_by_uid, protocol_base
 
 AWG_PROTOCOLS = ('awg', 'awg2', 'awg3', 'awg_legacy')
@@ -786,6 +792,58 @@ class UnlinkAndLifecycleTests(unittest.TestCase):
 
     def test_peer_id_format(self):
         self.assertEqual(peer_id_for('abc', 'awg2'), 'abc:awg2')
+
+    # ----- exit DNS vs Smart Route split -----
+
+    def test_dns_via_exit_is_refused_while_smart_route_owns_the_dns(self):
+        h = self.linked()
+        h.data['servers'][1]['protocols']['dns'] = {'installed': True}
+        h.record()['exit_link']['smart_route'] = True
+        with self.assertRaises(ExitLinkError) as ctx:
+            run(h.service.set_dns_via_exit(0, 'awg2', True))
+        self.assertEqual(ctx.exception.code, 'dns_via_exit_conflicts_split')
+        self.assertEqual(ctx.exception.status_code, 409)
+        # Turning it off is always allowed.
+        run(h.service.set_dns_via_exit(0, 'awg2', False))
+        self.assertFalse(h.record()['exit_link']['dns_via_exit'])
+
+    def test_relink_refuses_an_explicit_dns_request_on_a_split_instance(self):
+        h = self.linked()
+        h.data['servers'][1]['protocols']['dns'] = {'installed': True}
+        h.record()['exit_link']['smart_route'] = True
+        with self.assertRaises(ExitLinkError) as ctx:
+            run(h.service.link(0, 'awg2', 'exit-a', dns_via_exit=True))
+        self.assertEqual(ctx.exception.code, 'dns_via_exit_conflicts_split')
+
+    def test_relink_drops_an_inherited_dns_flag_on_a_split_instance(self):
+        h = self.linked()
+        h.data['servers'][1]['protocols']['dns'] = {'installed': True}
+        h.record()['exit_link']['dns_via_exit'] = True
+        h.record()['exit_link']['smart_route'] = True
+        result = run(h.service.relink_entry(0, 'awg2'))
+        self.assertIn('dns_via_exit_disabled_for_smart_route', result['warnings'])
+        self.assertFalse(h.record()['exit_link']['dns_via_exit'])
+
+
+class TransitMtuGateTests(unittest.TestCase):
+    """The link gate must fail instead of substituting a made-up ceiling."""
+
+    UNFEASIBLE = {'feasible': False, 'mtu': None, 'link': 1370,
+                  'link_known': True, 'overhead': 96, 'deficit': 6,
+                  'suggestions': ['lower padding']}
+
+    def test_unfeasible_formula_becomes_an_exit_link_error(self):
+        with mock.patch('exit_link_service.transit_mtu',
+                        return_value=self.UNFEASIBLE):
+            with self.assertRaises(ExitLinkError) as ctx:
+                _transit_mtu_or_fail({})
+        self.assertEqual(ctx.exception.code, 'exit_mtu_unfeasible')
+        self.assertIn('deficit=6', str(ctx.exception))
+
+    def test_feasible_formula_returns_the_mtu(self):
+        with mock.patch('exit_link_service.transit_mtu',
+                        return_value={'feasible': True, 'mtu': 1400}):
+            self.assertEqual(_transit_mtu_or_fail({}), 1400)
 
 
 if __name__ == '__main__':

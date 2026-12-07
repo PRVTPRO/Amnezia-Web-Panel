@@ -286,11 +286,46 @@ for f in "$work_dir"/host/opt/amnezia/xray*/server.json; do
     fi
   else
     # No identity to take the key from, yet the configuration egresses through
-    # the tunnel: scrub every WireGuard key of that configuration rather than
-    # risk archiving a working one.
+    # the tunnel. Only the outbound that carries it, found by its tag, loses
+    # its key: a WireGuard outbound of the operator's own keeps theirs. That
+    # takes a real parse of the file; without one there is no backup, rather
+    # than a scrub of every key in it.
+    if ! command -v python3 >/dev/null 2>&1; then
+      echo "WARP: python3 is needed to take the WARP key out of the backup and is not installed" >&2
+      exit 1
+    fi
     for copy in "$f" "$work_dir/container${{f#"$work_dir/host"}}"; do
       [ -f "$copy" ] || continue
-      scrub_file 's|\\("secretKey"[[:space:]]*:[[:space:]]*"\\)[^"]*\\(".*\\)|\\1'"$warp_throwaway"'\\2|g' "$copy"
+      python3 - "$copy" "$copy.awp-scrub" "$warp_throwaway" <<'PYEOF' || exit 1
+import json
+import os
+import sys
+
+source, sibling, throwaway = sys.argv[1:4]
+try:
+    with open(source, 'r', encoding='utf-8') as handle:
+        config = json.load(handle)
+except (OSError, ValueError) as exc:
+    sys.exit('WARP: cannot read %s to take the key out: %s' % (source, exc))
+scrubbed = False
+for outbound in (config.get('outbounds') if isinstance(config, dict) else None) or []:
+    if not isinstance(outbound, dict) or outbound.get('tag') != 'warp-out':
+        continue
+    settings = outbound.get('settings')
+    if isinstance(settings, dict) and 'secretKey' in settings:
+        settings['secretKey'] = throwaway
+        scrubbed = True
+if not scrubbed:
+    sys.exit(0)
+with open(sibling, 'w', encoding='utf-8') as handle:
+    json.dump(config, handle, indent=2)
+    handle.write(chr(10))
+# through the sibling and back, so owner and mode of the original survive
+with open(sibling, 'rb') as fresh, open(source, 'r+b') as original:
+    original.write(fresh.read())
+    original.truncate()
+os.remove(sibling)
+PYEOF
     done
   fi
 done

@@ -1,9 +1,11 @@
+import ipaddress
 import json
 import re
 import unittest
+from unittest import mock
 
 import managers.awg_manager as awg_module
-from managers.awg_manager import AWG_QUICK_FORCE_USERSPACE_PATCH, AWGManager
+from managers.awg_manager import AWG_QUICK_FORCE_USERSPACE_PATCH, AWGManager, MTUBudgetError
 from managers.exit_manager import EXIT_DEFAULTS, ExitManager
 
 CONF = ExitManager.CONFIG_PATH
@@ -145,6 +147,42 @@ class FakeSSH:
 
 def installed_ssh():
     return FakeSSH({CONF: TRANSIT_CONF, TABLE: json.dumps(PEERS_TABLE), PUB: 'EXITPUB\n'}, installed=True)
+
+
+class TransitMtuGuardTests(unittest.TestCase):
+    """`_transit_config` must never write ``MTU = None``."""
+
+    UNFEASIBLE = {'feasible': False, 'mtu': None, 'link': 1370,
+                  'link_known': True, 'overhead': 96, 'deficit': 6,
+                  'suggestions': ['lower padding']}
+
+    def test_install_refuses_before_any_side_effect(self):
+        ssh = FakeSSH()
+        with mock.patch('managers.exit_manager.transit_mtu',
+                        return_value=self.UNFEASIBLE):
+            with self.assertRaises(MTUBudgetError):
+                ExitManager(ssh).install_protocol(
+                    'exit', port='55520', obfuscation=True, awg3=False)
+        self.assertEqual(ssh.commands, [])
+        self.assertEqual(ssh.uploads, {})
+        self.assertEqual(ssh.sudo_uploads, {})
+
+    def test_render_refuses_an_unfeasible_budget(self):
+        manager = ExitManager(None)
+        with mock.patch('managers.exit_manager.transit_mtu',
+                        return_value=self.UNFEASIBLE):
+            with self.assertRaises(MTUBudgetError):
+                manager._transit_config(
+                    55520, ipaddress.ip_network('10.9.0.0/24'),
+                    {'transport_packet_junk_size': '50'})
+
+    def test_render_writes_a_concrete_mtu(self):
+        manager = ExitManager(None)
+        conf = manager._transit_config(
+            55520, ipaddress.ip_network('10.9.0.0/24'),
+            {'transport_packet_junk_size': '50'})
+        self.assertNotIn('MTU = None', conf)
+        self.assertRegex(conf, r'(?m)^MTU = \d+$')
 
 
 class ExitInstallTests(unittest.TestCase):
