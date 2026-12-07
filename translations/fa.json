@@ -1932,6 +1932,7 @@
   "worker_mode_label": "حالت راه‌اندازی Worker",
   "worker_install_mode": "نصب از طریق SSH",
   "worker_connect_mode": "اتصال به Worker موجود",
+  "saved": "ذخیره شد",
   "user_conns_live_updating": "به‌روزرسانی وضعیت زنده…",
   "user_conns_live_failed": "وضعیت زنده به‌روزرسانی نشد. داده‌های ذخیره‌شده نمایش داده می‌شوند.",
   "user_conns_state_unknown": "وضعیت در حال بررسی است",

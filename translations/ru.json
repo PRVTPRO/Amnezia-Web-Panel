@@ -1932,6 +1932,7 @@
   "worker_mode_label": "Режим настройки Worker",
   "worker_install_mode": "Установка по SSH",
   "worker_connect_mode": "Подключение к существующему",
+  "saved": "Сохранено",
   "user_conns_live_updating": "Обновление live-статуса…",
   "user_conns_live_failed": "Не удалось обновить live-статус. Показаны сохранённые данные.",
   "user_conns_state_unknown": "Состояние уточняется",

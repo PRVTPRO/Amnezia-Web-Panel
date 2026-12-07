@@ -1932,6 +1932,7 @@
   "worker_mode_label": "Worker setup mode",
   "worker_install_mode": "Install via SSH",
   "worker_connect_mode": "Connect existing",
+  "saved": "Saved",
   "user_conns_live_updating": "Updating live status…",
   "user_conns_live_failed": "Live status could not be updated. Saved data is shown.",
   "user_conns_state_unknown": "State is being checked",
