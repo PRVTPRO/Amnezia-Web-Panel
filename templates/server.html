@@ -4811,8 +4811,10 @@
     // status endpoint answers "installed" only under that flag, so the
     // skeleton is for a server that will keep the card. On any other it was a
     // phantom: the card stood in the grid for as long as the probe took,
-    // and left it when the answer came.
-    const SMARTROUTE_RECORDED = {{ 'true' if (server.get('smartroute') or {}).get('installed') else 'false' }};
+    // and left it when the answer came. A record that is not a dict -- a bare
+    // true in a file someone edited by hand -- is no record, not an error.
+    {% set smartroute_record = server.get('smartroute') or {} %}
+    const SMARTROUTE_RECORDED = {{ 'true' if smartroute_record is mapping and smartroute_record.get('installed') else 'false' }};
     // Last /check protocols payload: lets the exit-node marks be repainted after
     // a Smart Route action without running a second (SSH-heavy) check.
     let lastProtocolsInfo = {};
@@ -4823,8 +4825,10 @@
     let rknBlockLoadId = 0, rknBlockBusy = false;
     // Server-level WARP app state (GET /api/servers/{id}/warp/status).
     // data.json keeps only the installed projection; everything else is a
-    // job-poll over the status endpoint.
-    let warpStatus = {installed: {{ (server.get('warp') or {}).get('installed', False) | tojson }}};
+    // job-poll over the status endpoint. A record of the same damaged kind
+    // is no record here either.
+    {% set warp_record = server.get('warp') if server.get('warp') is mapping else {} %}
+    let warpStatus = {installed: {{ warp_record.get('installed', False) | tojson }}};
     let warpLoadId = 0, warpBusy = false, warpStatusAt = 0, warpTosPending = null;
     const WARP_STATUS_TTL = 5000;
 
