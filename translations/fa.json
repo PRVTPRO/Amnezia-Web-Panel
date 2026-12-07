@@ -1934,5 +1934,6 @@
   "worker_connect_mode": "اتصال به Worker موجود",
   "peer_queue_error_uncertain": "نتیجه مشخص نیست — ممکن است عملیات اعمال شده باشد. بعداً دوباره تلاش کنید.",
   "peer_queue_state_uncertain": "نامشخص",
-  "owner_change_cancelled": "اتصال تغییر نام داد؛ مالک تغییر نکرد."
+  "owner_change_cancelled": "اتصال تغییر نام داد؛ مالک تغییر نکرد.",
+  "dns_via_exit_disabled_for_smart_route": "مسیریابی Smart Route مالک DNS کلاینت است؛ DNS از طریق خروجی خاموش شد."
 }

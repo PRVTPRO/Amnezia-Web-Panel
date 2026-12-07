@@ -1934,5 +1934,6 @@
   "worker_connect_mode": "Connexion à un Worker existant",
   "peer_queue_error_uncertain": "Résultat inconnu — l'opération a peut-être été appliquée. Réessayez plus tard.",
   "peer_queue_state_uncertain": "Incertain",
-  "owner_change_cancelled": "Connexion renommée ; le propriétaire n'a pas été modifié."
+  "owner_change_cancelled": "Connexion renommée ; le propriétaire n'a pas été modifié.",
+  "dns_via_exit_disabled_for_smart_route": "Le split Smart Route gère le DNS des clients ; le DNS via la sortie a été désactivé."
 }

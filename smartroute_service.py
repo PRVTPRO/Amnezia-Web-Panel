@@ -463,9 +463,15 @@ class SmartRouteService:
         data = self.load_data()
         server = self._server(data, server_id)
         sm = server.get('smartroute') or {}
-        smartr = await self._smartr(server)
-        host = await asyncio.to_thread(smartr.host_status)
-        host['installed'] = host['installed'] and sm.get('installed', host['installed'])
+        # Cheap path: without the data.json flag the top-level answer is
+        # already "not installed", and the UI never reads `host` in that state.
+        # Avoid constructing the manager and its SSH probe entirely.
+        if sm.get('installed'):
+            smartr = await self._smartr(server)
+            host = await asyncio.to_thread(smartr.host_status)
+            host['installed'] = host['installed'] and sm.get('installed', host['installed'])
+        else:
+            host = {}
         return {
             'status': 'success',
             'installed': bool(sm.get('installed')) and host['installed'],

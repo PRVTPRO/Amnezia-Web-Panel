@@ -205,7 +205,8 @@ class ExitNodeUiWiringTests(unittest.TestCase):
     def test_translations_carry_every_ui_key_in_all_languages(self):
         keys = set(re.findall(r"_\('(exit_[a-z0-9_]+)'\)", self.page))
         keys |= set(re.findall(r"\{\{ _\('(exit_[a-z0-9_]+)'\) \}\}", self.page))
-        keys |= {'exit_dns_disabled_no_dns'}   # rendered through _(w) from the API warnings
+        keys |= {'exit_dns_disabled_no_dns',
+                 'dns_via_exit_disabled_for_smart_route'}  # rendered through _(w) from the API warnings
         self.assertGreater(len(keys), 20)
         for lang in ('en', 'ru', 'fr', 'fa', 'zh'):
             data = json.loads(read('translations', f'{lang}.json'))

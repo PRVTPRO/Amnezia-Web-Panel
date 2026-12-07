@@ -1934,5 +1934,6 @@
   "worker_connect_mode": "Подключение к существующему",
   "peer_queue_error_uncertain": "Исход операции неизвестен — возможно, она была применена. Повторите позже.",
   "peer_queue_state_uncertain": "Неизвестно",
-  "owner_change_cancelled": "Соединение переименовано, владелец не изменён."
+  "owner_change_cancelled": "Соединение переименовано, владелец не изменён.",
+  "dns_via_exit_disabled_for_smart_route": "Split Smart Route управляет DNS клиентов; DNS через выход выключен."
 }
