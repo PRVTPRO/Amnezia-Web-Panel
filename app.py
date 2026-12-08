@@ -10691,7 +10691,9 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
             proto_record['email'] = result.get('email')
             proto_record['site_url'] = result.get('site_url')
         if install_base == 'exit':
-            # req.port may be empty: the manager applied the default
+            # req.port is canonical here: the request model rejects anything
+            # that is not an integer in 1..65535, so the manager's own default
+            # is only reachable by a direct manager call, not through the API.
             proto_record['port'] = result.get('port') or req.port
             proto_record['subnet'] = result.get('subnet')
             proto_record['public_key'] = result.get('public_key')

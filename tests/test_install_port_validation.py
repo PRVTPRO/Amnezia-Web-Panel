@@ -130,5 +130,45 @@ class InstallRequestModelTests(unittest.TestCase):
         self.assertEqual(InstallProtocolRequest().port, '55424')
 
 
+class ValidationHandlerTests(unittest.TestCase):
+    @staticmethod
+    def request(path):
+        from starlette.requests import Request
+        return Request({'type': 'http', 'method': 'POST', 'path': path,
+                        'headers': [], 'query_string': b'',
+                        'server': ('example.com', 443), 'client': ('192.0.2.10', 1),
+                        'scheme': 'https', 'root_path': ''})
+
+    @staticmethod
+    def error(loc):
+        from fastapi.exceptions import RequestValidationError
+        return RequestValidationError([{
+            'type': 'value_error', 'loc': loc, 'msg': 'invalid',
+            'input': '55424; id',
+        }])
+
+    def test_install_port_maps_to_the_stable_400_contract(self):
+        import asyncio
+        from app import request_validation_error_handler
+        response = asyncio.run(request_validation_error_handler(
+            self.request('/api/servers/0/install'), self.error(('body', 'port'))))
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            json.loads(response.body),
+            {'error': 'Port must be an integer from 1 to 65535',
+             'code': 'install_port_invalid', 'field': 'port'})
+        self.assertNotIn('55424; id', response.body.decode())
+
+    def test_other_field_or_path_keeps_the_default_answer(self):
+        import asyncio
+        from app import request_validation_error_handler
+        other_field = asyncio.run(request_validation_error_handler(
+            self.request('/api/servers/0/install'), self.error(('body', 'protocol'))))
+        other_path = asyncio.run(request_validation_error_handler(
+            self.request('/api/servers/0/check'), self.error(('body', 'port'))))
+        self.assertEqual(other_field.status_code, 422)
+        self.assertEqual(other_path.status_code, 422)
+
+
 if __name__ == '__main__':
     unittest.main()
