@@ -320,8 +320,10 @@ async def api_auth_status_middleware(request, call_next):
 # The check lives in one middleware instead of a rule every new endpoint has
 # to remember - any future mutating route is denied to support by default.
 # The handful of POST routes that only read state are allowlisted explicitly.
+# POST /api/servers/{id}/check is NOT one of them: it rewrites the saved
+# protocol records and can drop them (save_data), so support must not run it.
 SUPPORT_READ_POST = re.compile(
-    r'^/api/servers/[^/]+/(?:stats|check|exit/peers|backups'
+    r'^/api/servers/[^/]+/(?:stats|exit/peers|backups'
     r'|wgeasy/preview|nginx/site|connections/config|awg/settings'
     r'|exit-link/(?:status|check-egress))$'
     r'|^/api/awg/i1/preview$'
@@ -332,9 +334,9 @@ SUPPORT_READ_POST = re.compile(
 async def support_read_only_middleware(request, call_next):
     """Refuse every support write before the handler runs.
 
-    GET/HEAD stay open (the panel has no state-changing GETs), the allowlisted
-    POSTs are read-only probes, everything else fails closed. Auth, public
-    sharing and self-service keep their own contracts.
+    GET/HEAD stay open, the allowlisted POSTs are read-only probes,
+    everything else fails closed. Auth, public sharing and self-service keep
+    their own contracts.
     """
     path = request.url.path
     if (request.method not in ('GET', 'HEAD', 'OPTIONS')

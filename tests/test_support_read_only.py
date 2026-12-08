@@ -36,7 +36,6 @@ class SupportReadOnlyMiddlewareTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_support_reads_and_read_only_posts_pass(self):
         for path, method in (('/api/servers', 'GET'),
-                             ('/api/servers/0/check', 'POST'),
                              ('/api/servers/0/stats', 'POST'),
                              ('/api/servers/0/backups', 'POST'),
                              ('/api/awg/i1/preview', 'POST'),
@@ -45,6 +44,31 @@ class SupportReadOnlyMiddlewareTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     await self.run_middleware(path, method, 'support'),
                     {'passed': True})
+
+    async def test_check_is_not_allowlisted_because_it_writes(self):
+        # /check rewrites saved protocol records and can drop them (save_data),
+        # so support must not reach it even though it is a POST "probe".
+        self.assertFalse(panel.SUPPORT_READ_POST.match('/api/servers/0/check'))
+        response = await self.run_middleware('/api/servers/0/check', 'POST', 'support')
+        self.assertEqual(response.status_code, 403)
+
+    def test_allowlist_is_the_reviewed_set(self):
+        allowed = (
+            '/api/servers/0/stats', '/api/servers/0/exit/peers',
+            '/api/servers/0/backups', '/api/servers/0/wgeasy/preview',
+            '/api/servers/0/nginx/site', '/api/servers/0/connections/config',
+            '/api/servers/0/awg/settings', '/api/servers/0/exit-link/status',
+            '/api/servers/0/exit-link/check-egress',
+            '/api/awg/i1/preview', '/api/settings/cheburcheck/token_check',
+        )
+        for path in allowed:
+            with self.subTest(allowed=path):
+                self.assertTrue(panel.SUPPORT_READ_POST.match(path))
+        for path in ('/api/servers/0/check', '/api/servers/0/reboot',
+                     '/api/servers/0/install', '/api/servers/0/backups/create',
+                     '/api/servers/0/nginx/site/save', '/api/settings/save'):
+            with self.subTest(refused=path):
+                self.assertFalse(panel.SUPPORT_READ_POST.match(path))
 
     async def test_support_keeps_public_and_self_service_paths(self):
         for path in ('/api/auth/login', '/api/share/token/auth',
