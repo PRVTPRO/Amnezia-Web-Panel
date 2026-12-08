@@ -181,6 +181,8 @@ class AdguardManager:
         expose_dot=False,
         expose_doh=False,
     ):
+        from managers.port_validation import validate_port
+        dns_port = validate_port(self.DEFAULT_DNS_PORT if dns_port is None else dns_port)
         if not self.check_docker_installed():
             return {'status': 'error', 'message': 'Docker not installed'}
         if mode not in ('replace', 'sidebyside'):

@@ -160,10 +160,10 @@ backend placeholder
     # ===================== INSTALL / REMOVE =====================
 
     def install_protocol(self, protocol_type='haproxy', port=None):
+        from managers.port_validation import validate_port
+        port = validate_port(self.DEFAULT_PORT if port is None else port)
         if not self.check_docker_installed():
             return {'status': 'error', 'message': 'Docker not installed'}
-
-        port = int(port or self.DEFAULT_PORT)
 
         self.ssh.run_sudo_command(f"docker pull {self.IMAGE_NAME}", timeout=180)
 
