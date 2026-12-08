@@ -4,6 +4,7 @@ Fail-first on v1.8.20: the manager builders below accepted shell
 metacharacters and interpolated them into ``docker run`` / ``bash -c``.
 """
 import ipaddress
+import json
 import shlex
 import unittest
 from unittest import mock
