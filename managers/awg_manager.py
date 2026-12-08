@@ -3219,6 +3219,10 @@ done
         """
         if port is None:
             port = AWG_DEFAULTS['port']
+        # Reject anything but 1..65535 before it can reach Docker or a shell:
+        # this port is interpolated into `docker run -p` and the start script.
+        from managers.port_validation import canonical_port
+        port = canonical_port(port)
 
         base_proto = self._base_protocol(protocol_type)
         if awg_params is None:
@@ -3526,6 +3530,8 @@ done
         container_name = self._container_name(protocol_type)
         wg_bin = self._wg_binary(protocol_type)
         config_path = self._config_path(protocol_type)
+        from managers.port_validation import canonical_port
+        port = canonical_port(port)
 
         subnet_ip = self._get_subnet_ip(protocol_type)
         subnet_cidr = self._get_subnet_cidr(protocol_type)
@@ -3638,7 +3644,7 @@ H4 = {awg_params['transport_packet_magic_header']}
 """
 
         out, err, code = self.ssh.run_sudo_command(
-            f"docker exec -i {container_name} bash -c '{config_script}'"
+            f"docker exec -i {container_name} bash -c {shlex.quote(config_script)}"
         )
         if code != 0:
             raise RuntimeError(f"Failed to configure container: {err}")
@@ -3714,13 +3720,16 @@ H4 = {awg_params['transport_packet_magic_header']}
             '--sysctl="net.ipv6.conf.default.disable_ipv6=0" \\\n'
             if ipv6_enabled else ''
         )
+        from managers.port_validation import validate_port
+        port = validate_port(port)
         bind = f'{host_ip}:' if host_ip else ''
+        mapping = f'{bind}{port}:{port}/udp'
         return f"""docker run -d \
 --restart always \
 --privileged \
 --cap-add=NET_ADMIN \
 --cap-add=SYS_MODULE \
--p {bind}{port}:{port}/udp \
+-p {shlex.quote(mapping)} \
 -v /lib/modules:/lib/modules \
 --sysctl="net.ipv4.conf.all.src_valid_mark=1" \
 {ipv6_sysctls} --name {container_name} \

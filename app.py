@@ -41,7 +41,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.sessions import SessionMiddleware
-from pydantic import BaseModel, Field, StrictBool, constr, conint
+from pydantic import BaseModel, Field, StrictBool, constr, conint, field_validator
 from typing import Optional, List, Dict, Any
 import uvicorn
 import httpx
@@ -132,6 +132,7 @@ from mail_service import (
     merge_mail_settings,
 )
 from protocol_names import protocol_display_name, server_protocol_names
+from managers.port_validation import InvalidPortError, canonical_port
 import config_naming
 from pwa import build_manifest
 from captcha_challenges import captcha_challenges
@@ -222,6 +223,13 @@ def _scrub_validation_errors(errors):
 @app.exception_handler(RequestValidationError)
 async def request_validation_error_handler(request: Request,
                                            exc: RequestValidationError):
+    if (re.fullmatch(r'/api/servers/[^/]+/install', request.url.path)
+            and any(tuple(error.get('loc') or ())[-2:] == ('body', 'port')
+                    for error in exc.errors())):
+        return JSONResponse(
+            {'error': 'Port must be an integer from 1 to 65535',
+             'code': 'install_port_invalid', 'field': 'port'},
+            status_code=400)
     if _IPV6_BAD_BODY_PATH.match(request.url.path):
         return JSONResponse({'error': 'bad_request', 'code': 'bad_request'},
                             status_code=400)
@@ -3863,6 +3871,12 @@ class InstallProtocolRequest(BaseModel):
     protocol: str = 'awg'
     port: str = '55424'
     install_another: Optional[bool] = False
+
+    @field_validator('port', mode='before')
+    @classmethod
+    def _validate_port(cls, value):
+        """Only 1..65535; the raw value never reaches a manager or a shell."""
+        return canonical_port(value)
     tls_emulation: Optional[bool] = None
     tls_domain: Optional[str] = None
     max_connections: Optional[int] = None
@@ -10438,7 +10452,7 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
         # SOCKS5 проверяет оба листенера: SOCKS5 и, если включён, HTTP.
         transport = INSTALL_PORT_TRANSPORT.get(install_base)
         ports_to_check = []
-        if transport and req.port and str(req.port).isdigit():
+        if transport and req.port:
             ports_to_check.append((str(req.port), transport))
         if install_base == 'socks5' and socks_http_enabled and socks_http_port:
             ports_to_check.append((str(socks_http_port), 'tcp'))
@@ -10744,6 +10758,15 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
         op_finish(op, 'success', {'protocol': install_protocol,
                                   'display_name': proto_record['display_name']})
         return result
+    except InvalidPortError as e:
+        logger.warning("Invalid install port: %s", e)
+        if op is not None:
+            op_log(op, 'error', f'invalid port: {e}')
+            op_finish(op, 'failed', error={'code': 'install_port_invalid',
+                                           'message': str(e)})
+        return JSONResponse(
+            {'error': str(e), 'code': 'install_port_invalid', 'field': 'port'},
+            status_code=400)
     except XrayConfigRejected as e:
         # The core refused the configuration this install produced, so the
         # instance was never started: that is not an internal fault.
