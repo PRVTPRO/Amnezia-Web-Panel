@@ -328,8 +328,8 @@ async def api_auth_status_middleware(request, call_next):
 # POST /api/servers/{id}/check is NOT one of them: it rewrites the saved
 # protocol records and can drop them (save_data), so support must not run it.
 SUPPORT_READ_POST = re.compile(
-    r'^/api/servers/[^/]+/(?:stats|exit/peers|backups'
-    r'|wgeasy/preview|nginx/site|connections/config|awg/settings'
+    r'^/api/servers/[^/]+/(?:stats|exit/peers'
+    r'|nginx/site|connections/config|awg/settings'
     r'|exit-link/(?:status|check-egress))$'
     r'|^/api/awg/i1/preview$'
     r'|^/api/settings/cheburcheck/token_check$')

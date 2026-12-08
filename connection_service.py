@@ -248,7 +248,8 @@ class ConnectionService:
         self._check_rate_limit(user_id, source, settings)
         self._record_rate_event(user_id, source)
         self._validate_channel(settings, source)
-        self._get_eligible_user(data, user_id)
+        user = self._get_eligible_user(data, user_id)
+        self._reject_read_only_role(user)
         conn = self._get_connection(data, user_id, connection_id)
         server_id = conn.get('server_id')
         protocol = conn.get('protocol')
@@ -262,7 +263,8 @@ class ConnectionService:
                 data = self.load_data()
                 settings = self._settings(data)
                 self._validate_channel(settings, source)
-                self._get_eligible_user(data, user_id)
+                user = self._get_eligible_user(data, user_id)
+                self._reject_read_only_role(user)
                 conn = self._get_connection(data, user_id, connection_id)
                 if conn.get('created_by') != 'self_service':
                     raise SelfServiceError('Only self-service connections can be deleted',
@@ -326,6 +328,17 @@ class ConnectionService:
             raise SelfServiceError('User quota is exhausted', status_code=403, forbidden=True)
         return user
 
+    @staticmethod
+    def _reject_read_only_role(user):
+        """Support is a read-only panel role: no self-service mutations.
+
+        Enforced in the service, not only in the HTTP middleware, because the
+        same create/delete path is reachable from the Telegram bot.
+        """
+        if (user or {}).get('role') == 'support':
+            raise SelfServiceError('Support is read-only', status_code=403,
+                                   forbidden=True)
+
     def _effective_max_connections(self, user, settings):
         try:
             user_limit = max(0, min(100, int(user.get('max_connections') or 0)))
@@ -338,6 +351,7 @@ class ConnectionService:
     def _validate_create_request(self, data, settings, user_id, server_id, protocol, name, source):
         self._validate_channel(settings, source)
         user = self._get_eligible_user(data, user_id)
+        self._reject_read_only_role(user)
         user_connections = self._user_connections(data, user_id)
         max_connections = self._effective_max_connections(user, settings)
         if len(user_connections) >= max_connections:

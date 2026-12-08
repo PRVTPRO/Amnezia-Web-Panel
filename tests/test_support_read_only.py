@@ -37,7 +37,6 @@ class SupportReadOnlyMiddlewareTests(unittest.IsolatedAsyncioTestCase):
     async def test_support_reads_and_read_only_posts_pass(self):
         for path, method in (('/api/servers', 'GET'),
                              ('/api/servers/0/stats', 'POST'),
-                             ('/api/servers/0/backups', 'POST'),
                              ('/api/awg/i1/preview', 'POST'),
                              ('/api/settings/cheburcheck/token_check', 'POST')):
             with self.subTest(path=path):
@@ -55,7 +54,6 @@ class SupportReadOnlyMiddlewareTests(unittest.IsolatedAsyncioTestCase):
     def test_allowlist_is_the_reviewed_set(self):
         allowed = (
             '/api/servers/0/stats', '/api/servers/0/exit/peers',
-            '/api/servers/0/backups', '/api/servers/0/wgeasy/preview',
             '/api/servers/0/nginx/site', '/api/servers/0/connections/config',
             '/api/servers/0/awg/settings', '/api/servers/0/exit-link/status',
             '/api/servers/0/exit-link/check-egress',
@@ -65,10 +63,18 @@ class SupportReadOnlyMiddlewareTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(allowed=path):
                 self.assertTrue(panel.SUPPORT_READ_POST.match(path))
         for path in ('/api/servers/0/check', '/api/servers/0/reboot',
-                     '/api/servers/0/install', '/api/servers/0/backups/create',
+                     '/api/servers/0/install', '/api/servers/0/backups',
+                     '/api/servers/0/backups/create',
+                     '/api/servers/0/wgeasy/preview',
                      '/api/servers/0/nginx/site/save', '/api/settings/save'):
             with self.subTest(refused=path):
                 self.assertFalse(panel.SUPPORT_READ_POST.match(path))
+
+    def test_allowlist_stays_exact_for_sibling_paths(self):
+        # A prefix match would let /settings/save inherit /settings.
+        self.assertFalse(panel.SUPPORT_READ_POST.match('/api/servers/0/awg/settings/save'))
+        self.assertFalse(panel.SUPPORT_READ_POST.match('/api/servers/0/connections/config/save'))
+        self.assertFalse(panel.SUPPORT_READ_POST.match('/api/servers/0/exit-link/failover/check'))
 
     async def test_support_keeps_public_and_self_service_paths(self):
         for path in ('/api/auth/login', '/api/share/token/auth',
@@ -102,6 +108,17 @@ class ActorCacheTests(unittest.TestCase):
         self.assertEqual(second, resolved[1])
         current.assert_called_once()
         resolve.assert_called_once()
+
+
+class SelfServiceRoleTests(unittest.TestCase):
+    def test_support_cannot_mutate_self_service(self):
+        from connection_service import ConnectionService, SelfServiceError
+        with self.assertRaises(SelfServiceError) as raised:
+            ConnectionService._reject_read_only_role({'role': 'support'})
+        self.assertEqual(getattr(raised.exception, 'status_code', None), 403)
+        for role in ('user', 'admin', None):
+            with self.subTest(role=role):
+                ConnectionService._reject_read_only_role({'role': role})
 
 
 if __name__ == '__main__':
