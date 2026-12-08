@@ -263,6 +263,11 @@ async def noindex_middleware(request, call_next):
     """
     response = await call_next(request)
     response.headers['X-Robots-Tag'] = 'noindex, nofollow'
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'no-referrer')
+    if request.url.scheme == 'https':
+        response.headers.setdefault(
+            'Strict-Transport-Security', 'max-age=31536000')
     return response
 
 
@@ -471,7 +476,8 @@ async def panel_access_middleware(request, call_next):
 
 # Sessions must wrap every other middleware: the auth middleware above
 # reads request.session, so SessionMiddleware has to sit outside it.
-app.add_middleware(SessionMiddleware, secret_key=os.environ.get('SECRET_KEY', secrets.token_hex(32)))
+app.add_middleware(SessionMiddleware, secret_key=os.environ.get('SECRET_KEY', secrets.token_hex(32)),
+                   max_age=12 * 60 * 60, same_site='lax')
 # Публичный порт держит panel_front.py - это релей байтов, он ничего не
 # сжимает. Без gzip страница сервера уходит по проводу как есть: HTML
 # /server/N ~800 КБ (вместе со словарём локали), CodeMirror 170 КБ, CSS 90 КБ.
@@ -3250,11 +3256,14 @@ def _resolve_api_token(data: dict, raw_token: str):
     """Match a raw bearer token against stored hashes. Returns the user record
     that owns the token, or None if the token is unknown / its owner is gone /
     its owner is no longer admin-or-support."""
+    # Local import: this function is also executed in isolation by AST tests.
+    import secrets
     if not raw_token:
         return None
     token_hash = _hash_api_token(raw_token)
     entry = next(
-        (t for t in data.get('api_tokens', []) if t.get('token_hash') == token_hash),
+        (t for t in data.get('api_tokens', [])
+         if secrets.compare_digest(str(t.get('token_hash') or ''), token_hash)),
         None,
     )
     if not entry:
@@ -5852,6 +5861,9 @@ def api_login(request: Request, req: LoginRequest):
                 return JSONResponse({'error': _t('invalid_login', lang)}, status_code=401)
             if not u.get('enabled', True):
                 return JSONResponse({'error': _t('account_disabled', lang)}, status_code=403)
+            # A fresh session on every login: a cookie planted before the
+            # login must not survive it (session fixation).
+            request.session.clear()
             request.session['user_id'] = u['id']
             return {'status': 'success', 'role': u['role']}
     lang = request.cookies.get('lang', 'ru')
@@ -6724,7 +6736,7 @@ async def api_delete_server(request: Request, server_id: int, server_uid: Option
     tombstones, but only after each peer is verified stopped or absent on the
     live server. Rows are never dropped without that explicit evidence.
     """
-    authorized = _check_admin(request)
+    authorized = _require_admin_strict(request)
     if not authorized:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     selected, error = _server_identity(server_id, server_uid)
@@ -6896,7 +6908,7 @@ async def api_delete_server(request: Request, server_id: int, server_uid: Option
 
 @app.post('/api/servers/{server_id}/reboot', tags=["Servers"])
 def api_reboot_server(request: Request, server_id: int):
-    if not _check_admin(request):
+    if not _require_admin_strict(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -6922,7 +6934,7 @@ def api_reboot_server(request: Request, server_id: int):
 @app.post('/api/servers/{server_id}/clear', tags=["Servers"])
 @serialize_peer_lifecycle
 async def api_clear_server(request: Request, server_id: int, server_uid: Optional[str] = None):
-    if not _check_admin(request):
+    if not _require_admin_strict(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     data = load_data()
     if not 0 <= server_id < len(data['servers']):
@@ -13044,7 +13056,7 @@ def api_ipv6_operation(request: Request, server_id: int, op_id: str):
 @serialize_peer_lifecycle
 async def api_uninstall_protocol(request: Request, server_id: int, req: ProtocolRequest,
                                  archive_blocking: bool = False):
-    if not _check_admin(request):
+    if not _require_admin_strict(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -16690,6 +16702,7 @@ def api_share_config(token: str, connection_id: str, request: Request):
     if not conn:
         return JSONResponse({'error': 'Not found'}, status_code=404)
         
+    ssh = None
     try:
         sid = conn['server_id']
         server, error = _server_or_404(data, sid)
@@ -16703,12 +16716,18 @@ def api_share_config(token: str, connection_id: str, request: Request):
         # Use appropriate manager for the protocol
         manager = get_protocol_manager(ssh, conn['protocol'])
         config = _manager_call(manager, 'get_client_config', conn['protocol'], conn['client_id'], pub_host, port, public_port=pub_port, **xray_fp_kwargs(server, conn['protocol']))
-        ssh.disconnect()
         return {'config': config, **config_payloads(
             config, server, conn['protocol'], client_name=conn.get('name', ''))}
-    except Exception as e:
+    except Exception:
+        # Never echo the exception: it may carry SSH details or host paths.
         logger.exception("Error getting shared config")
-        return JSONResponse({'error': str(e)}, status_code=500)
+        return JSONResponse({'error': 'Internal server error'}, status_code=500)
+    finally:
+        if ssh is not None:
+            try:
+                ssh.disconnect()
+            except Exception:
+                pass
 
 
 @app.post('/api/my/connections/{connection_id}/config', tags=["Self-service"])
@@ -17616,7 +17635,7 @@ async def api_warp_disconnect(request: Request):
 
 @app.post('/api/settings/save', tags=["Settings"])
 async def save_settings(request: Request, payload: SaveSettingsRequest):
-    if not _check_admin(request):
+    if not _require_admin_strict(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     async with DATA_LOCK:
         return await _save_settings(request, payload)
@@ -17998,7 +18017,7 @@ async def api_create_token(request: Request, req: CreateApiTokenRequest):
     stored, so a leaked data.json file alone cannot be used to authenticate.
     Save the value at creation time; if it's lost the token must be recreated.
     """
-    cur = _check_admin(request)
+    cur = _require_admin_strict(request)
     if not cur:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     name = (req.name or '').strip()
@@ -18040,7 +18059,7 @@ async def api_create_token(request: Request, req: CreateApiTokenRequest):
 async def api_revoke_token(request: Request, token_id: str):
     """Permanently revoke a token. The associated bearer value can never be
     used again, even if the same name is reissued — every token has its own hash."""
-    if not _check_admin(request):
+    if not _require_admin_strict(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     async with DATA_LOCK:
         data = load_data()

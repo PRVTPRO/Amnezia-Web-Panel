@@ -342,7 +342,7 @@ for c in {containers_words}; do
 done
 archive="$backup_dir/${{safe_proto}}-${{timestamp}}.tar.gz"
 tar -C "$work_dir" -czf "$archive" .
-chmod 0644 "$archive"
+chmod 0600 "$archive"
 printf '%s\n' "$archive"
 """.strip()
 
@@ -414,7 +414,7 @@ printf '%s\n' "$archive"
         # only `<a>`, so the copy out of the root-owned backup directory would
         # fail with "Permission denied" on every non-root server.
         _, err, code = self.ssh.run_sudo_command(
-            f"sh -c {shlex.quote(f'test -f {quoted_remote} && cp {quoted_remote} {quoted_tmp} && chmod 0644 {quoted_tmp}')}"
+            f"sh -c {shlex.quote(f'test -f {quoted_remote} && cp {quoted_remote} {quoted_tmp} && chmod 0600 {quoted_tmp}')}"
         )
         if code != 0:
             return None, err or 'Backup not found'
@@ -468,7 +468,7 @@ printf '%s\n' "$archive"
         backup_dir_q = shlex.quote(backup_dir)
         inner = (
             f'mkdir -p {backup_dir_q} && '
-            f'mv {tmp_q} {dest_q} && chmod 0644 {dest_q}'
+            f'mv {tmp_q} {dest_q} && chmod 0600 {dest_q}'
         )
         out, err, code = self.ssh.run_sudo_command(f'bash -c {shlex.quote(inner)}')
         if code != 0:
