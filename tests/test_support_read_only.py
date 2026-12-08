@@ -1,0 +1,84 @@
+"""Support is read-only: the middleware refuses writes, reads stay open."""
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+from urllib.parse import urlparse
+
+import app as panel
+
+
+class FakeRequest:
+    def __init__(self, path, method='POST'):
+        self.url = urlparse('https://example.com' + path)
+        self.method = method
+        self.headers = {}
+
+
+async def call_next(_request):
+    return {'passed': True}
+
+
+class SupportReadOnlyMiddlewareTests(unittest.IsolatedAsyncioTestCase):
+    async def run_middleware(self, path, method, role):
+        with mock.patch.object(panel, '_check_admin',
+                               return_value=({'role': role} if role else None)):
+            return await panel.support_read_only_middleware(
+                FakeRequest(path, method), call_next)
+
+    async def test_support_writes_are_refused(self):
+        for path in ('/api/servers/0/reboot', '/api/servers/0/install',
+                     '/api/settings/save', '/api/servers/0/connections/add',
+                     '/api/settings/tokens', '/api/users/add'):
+            with self.subTest(path=path):
+                response = await self.run_middleware(path, 'POST', 'support')
+                self.assertEqual(response.status_code, 403)
+                self.assertIn(b'read_only_role', response.body)
+
+    async def test_support_reads_and_read_only_posts_pass(self):
+        for path, method in (('/api/servers', 'GET'),
+                             ('/api/servers/0/check', 'POST'),
+                             ('/api/servers/0/stats', 'POST'),
+                             ('/api/servers/0/backups', 'POST'),
+                             ('/api/awg/i1/preview', 'POST'),
+                             ('/api/settings/cheburcheck/token_check', 'POST')):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    await self.run_middleware(path, method, 'support'),
+                    {'passed': True})
+
+    async def test_support_keeps_public_and_self_service_paths(self):
+        for path in ('/api/auth/login', '/api/share/token/auth',
+                     '/api/my/connections'):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    await self.run_middleware(path, 'POST', 'support'),
+                    {'passed': True})
+
+    async def test_admin_and_anonymous_are_not_blocked(self):
+        for role in ('admin', None):
+            with self.subTest(role=role):
+                self.assertEqual(
+                    await self.run_middleware('/api/servers/0/reboot', 'POST', role),
+                    {'passed': True})
+
+
+class ActorCacheTests(unittest.TestCase):
+    def test_bearer_token_is_resolved_once_per_request(self):
+        request = SimpleNamespace(state=SimpleNamespace(),
+                                  headers={'Authorization': 'Bearer awp_test'})
+        resolved = ({}, {'role': 'support'})
+        with mock.patch.object(panel, 'get_current_user', return_value=None) as current, \
+                mock.patch.object(panel, 'load_data', return_value={}), \
+                mock.patch.object(panel, '_resolve_api_token',
+                                  return_value=resolved) as resolve, \
+                mock.patch.object(panel, '_touch_api_token', return_value=False):
+            first = panel._check_admin(request)
+            second = panel._check_admin(request)
+        self.assertEqual(first, resolved[1])
+        self.assertEqual(second, resolved[1])
+        current.assert_called_once()
+        resolve.assert_called_once()
+
+
+if __name__ == '__main__':
+    unittest.main()

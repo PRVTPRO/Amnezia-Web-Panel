@@ -316,6 +316,39 @@ async def api_auth_status_middleware(request, call_next):
     return response
 
 
+# Support is a read-only role: it may read the panel but must not change it.
+# The check lives in one middleware instead of a rule every new endpoint has
+# to remember - any future mutating route is denied to support by default.
+# The handful of POST routes that only read state are allowlisted explicitly.
+SUPPORT_READ_POST = re.compile(
+    r'^/api/servers/[^/]+/(?:stats|check|exit/peers|backups'
+    r'|wgeasy/preview|nginx/site|connections/config|awg/settings'
+    r'|exit-link/(?:status|check-egress))$'
+    r'|^/api/awg/i1/preview$'
+    r'|^/api/settings/cheburcheck/token_check$')
+
+
+@app.middleware('http')
+async def support_read_only_middleware(request, call_next):
+    """Refuse every support write before the handler runs.
+
+    GET/HEAD stay open (the panel has no state-changing GETs), the allowlisted
+    POSTs are read-only probes, everything else fails closed. Auth, public
+    sharing and self-service keep their own contracts.
+    """
+    path = request.url.path
+    if (request.method not in ('GET', 'HEAD', 'OPTIONS')
+            and path.startswith('/api/')
+            and not path.startswith(('/api/auth/', '/api/share/', '/api/my/'))):
+        actor = _check_admin(request)
+        if (actor and actor.get('role') == 'support'
+                and not SUPPORT_READ_POST.match(path)):
+            return JSONResponse(
+                {'error': 'Forbidden', 'code': 'read_only_role',
+                 'detail': 'support role is read-only'}, status_code=403)
+    return await call_next(request)
+
+
 # ---- Panel access control: IP allowlist + domain-only mode ----------------
 # Cached copy of settings.panel_access: the middleware runs on every request,
 # and re-reading data.json (hundreds of KB) per hit would be wasteful. The
@@ -5830,28 +5863,39 @@ def _check_admin(request):
 
     Tokens are admin-equivalent and inherit the role of the user who created
     them — if that user is later disabled or demoted, the token stops working.
+    Support is read-only: writes are refused by the middleware. The result is
+    cached on request.state so the middleware and the handler resolve it once
+    (a Bearer token touch writes data.json at most once per request).
     """
+    state = getattr(request, 'state', None)
+    if state is not None and getattr(state, '_actor_resolved', False):
+        return state._actor
+
+    actor = None
     user = get_current_user(request)
     if user and user['role'] in ('admin', 'support'):
-        return user
+        actor = user
+    else:
+        auth_header = request.headers.get('Authorization', '')
+        if auth_header.lower().startswith('bearer '):
+            raw_token = auth_header[7:].strip()
+            data = load_data()
+            resolved = _resolve_api_token(data, raw_token)
+            if resolved:
+                entry, token_user = resolved
+                # Best-effort last-used tracking; swallow write errors so a
+                # flaky disk never blocks an API call from succeeding.
+                try:
+                    if _touch_api_token(entry):
+                        save_data(data)
+                except Exception as e:
+                    logger.warning(f"Failed to touch API token last_used_at: {e}")
+                actor = token_user
 
-    auth_header = request.headers.get('Authorization', '')
-    if auth_header.lower().startswith('bearer '):
-        raw_token = auth_header[7:].strip()
-        data = load_data()
-        resolved = _resolve_api_token(data, raw_token)
-        if resolved:
-            entry, token_user = resolved
-            # Best-effort last-used tracking; swallow write errors so a flaky
-            # disk never blocks an API call from succeeding.
-            try:
-                if _touch_api_token(entry):
-                    save_data(data)
-            except Exception as e:
-                logger.warning(f"Failed to touch API token last_used_at: {e}")
-            return token_user
-
-    return None
+    if state is not None:
+        state._actor_resolved = True
+        state._actor = actor
+    return actor
 
 
 def _panel_host_allowlist(request):
@@ -10348,7 +10392,9 @@ def api_install_progress(request: Request, server_id: int,
 @app.post('/api/servers/{server_id}/install', tags=["Protocols"])
 @serialize_peer_lifecycle
 async def api_install_protocol(request: Request, server_id: int, req: InstallProtocolRequest):
-    if not _check_admin(request):
+    # Second line of defence: the role middleware already refuses support
+    # writes, and the strict check also pins Host/Origin on this dangerous route.
+    if not _require_admin_strict(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     op = None
     try:
