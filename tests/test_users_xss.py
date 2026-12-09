@@ -294,6 +294,11 @@ class UsersPageBrowserTests(unittest.TestCase):
 
         card.locator('[data-action="view-connections"]').click()
         self.assertIn('active', self.page.locator('#userConnsModal').get_attribute('class'))
+        # The list is filled from an async /connections response: wait for the
+        # first row instead of reading the skeleton placeholder once.
+        self.page.wait_for_function(
+            "() => (document.querySelector('#userConnsList')?.innerText || '')"
+            ".trim().length > 0")
         self.assertNotEqual(self.page.locator('#userConnsList').inner_text().strip(), '')
 
         card.locator('[data-action="edit-user"]').click()

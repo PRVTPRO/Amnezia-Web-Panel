@@ -16350,6 +16350,24 @@ def api_get_user_connections(request: Request, user_id: str, live: str = '1'):
         ).get(c.get('protocol', 'awg'), '')
         conns.append(row)
 
+    if str(live) == '0':
+        # DB-first first paint: the light rows come from data.json and the
+        # modal asks for live=1 right after. The template still starts its
+        # polling loop only when live_pending is true, so the fast path is
+        # also the contract the UI reads.
+        return {'connections': conns, 'live_pending': True}
+
+    def apply_fields(c, cl, live):
+        ud = cl.get('userData', {}) or {}
+        c['peer_name'] = ud.get('clientName') or cl.get('name', '')
+        enabled = cl.get('enabled', ud.get('enabled', True))
+        c['enabled'] = enabled if enabled is not None else True
+        c['allowed_ips'] = ud.get('allowedIps', '')
+        c['latest_handshake'] = ud.get('latestHandshake', '') if live else ''
+        c['data_received'] = ud.get('dataReceived', '') if live else ''
+        c['data_sent'] = ud.get('dataSent', '') if live else ''
+        c['max_speed'] = ud.get('maxSpeed', 0) or 0
+
     from collections import defaultdict
     by_server = defaultdict(lambda: defaultdict(list))
     for c in conns:
