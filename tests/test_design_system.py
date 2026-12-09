@@ -90,6 +90,31 @@ class TestDesignSystem(unittest.TestCase):
         self.assertIn('id="settings-ssl"', settings)
         self.assertRegex(STYLE, r'\.settings-nav\s*\{[^}]*position:\s*sticky')
 
+    def test_button_controls_share_one_height_token(self):
+        """Every button-like control takes its height from --control-h (issue #465)."""
+        self.assertIn('--control-h:', STYLE)
+        for selector in (
+            '.btn', '.btn-sm', '.btn-icon', '.theme-toggle', '.modal-close',
+            '.config-tab', '.qr-format-btn', '.tab',
+        ):
+            block = re.search(
+                rf'(?m)^{re.escape(selector)}\s*\{{([^}}]*)\}}', STYLE
+            )
+            self.assertIsNotNone(block, f'missing {selector} rule')
+            self.assertIn(
+                'var(--control-h)', block.group(1),
+                f'{selector} does not use --control-h',
+            )
+        self.assertRegex(
+            STYLE,
+            r'\.seg-group label\.seg-btn\s*\{[^}]*height:\s*var\(--control-h\)',
+        )
+        # .btn may wrap long labels (white-space: normal) and must grow, not clip.
+        self.assertRegex(
+            STYLE, r'(?m)^\.btn\s*\{[^}]*min-height:\s*var\(--control-h\)'
+        )
+        self.assertNotRegex(STYLE, r'(?m)^\.btn\s*\{[^}]*\bheight:\s*\d+px')
+
 
 if __name__ == '__main__':
     unittest.main()
