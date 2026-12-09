@@ -271,6 +271,11 @@ async def noindex_middleware(request, call_next):
     """
     response = await call_next(request)
     response.headers['X-Robots-Tag'] = 'noindex, nofollow'
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'no-referrer')
+    if request.url.scheme == 'https':
+        response.headers.setdefault(
+            'Strict-Transport-Security', 'max-age=31536000')
     return response
 
 
@@ -322,6 +327,41 @@ async def api_auth_status_middleware(request, call_next):
                 normalized.headers[key] = value
         return normalized
     return response
+
+
+# Support is a read-only role: it may read the panel but must not change it.
+# The check lives in one middleware instead of a rule every new endpoint has
+# to remember - any future mutating route is denied to support by default.
+# The handful of POST routes that only read state are allowlisted explicitly.
+# POST /api/servers/{id}/check is NOT one of them: it rewrites the saved
+# protocol records and can drop them (save_data), so support must not run it.
+SUPPORT_READ_POST = re.compile(
+    r'^/api/servers/[^/]+/(?:stats|exit/peers'
+    r'|nginx/site|connections/config|awg/settings'
+    r'|exit-link/(?:status|check-egress))$'
+    r'|^/api/awg/i1/preview$'
+    r'|^/api/settings/cheburcheck/token_check$')
+
+
+@app.middleware('http')
+async def support_read_only_middleware(request, call_next):
+    """Refuse every support write before the handler runs.
+
+    GET/HEAD stay open, the allowlisted POSTs are read-only probes,
+    everything else fails closed. Auth, public sharing and self-service keep
+    their own contracts.
+    """
+    path = request.url.path
+    if (request.method not in ('GET', 'HEAD', 'OPTIONS')
+            and path.startswith('/api/')
+            and not path.startswith(('/api/auth/', '/api/share/', '/api/my/'))):
+        actor = _check_admin(request)
+        if (actor and actor.get('role') == 'support'
+                and not SUPPORT_READ_POST.match(path)):
+            return JSONResponse(
+                {'error': 'Forbidden', 'code': 'read_only_role',
+                 'detail': 'support role is read-only'}, status_code=403)
+    return await call_next(request)
 
 
 # ---- Panel access control: IP allowlist + domain-only mode ----------------
@@ -444,7 +484,12 @@ async def panel_access_middleware(request, call_next):
 
 # Sessions must wrap every other middleware: the auth middleware above
 # reads request.session, so SessionMiddleware has to sit outside it.
-app.add_middleware(SessionMiddleware, secret_key=os.environ.get('SECRET_KEY', secrets.token_hex(32)))
+app.add_middleware(SessionMiddleware, secret_key=os.environ.get('SECRET_KEY', secrets.token_hex(32)),
+                   max_age=12 * 60 * 60, same_site='lax',
+                   # Off by default for HTTP-only installs and the test client;
+                   # a TLS deployment turns it on with PANEL_COOKIE_SECURE=1.
+                   https_only=os.environ.get('PANEL_COOKIE_SECURE', '').lower()
+                   in ('1', 'true', 'yes', 'on'))
 # Публичный порт держит panel_front.py - это релей байтов, он ничего не
 # сжимает. Без gzip страница сервера уходит по проводу как есть: HTML
 # /server/N ~800 КБ (вместе со словарём локали), CodeMirror 170 КБ, CSS 90 КБ.
@@ -3223,11 +3268,14 @@ def _resolve_api_token(data: dict, raw_token: str):
     """Match a raw bearer token against stored hashes. Returns the user record
     that owns the token, or None if the token is unknown / its owner is gone /
     its owner is no longer admin-or-support."""
+    # Local import: this function is also executed in isolation by AST tests.
+    import secrets
     if not raw_token:
         return None
     token_hash = _hash_api_token(raw_token)
     entry = next(
-        (t for t in data.get('api_tokens', []) if t.get('token_hash') == token_hash),
+        (t for t in data.get('api_tokens', [])
+         if secrets.compare_digest(str(t.get('token_hash') or ''), token_hash)),
         None,
     )
     if not entry:
@@ -5831,6 +5879,9 @@ def api_login(request: Request, req: LoginRequest):
                 return JSONResponse({'error': _t('invalid_login', lang)}, status_code=401)
             if not u.get('enabled', True):
                 return JSONResponse({'error': _t('account_disabled', lang)}, status_code=403)
+            # A fresh session on every login: a cookie planted before the
+            # login must not survive it (session fixation).
+            request.session.clear()
             request.session['user_id'] = u['id']
             return {'status': 'success', 'role': u['role']}
     lang = request.cookies.get('lang', 'ru')
@@ -5844,28 +5895,39 @@ def _check_admin(request):
 
     Tokens are admin-equivalent and inherit the role of the user who created
     them — if that user is later disabled or demoted, the token stops working.
+    Support is read-only: writes are refused by the middleware. The result is
+    cached on request.state so the middleware and the handler resolve it once
+    (a Bearer token touch writes data.json at most once per request).
     """
+    state = getattr(request, 'state', None)
+    if state is not None and getattr(state, '_actor_resolved', False):
+        return state._actor
+
+    actor = None
     user = get_current_user(request)
     if user and user['role'] in ('admin', 'support'):
-        return user
+        actor = user
+    else:
+        auth_header = request.headers.get('Authorization', '')
+        if auth_header.lower().startswith('bearer '):
+            raw_token = auth_header[7:].strip()
+            data = load_data()
+            resolved = _resolve_api_token(data, raw_token)
+            if resolved:
+                entry, token_user = resolved
+                # Best-effort last-used tracking; swallow write errors so a
+                # flaky disk never blocks an API call from succeeding.
+                try:
+                    if _touch_api_token(entry):
+                        save_data(data)
+                except Exception as e:
+                    logger.warning(f"Failed to touch API token last_used_at: {e}")
+                actor = token_user
 
-    auth_header = request.headers.get('Authorization', '')
-    if auth_header.lower().startswith('bearer '):
-        raw_token = auth_header[7:].strip()
-        data = load_data()
-        resolved = _resolve_api_token(data, raw_token)
-        if resolved:
-            entry, token_user = resolved
-            # Best-effort last-used tracking; swallow write errors so a flaky
-            # disk never blocks an API call from succeeding.
-            try:
-                if _touch_api_token(entry):
-                    save_data(data)
-            except Exception as e:
-                logger.warning(f"Failed to touch API token last_used_at: {e}")
-            return token_user
-
-    return None
+    if state is not None:
+        state._actor_resolved = True
+        state._actor = actor
+    return actor
 
 
 def _panel_host_allowlist(request):
@@ -6692,7 +6754,7 @@ async def api_delete_server(request: Request, server_id: int, server_uid: Option
     tombstones, but only after each peer is verified stopped or absent on the
     live server. Rows are never dropped without that explicit evidence.
     """
-    authorized = _check_admin(request)
+    authorized = _require_admin_strict(request)
     if not authorized:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     selected, error = _server_identity(server_id, server_uid)
@@ -6864,7 +6926,7 @@ async def api_delete_server(request: Request, server_id: int, server_uid: Option
 
 @app.post('/api/servers/{server_id}/reboot', tags=["Servers"])
 def api_reboot_server(request: Request, server_id: int):
-    if not _check_admin(request):
+    if not _require_admin_strict(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -6890,7 +6952,7 @@ def api_reboot_server(request: Request, server_id: int):
 @app.post('/api/servers/{server_id}/clear', tags=["Servers"])
 @serialize_peer_lifecycle
 async def api_clear_server(request: Request, server_id: int, server_uid: Optional[str] = None):
-    if not _check_admin(request):
+    if not _require_admin_strict(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     data = load_data()
     if not 0 <= server_id < len(data['servers']):
@@ -10362,7 +10424,9 @@ def api_install_progress(request: Request, server_id: int,
 @app.post('/api/servers/{server_id}/install', tags=["Protocols"])
 @serialize_peer_lifecycle
 async def api_install_protocol(request: Request, server_id: int, req: InstallProtocolRequest):
-    if not _check_admin(request):
+    # Second line of defence: the role middleware already refuses support
+    # writes, and the strict check also pins Host/Origin on this dangerous route.
+    if not _require_admin_strict(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     op = None
     try:
@@ -10791,7 +10855,8 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
 @app.get('/api/servers/{server_id}/socks5/credentials', tags=["Protocols"])
 def api_socks5_get_credentials(request: Request, server_id: int, protocol: str = 'socks5'):
     """Return the current SOCKS5 port/username/password for the panel UI."""
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    if not actor or (isinstance(actor, dict) and actor.get('role') != 'admin'):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -10947,7 +11012,9 @@ def api_proxy_status(request: Request, server_id: int, protocol: str = 'socks5')
     Для сервера без установленного прокси отвечает installed=false без SSH:
     новый сервер не должен падать и не должен ждать недоступный хост.
     """
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    # The answer carries account passwords and ready URL keys: admin only.
+    if not actor or (isinstance(actor, dict) and actor.get('role') != 'admin'):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -11380,7 +11447,8 @@ def api_proxy_toggle_account(request: Request, server_id: int, account_id: str,
          tags=["Protocols"])
 def api_proxy_account_key(request: Request, server_id: int, account_id: str):
     """URL-ключи учётки; для both — socks5 и http."""
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    if not actor or (isinstance(actor, dict) and actor.get('role') != 'admin'):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -13021,7 +13089,7 @@ def api_ipv6_operation(request: Request, server_id: int, op_id: str):
 @serialize_peer_lifecycle
 async def api_uninstall_protocol(request: Request, server_id: int, req: ProtocolRequest,
                                  archive_blocking: bool = False):
-    if not _check_admin(request):
+    if not _require_admin_strict(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -13232,7 +13300,8 @@ def api_protocol_backup_create(request: Request, server_id: int, req: ProtocolRe
 @app.post('/api/servers/{server_id}/backups/download', tags=["Protocols"])
 def api_protocol_backup_download(request: Request, server_id: int, req: BackupDownloadRequest):
     """Download one remote protocol backup archive through the panel."""
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    if not actor or (isinstance(actor, dict) and actor.get('role') != 'admin'):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     if not is_valid_protocol(req.protocol):
         return JSONResponse({'error': 'Unknown protocol'}, status_code=400)
@@ -16685,6 +16754,7 @@ def api_share_config(token: str, connection_id: str, request: Request):
     if not conn:
         return JSONResponse({'error': 'Not found'}, status_code=404)
         
+    ssh = None
     try:
         sid = conn['server_id']
         server, error = _server_or_404(data, sid)
@@ -16698,12 +16768,18 @@ def api_share_config(token: str, connection_id: str, request: Request):
         # Use appropriate manager for the protocol
         manager = get_protocol_manager(ssh, conn['protocol'])
         config = _manager_call(manager, 'get_client_config', conn['protocol'], conn['client_id'], pub_host, port, public_port=pub_port, **xray_fp_kwargs(server, conn['protocol']))
-        ssh.disconnect()
         return {'config': config, **config_payloads(
             config, server, conn['protocol'], client_name=conn.get('name', ''))}
-    except Exception as e:
+    except Exception:
+        # Never echo the exception: it may carry SSH details or host paths.
         logger.exception("Error getting shared config")
-        return JSONResponse({'error': str(e)}, status_code=500)
+        return JSONResponse({'error': 'Internal server error'}, status_code=500)
+    finally:
+        if ssh is not None:
+            try:
+                ssh.disconnect()
+            except Exception:
+                pass
 
 
 @app.post('/api/my/connections/{connection_id}/config', tags=["Self-service"])
@@ -17486,9 +17562,29 @@ def api_subscription_reset(request: Request, user_id: str):
         return JSONResponse({'error': str(e)}, status_code=500)
 
 
+# Settings keys that must never reach a read-only support session: reusable
+# secrets (bot/API credentials, SMTP password, DNS provider token, TLS private
+# key). Admin sees them; support gets the structure with the values blanked.
+SUPPORT_HIDDEN_SETTINGS = (
+    ('telegram', 'token'), ('mail', 'password'), ('duckdns', 'token'),
+    ('sync', 'remnawave_api_key'), ('ssl', 'key_text'),
+)
+
+
+def redact_settings_for_support(settings):
+    """Copy of settings with reusable secrets blanked for the support role."""
+    result = copy_module.deepcopy(settings)
+    for section, key in SUPPORT_HIDDEN_SETTINGS:
+        block = result.get(section)
+        if isinstance(block, dict) and key in block:
+            block[key] = ''
+    return result
+
+
 @app.get('/api/settings', tags=["Settings"])
 def api_get_settings(request: Request):
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    if not actor:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     data = load_data()
     settings = dict(data.get('settings', {}))
@@ -17498,6 +17594,8 @@ def api_get_settings(request: Request):
     if isinstance(cb, dict) and 'api_token' in cb:
         settings['cheburcheck'] = {k: v for k, v in cb.items()
                                    if k != 'api_token'}
+    if not isinstance(actor, dict) or actor.get('role') != 'admin':
+        settings = redact_settings_for_support(settings)
     return settings
 
 
@@ -17611,7 +17709,7 @@ async def api_warp_disconnect(request: Request):
 
 @app.post('/api/settings/save', tags=["Settings"])
 async def save_settings(request: Request, payload: SaveSettingsRequest):
-    if not _check_admin(request):
+    if not _require_admin_strict(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     async with DATA_LOCK:
         return await _save_settings(request, payload)
@@ -17993,7 +18091,7 @@ async def api_create_token(request: Request, req: CreateApiTokenRequest):
     stored, so a leaked data.json file alone cannot be used to authenticate.
     Save the value at creation time; if it's lost the token must be recreated.
     """
-    cur = _check_admin(request)
+    cur = _require_admin_strict(request)
     if not cur:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     name = (req.name or '').strip()
@@ -18035,7 +18133,7 @@ async def api_create_token(request: Request, req: CreateApiTokenRequest):
 async def api_revoke_token(request: Request, token_id: str):
     """Permanently revoke a token. The associated bearer value can never be
     used again, even if the same name is reissued — every token has its own hash."""
-    if not _check_admin(request):
+    if not _require_admin_strict(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     async with DATA_LOCK:
         data = load_data()
