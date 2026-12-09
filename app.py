@@ -10826,7 +10826,8 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
 @app.get('/api/servers/{server_id}/socks5/credentials', tags=["Protocols"])
 def api_socks5_get_credentials(request: Request, server_id: int, protocol: str = 'socks5'):
     """Return the current SOCKS5 port/username/password for the panel UI."""
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    if not actor or (isinstance(actor, dict) and actor.get('role') != 'admin'):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -11415,7 +11416,8 @@ def api_proxy_toggle_account(request: Request, server_id: int, account_id: str,
          tags=["Protocols"])
 def api_proxy_account_key(request: Request, server_id: int, account_id: str):
     """URL-ключи учётки; для both — socks5 и http."""
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    if not actor or (isinstance(actor, dict) and actor.get('role') != 'admin'):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -13267,7 +13269,8 @@ def api_protocol_backup_create(request: Request, server_id: int, req: ProtocolRe
 @app.post('/api/servers/{server_id}/backups/download', tags=["Protocols"])
 def api_protocol_backup_download(request: Request, server_id: int, req: BackupDownloadRequest):
     """Download one remote protocol backup archive through the panel."""
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    if not actor or (isinstance(actor, dict) and actor.get('role') != 'admin'):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     if not is_valid_protocol(req.protocol):
         return JSONResponse({'error': 'Unknown protocol'}, status_code=400)
