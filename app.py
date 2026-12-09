@@ -10987,7 +10987,9 @@ def api_proxy_status(request: Request, server_id: int, protocol: str = 'socks5')
     Для сервера без установленного прокси отвечает installed=false без SSH:
     новый сервер не должен падать и не должен ждать недоступный хост.
     """
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    # The answer carries account passwords and ready URL keys: admin only.
+    if not actor or (isinstance(actor, dict) and actor.get('role') != 'admin'):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -17517,9 +17519,29 @@ def api_subscription_reset(request: Request, user_id: str):
         return JSONResponse({'error': str(e)}, status_code=500)
 
 
+# Settings keys that must never reach a read-only support session: reusable
+# secrets (bot/API credentials, SMTP password, DNS provider token, TLS private
+# key). Admin sees them; support gets the structure with the values blanked.
+SUPPORT_HIDDEN_SETTINGS = (
+    ('telegram', 'token'), ('mail', 'password'), ('duckdns', 'token'),
+    ('sync', 'remnawave_api_key'), ('ssl', 'key_text'),
+)
+
+
+def redact_settings_for_support(settings):
+    """Copy of settings with reusable secrets blanked for the support role."""
+    result = copy_module.deepcopy(settings)
+    for section, key in SUPPORT_HIDDEN_SETTINGS:
+        block = result.get(section)
+        if isinstance(block, dict) and key in block:
+            block[key] = ''
+    return result
+
+
 @app.get('/api/settings', tags=["Settings"])
 def api_get_settings(request: Request):
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    if not actor:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     data = load_data()
     settings = dict(data.get('settings', {}))
@@ -17529,6 +17551,8 @@ def api_get_settings(request: Request):
     if isinstance(cb, dict) and 'api_token' in cb:
         settings['cheburcheck'] = {k: v for k, v in cb.items()
                                    if k != 'api_token'}
+    if not isinstance(actor, dict) or actor.get('role') != 'admin':
+        settings = redact_settings_for_support(settings)
     return settings
 
 

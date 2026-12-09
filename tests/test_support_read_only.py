@@ -121,5 +121,28 @@ class SelfServiceRoleTests(unittest.TestCase):
                 ConnectionService._reject_read_only_role({'role': role})
 
 
+class SettingsRedactionTests(unittest.TestCase):
+    def test_support_does_not_see_reusable_secrets(self):
+        from app import redact_settings_for_support
+        settings = {
+            'telegram': {'token': 'bot-secret', 'enabled': True},
+            'mail': {'password': 'smtp-secret'},
+            'duckdns': {'token': 'dns-secret'},
+            'sync': {'remnawave_api_key': 'rw-secret'},
+            'ssl': {'key_text': 'tls-private-key'},
+            'appearance': {'title': 'Amnezia'},
+        }
+        redacted = redact_settings_for_support(settings)
+        for section, key in (('telegram', 'token'), ('mail', 'password'),
+                             ('duckdns', 'token'), ('sync', 'remnawave_api_key'),
+                             ('ssl', 'key_text')):
+            with self.subTest(section=section):
+                self.assertEqual(redacted[section][key], '')
+        self.assertTrue(redacted['telegram']['enabled'])
+        self.assertEqual(redacted['appearance']['title'], 'Amnezia')
+        # The original snapshot is never modified.
+        self.assertEqual(settings['telegram']['token'], 'bot-secret')
+
+
 if __name__ == '__main__':
     unittest.main()
