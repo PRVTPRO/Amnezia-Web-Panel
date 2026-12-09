@@ -477,7 +477,11 @@ async def panel_access_middleware(request, call_next):
 # Sessions must wrap every other middleware: the auth middleware above
 # reads request.session, so SessionMiddleware has to sit outside it.
 app.add_middleware(SessionMiddleware, secret_key=os.environ.get('SECRET_KEY', secrets.token_hex(32)),
-                   max_age=12 * 60 * 60, same_site='lax')
+                   max_age=12 * 60 * 60, same_site='lax',
+                   # Off by default for HTTP-only installs and the test client;
+                   # a TLS deployment turns it on with PANEL_COOKIE_SECURE=1.
+                   https_only=os.environ.get('PANEL_COOKIE_SECURE', '').lower()
+                   in ('1', 'true', 'yes', 'on'))
 # Публичный порт держит panel_front.py - это релей байтов, он ничего не
 # сжимает. Без gzip страница сервера уходит по проводу как есть: HTML
 # /server/N ~800 КБ (вместе со словарём локали), CodeMirror 170 КБ, CSS 90 КБ.
