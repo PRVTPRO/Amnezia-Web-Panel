@@ -727,6 +727,11 @@ WARP_PROOF_PORT = WARP_PROBE_PORT + 1
 # Outbound tags that drop traffic. Rules leading to them stay ahead of the
 # tunnel, so an instance that blocks something keeps blocking it.
 WARP_BLOCK_TAGS = ('block', 'blackhole')
+# The panel's mark on a copy it made of the operator's block rule: a field of
+# its own in the rule. The core reads the fields it knows and no others, so
+# the mark costs nothing there, and it says whose rule it is however the
+# rule it was made from changes afterwards.
+WARP_COPY_MARK = 'awpWarpCopy'
 
 
 def _wg_pairs(text):
@@ -910,7 +915,7 @@ def _warp_carried(config):
 
 
 def _warp_rules(config, rules, carried, bound):
-    """(ahead, copies, rest): how the rules stand around the panel's.
+    """(opening, rest, copied): the operator's rules around the panel's.
 
     No rule of the operator's moves. The rule for the API and the block
     rules that open the list stay ahead of the tunnel, where they were, and
@@ -919,17 +924,19 @@ def _warp_rules(config, rules, carried, bound):
     below a rule of any other kind goes ahead of the tunnel as a copy, in
     the order they were written. The original stays where it was: taking
     the tunnel out drops the copies and gives the operator their routing
-    back in their order, which moving the rules never did.
+    back as they wrote it.
 
-    ``rules`` are the operator's own: the tunnel's are taken out before.
-    ``bound`` says the configuration carries the panel's binding, which
-    has those copies between the opening rules and the tunnel's already;
-    they are taken for what they are, and none is made twice. Without it,
-    every copy is a new one: the same block rule written twice by the
-    operator is theirs twice, and the one opening the list is no copy of
-    the one below. A copy is the operator's own rule to the last field --
-    a mark of the panel's would be one the core does not know -- so in a
-    bound configuration it is told by an equal rule among the opening ones.
+    ``opening`` and ``rest`` are the operator's own rules, the panel's
+    copies left out of the first; ``copied`` are the ones among ``rest`` a
+    copy is made of. ``rules`` are as the configuration has them, the
+    tunnel's own taken out.
+
+    A copy is known by the panel's mark on it (WARP_COPY_MARK). It is made
+    from a rule of the operator's, which may change or go while the
+    instance is linked, so what it equals is no way to tell it. A binding
+    made before the mark existed has its copies unmarked: ``bound`` says
+    the configuration carries one, and there a block rule ahead that the
+    rest holds an equal rule to is taken for the copy it was.
     """
     blocked = set(WARP_BLOCK_TAGS)
     blocked.update(outbound.get('tag') for outbound in config.get('outbounds') or []
@@ -954,22 +961,23 @@ def _warp_rules(config, rules, carried, bound):
     split = 0
     while split < len(rules) and opens(rules[split]):
         split += 1
-    rest = rules[split:]
-    ahead, copies = rules[:split], []
-    keys = [_warp_rule_key(item) for item in ahead]
-    for rule in rest:
-        if not applies(rule):
-            continue
-        twin = -1
-        if bound:
+    opening, rest = rules[:split], rules[split:]
+    if any(rule.get(WARP_COPY_MARK) for rule in opening):
+        # Marked, they are the panel's; nothing else ahead is.
+        opening = [rule for rule in opening if not rule.get(WARP_COPY_MARK)]
+    elif bound:
+        keys = [_warp_rule_key(rule) for rule in opening]
+        taken = set()
+        for rule in rest:
+            if not applies(rule):
+                continue
             key = _warp_rule_key(rule)
-            twin = keys.index(key) if key in keys else -1
-        if twin >= 0:
-            copies.append(ahead.pop(twin))
-            keys.pop(twin)
-        else:
-            copies.append(copy.deepcopy(rule))
-    return ahead, copies, rest
+            twin = next((i for i, item in enumerate(opening) if i not in taken
+                         and applies(item) and keys[i] == key), -1)
+            if twin >= 0:
+                taken.add(twin)
+        opening = [item for i, item in enumerate(opening) if i not in taken]
+    return opening, rest, [rule for rule in rest if applies(rule)]
 
 
 def apply_warp_binding(config, outbound, probe_port=WARP_PROBE_PORT):
@@ -980,13 +988,15 @@ def apply_warp_binding(config, outbound, probe_port=WARP_PROBE_PORT):
     down as well, so a configuration whose first outbound is not the one its
     traffic takes is covered too. Every block rule that can touch a carried
     inbound is in charge ahead of the tunnel: the opening ones where they
-    were, the others as copies of themselves. Every other rule is bypassed
-    for client traffic, which is what keeps a linked instance from ever
-    egressing directly. No rule of the operator's moves, and
-    remove_warp_binding gives the routing back as it was.
+    were, the others as copies of themselves, marked as the panel's. Every
+    other rule is bypassed for client traffic, which is what keeps a linked
+    instance from ever egressing directly. No rule of the operator's moves,
+    and remove_warp_binding gives the routing back as it was written.
 
     A proxy on loopback, reachable only inside the container, lets the
-    panel send one request through the live tunnel. Idempotent.
+    panel send one request through the live tunnel. Idempotent: the copies
+    are made anew of the operator's rules as they stand, and the ones made
+    before go, whatever became of the rules they were made of.
     ``probe_port`` is that proxy's port: the live one, or another for a
     core that runs beside the live one.
     """
@@ -1009,8 +1019,10 @@ def apply_warp_binding(config, outbound, probe_port=WARP_PROBE_PORT):
     if carried:
         mine.append({'type': 'field', 'inboundTag': list(carried),
                      'outboundTag': WARP_OUTBOUND_TAG})
-    ahead, copies, rest = _warp_rules(config, rules, carried, bound)
-    config.setdefault('routing', {})['rules'] = ahead + copies + mine + rest
+    opening, rest, copied = _warp_rules(config, rules, carried, bound)
+    copies = [dict(copy.deepcopy(rule), **{WARP_COPY_MARK: True})
+              for rule in copied]
+    config.setdefault('routing', {})['rules'] = opening + copies + mine + rest
     return config
 
 
@@ -1032,15 +1044,15 @@ def remove_warp_binding(config):
     rules = routing.get('rules') or []
     kept = [rule for rule in rules if rule.get('outboundTag') != WARP_OUTBOUND_TAG]
     if len(kept) != len(rules):
-        # The panel's binding was there, and so may be its copies of the
-        # operator's block rules: they go with it. Only then. In a
+        # The tunnel's rules were there, and so may be its copies of the
+        # operator's block rules: marked as its, they go with it wherever
+        # they stand ahead. Copies made before the mark are told by an
+        # equal rule below only where the binding is the panel's: in a
         # configuration that merely sends traffic into a tunnel of the
         # operator's own, two equal block rules are theirs, both of them.
-        if managed:
-            ahead, _copies, rest = _warp_rules(config, kept,
-                                               _warp_carried(config), True)
-            kept = ahead + rest
-        routing['rules'] = kept
+        opening, rest, _copied = _warp_rules(config, kept,
+                                             _warp_carried(config), managed)
+        routing['rules'] = opening + rest
         changed = True
     return changed
 
