@@ -3203,6 +3203,126 @@ done
                 current['ct'][key[4:]] = val
         return info
 
+    # A Docker Hub base image cannot be resolved when the host cannot reach
+    # auth.docker.io: networks that block Cloudflare time out there even
+    # though registry-1.docker.io itself answers. The tunnel needs no
+    # registry, so a host that already carries the base image is rebuilt
+    # without --pull instead of failing the whole install.
+    REGISTRY_FAILURE_MARKERS = (
+        'failed to authorize',
+        'failed to fetch anonymous token',
+        'failed to resolve source metadata',
+        'auth.docker.io',
+        'deadlineexceeded',
+        'i/o timeout',
+        'net/http: request canceled',
+        'no such host',
+        'connection refused',
+    )
+
+    @classmethod
+    def _looks_like_registry_failure(cls, detail):
+        """True when a build log says the base image could not be fetched."""
+        text = (detail or '').lower()
+        return any(marker in text for marker in cls.REGISTRY_FAILURE_MARKERS)
+
+    def _base_image_present(self, image):
+        """True when the base image tag exists locally, so --pull is moot."""
+        out, _, code = self.ssh.run_sudo_command(
+            f"docker image inspect {image} >/dev/null 2>&1 && echo yes",
+            timeout=30)
+        return code == 0 and 'yes' in (out or '')
+
+    def _docker_build_once(self, container_name, dockerfile_folder,
+                           pull=True, progress=None):
+        """Run `docker build` detached and return (exit code, failure tail).
+
+        On flaky links the SSH channel dies seconds into the build while the
+        docker daemon keeps building - a synchronous wait then reports a
+        false failure for a build that actually succeeded. Detached, the
+        build is immune to channel/transport drops; each poll is a fresh
+        short channel.
+        """
+        pull_flag = ' --pull' if pull else ''
+        build_log = f"/tmp/docker-build-{container_name}.log"
+        code_file = f"{build_log}.code"
+        self.ssh.run_sudo_command(f"rm -f {build_log} {code_file}")
+        self.ssh.run_sudo_command(
+            f"nohup sh -c 'docker build --no-cache{pull_flag} -t {container_name} "
+            f"{dockerfile_folder} > {build_log} 2>&1; echo $? > {code_file}' "
+            f">/dev/null 2>&1 &",
+            timeout=30
+        )
+        if progress:
+            progress('build', f'docker build --no-cache{pull_flag} started', 42)
+        build_started = time.time()
+        next_tail = build_started + 10
+        build_code = None
+        deadline = build_started + 900
+        while time.time() < deadline:
+            time.sleep(5)
+            out, err, code = self.ssh.run_sudo_command(
+                f"cat {code_file} 2>/dev/null", timeout=30)
+            if code == 0 and (out or '').strip().isdigit():
+                build_code = int(out.strip())
+                break
+            if progress and time.time() >= next_tail:
+                next_tail = time.time() + 10
+                tail, _, _ = self.ssh.run_sudo_command(
+                    f"tail -n 1 {build_log} 2>/dev/null", timeout=15)
+                line = (tail or '').strip()
+                if line:
+                    percent = 45 + min(30, int((time.time() - build_started) / 4))
+                    progress('build', line[-500:], percent)
+        if build_code is None:
+            raise RuntimeError(
+                f"Build did not finish within 900s; "
+                f"full log on the server: {build_log}")
+        if build_code == 0:
+            return 0, ''
+        out, err, _ = self.ssh.run_sudo_command(
+            f"tail -c 6000 {build_log}", timeout=30)
+        detail = (out or '').strip() or (
+            f"no output; full log on the server: {build_log}")
+        return build_code, detail
+
+    def _build_container_image(self, container_name, dockerfile_folder, image,
+                               progress=None):
+        """Build the instance image, falling back to the local base image.
+
+        Returns (exit code, failure tail, fallback note or None). The note is
+        shown in the install log so the operator knows the fast path (fresh
+        base image) was not available.
+        """
+        code, detail = self._docker_build_once(
+            container_name, dockerfile_folder, pull=True, progress=progress)
+        if code == 0:
+            return code, detail, None
+        if not (self._looks_like_registry_failure(detail)
+                and self._base_image_present(image)):
+            return code, detail, None
+        note = (f"Docker Hub is unreachable from this host; built from the "
+                f"local base image {image} without --pull")
+        if progress:
+            progress('build', 'registry unreachable, rebuilding from the '
+                              'local base image', 45)
+        code, detail = self._docker_build_once(
+            container_name, dockerfile_folder, pull=False, progress=progress)
+        if code != 0:
+            note += ' (retry failed)'
+        return code, detail, note
+
+    def _build_failure_message(self, detail, image):
+        """Explain a build failure, naming the registry when that is the cause."""
+        if self._looks_like_registry_failure(detail):
+            return (
+                f"Failed to build container: the host cannot reach Docker Hub "
+                f"to fetch the base image {image} (auth.docker.io is "
+                f"unreachable). Configure a registry mirror in "
+                f"/etc/docker/daemon.json (\"registry-mirrors\") or preload the "
+                f"image on the host, then reinstall. Original error: {detail}")
+        return f"Failed to build container: {detail}"
+
     def install_protocol(self, protocol_type, port=None, awg_params=None,
                          mtu=None, dns=None, special_junk=None, dns6=None,
                          progress=None, ipv6_preference=None, warp_ctx=None,
@@ -3378,51 +3498,15 @@ done
         self.ssh.run_sudo_command(f"mkdir -p {dockerfile_folder}")
         self.ssh.upload_file_sudo(dockerfile_content, f"{dockerfile_folder}/Dockerfile")
 
-        # Run the build detached and poll for its exit code. On flaky links
-        # the SSH channel dies seconds into the build while the docker daemon
-        # keeps building - a synchronous wait then reports a false failure
-        # for a build that actually succeeded. Detached, the build is immune
-        # to channel/transport drops; each poll is a fresh short channel.
-        build_log = f"/tmp/docker-build-{container_name}.log"
-        code_file = f"{build_log}.code"
-        self.ssh.run_sudo_command(f"rm -f {build_log} {code_file}")
-        self.ssh.run_sudo_command(
-            f"nohup sh -c 'docker build --no-cache --pull -t {container_name} "
-            f"{dockerfile_folder} > {build_log} 2>&1; echo $? > {code_file}' "
-            f">/dev/null 2>&1 &",
-            timeout=30
-        )
-        if progress:
-            progress('build', 'docker build --no-cache --pull started', 42)
-        build_started = time.time()
-        next_tail = build_started + 10
-        build_code = None
-        deadline = build_started + 900
-        while time.time() < deadline:
-            time.sleep(5)
-            out, err, code = self.ssh.run_sudo_command(
-                f"cat {code_file} 2>/dev/null", timeout=30)
-            if code == 0 and (out or '').strip().isdigit():
-                build_code = int(out.strip())
-                break
-            if progress and time.time() >= next_tail:
-                next_tail = time.time() + 10
-                tail, _, _ = self.ssh.run_sudo_command(
-                    f"tail -n 1 {build_log} 2>/dev/null", timeout=15)
-                line = (tail or '').strip()
-                if line:
-                    percent = 45 + min(30, int((time.time() - build_started) / 4))
-                    progress('build', line[-500:], percent)
-        if build_code is None:
-            raise RuntimeError(
-                f"Build did not finish within 900s; "
-                f"full log on the server: {build_log}")
+        # Run the build detached (see _docker_build_once) and, if the host
+        # cannot reach Docker Hub, retry from the local base image.
+        build_code, detail, fallback_note = self._build_container_image(
+            container_name, dockerfile_folder, docker_image, progress)
+        if fallback_note:
+            results.append(f"! {fallback_note}")
         if build_code != 0:
-            out, err, _ = self.ssh.run_sudo_command(
-                f"tail -c 6000 {build_log}", timeout=30)
-            detail = (out or '').strip() or (
-                f"no output; full log on the server: {build_log}")
-            raise RuntimeError(f"Failed to build container: {detail}")
+            raise RuntimeError(
+                self._build_failure_message(detail, docker_image))
         results.append("Docker image built successfully")
         # Building under the same tag leaves the previous image behind as
         # <none>:<none>; drop exactly the one this build replaced.
