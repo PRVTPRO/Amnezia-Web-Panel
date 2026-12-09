@@ -530,12 +530,15 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         """The docker run command for the xray container. ingress_ip pins
         the published ports to one host address, so the egress address
         stops exposing the VPN listener."""
+        from managers.port_validation import validate_port
+        port = validate_port(port)
         bind = f"{ingress_ip}:" if ingress_ip else ""
+        mapping = f"{bind}{port}:{port}"
         return f"""docker run -d \\
 --restart always \\
 {PRIVILEGES} \\
--p {bind}{port}:{port}/tcp \\
--p {bind}{port}:{port}/udp \\
+-p {shlex.quote(mapping + '/tcp')} \\
+-p {shlex.quote(mapping + '/udp')} \\
 -v {self._config_dir()}:{self._config_dir()} \\
 --name {self.container_name} \\
 {self.image_name}"""
@@ -551,6 +554,8 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         port = meta.get('port')
         if not port:
             raise RuntimeError("Xray port is unknown; cannot recreate the container")
+        from managers.port_validation import validate_port
+        port = validate_port(port)
         self.ssh.run_sudo_command(f"docker stop {self.container_name}")
         self.ssh.run_sudo_command(f"docker rm -fv {self.container_name}")
         _, err, code = self.ssh.run_sudo_command(
@@ -581,6 +586,8 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         """
         if transport not in ('tcp', 'xhttp'):
             raise ValueError(f"Unsupported Xray transport: {transport}")
+        from managers.port_validation import validate_port
+        port = validate_port(port)
         results = []
 
         if not self.check_docker_installed():

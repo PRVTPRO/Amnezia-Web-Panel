@@ -422,10 +422,11 @@ exit 1
         return self.ssh.run_sudo_command(f"sh -c {_q(wait_script)}", timeout=330)
 
     def install_protocol(self, protocol_type='nginx', port=None, email=None, domain=None):
+        from managers.port_validation import validate_port
+        port = validate_port(self.DEFAULT_PORT if port is None else port)
         if not self.check_docker_installed():
             return {'status': 'error', 'message': 'Docker not installed'}
 
-        port = int(port or self.DEFAULT_PORT)
         if port == 80:
             return {'status': 'error', 'message': 'Port 80 is reserved for Let\'s Encrypt validation'}
         domain = self._validate_domain(domain)

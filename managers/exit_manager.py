@@ -173,6 +173,8 @@ class ExitManager(AWGManager):
         """transit0.conf. Panel metadata lives inside [Interface] as comments
         (remove_client() splits the file on `[` and would drop anything before
         the first section)."""
+        from managers.port_validation import canonical_port
+        port = canonical_port(port)
         return (
             "[Interface]\n"
             "# Managed by Amnezia Web Panel - exit node transit endpoint\n"
@@ -201,9 +203,13 @@ class ExitManager(AWGManager):
         so dropping them would silently break every exit link on the next
         reinstall or settings change.
 
-        The script body is embedded in ``bash -c '...'``, so it must not contain
-        a single quote: only double quotes are safe in here.
+        The script body is passed to ``bash -c`` as one ``shlex.quote``-d
+        argument: a single quote in the script is data, not a way out of the
+        quoting. The port is re-validated here, not trusted from the caller.
         """
+        from managers.port_validation import canonical_port
+        import shlex
+        port = canonical_port(port)
         script = f"""
 set -e
 mkdir -p {self.CONFIG_DIR} && cd {self.CONFIG_DIR} && umask 077
@@ -220,7 +226,7 @@ if [ -n "$PEERS" ]; then
 fi
 """
         out, err, code = self.ssh.run_sudo_command(
-            f"docker exec -i {self.CONTAINER_NAME} bash -c '{script}'"
+            f"docker exec -i {self.CONTAINER_NAME} bash -c {shlex.quote(script)}"
         )
         if code != 0:
             raise RuntimeError(f"Failed to configure the transit endpoint: {err}")
@@ -236,7 +242,8 @@ fi
         to the 3.1 key set (header protection, random trailers, content
         padding); entry nodes must speak 3.1 to link to such an exit.
         """
-        port = str(port or EXIT_DEFAULTS['port']).strip()
+        from managers.port_validation import canonical_port
+        port = canonical_port(EXIT_DEFAULTS['port'] if port is None else port)
         try:
             net = ipaddress.ip_network(subnet or EXIT_DEFAULTS['subnet'], strict=False)
         except ValueError:
@@ -422,7 +429,9 @@ fi
             info['applied'] = 'unchanged'
             info['backend'] = self.transit_backend()
             return info
-        port = info.get('port') or EXIT_DEFAULTS['port']
+        from managers.port_validation import canonical_port
+        port = canonical_port(
+            EXIT_DEFAULTS['port'] if info.get('port') is None else info.get('port'))
         subnet = info.get('subnet') or EXIT_DEFAULTS['subnet']
         net = ipaddress.ip_network(subnet, strict=False)
         params = generate_transit_params(awg3=bool(awg3)) if obfuscation else None

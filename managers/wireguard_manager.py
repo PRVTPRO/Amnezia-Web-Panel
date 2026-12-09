@@ -186,6 +186,11 @@ iptables -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -A FORWARD -j DOCKER-
         """
         if port is None:
             port = WG_DEFAULTS['port']
+        # The port is interpolated into `docker run -p` and the start script;
+        # only 1..65535 may get through.
+        from managers.port_validation import canonical_port
+        from shlex import quote as _shell_quote
+        port = canonical_port(port)
 
         results = []
 
@@ -249,7 +254,7 @@ iptables -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -A FORWARD -j DOCKER-
 --privileged \
 --cap-add=NET_ADMIN \
 --cap-add=SYS_MODULE \
--p {port}:{port}/udp \
+-p {_shell_quote(f'{port}:{port}/udp')} \
 -v /lib/modules:/lib/modules \
 --sysctl="net.ipv4.conf.all.src_valid_mark=1" \
 --name {self.CONTAINER_NAME} \
@@ -313,6 +318,9 @@ iptables -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -A FORWARD -j DOCKER-
 
     def _configure_container(self, port):
         """Configure the WireGuard container (generate keys and server config)."""
+        from managers.port_validation import canonical_port
+        import shlex
+        port = canonical_port(port)
         subnet_ip = WG_DEFAULTS['subnet_ip']
         subnet_cidr = WG_DEFAULTS['subnet_cidr']
 
@@ -336,7 +344,7 @@ ListenPort = {port}
 EOF
 """
         out, err, code = self.ssh.run_sudo_command(
-            f"docker exec -i {self.CONTAINER_NAME} bash -c '{config_script}'"
+            f"docker exec -i {self.CONTAINER_NAME} bash -c {shlex.quote(config_script)}"
         )
         if code != 0:
             raise RuntimeError(f"Failed to configure container: {err}")

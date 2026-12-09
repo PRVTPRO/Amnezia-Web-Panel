@@ -170,6 +170,8 @@ docker compose version
 
     def install_protocol(self, protocol_type='telemt', port='443', tls_emulation=True, tls_domain="",
                          max_connections=0, public_host=None, public_port=None):
+        from managers.port_validation import validate_port
+        port = str(validate_port(port))
         results = []
         if not self.check_docker_installed():
             results.append("Installing Docker...")
