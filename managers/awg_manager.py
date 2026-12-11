@@ -2478,12 +2478,9 @@ docker --version
         containers = []
         for proto in protocol_types:
             cname = self._container_name(proto)
+            # _snapshot_state уже ходил в docker_container_state: при None
+            # повторный вызов лишь дублирует docker ps на деградировавшем хосте.
             state = self._snapshot_state(cname)
-            if state is None:
-                try:
-                    state = self.ssh.docker_container_state(cname)
-                except Exception:
-                    state = None
             if state and state[1]:
                 containers.append(cname)
         if not containers:
@@ -2817,12 +2814,9 @@ docker --version
         containers = []
         for proto in protocol_types:
             cname = self._container_name(proto)
+            # _snapshot_state уже ходил в docker_container_state: при None
+            # повторный вызов лишь дублирует docker ps на деградировавшем хосте.
             state = self._snapshot_state(cname)
-            if state is None:
-                try:
-                    state = self.ssh.docker_container_state(cname)
-                except Exception:
-                    state = None
             if state and state[1]:
                 containers.append(cname)
         if not containers:

@@ -491,5 +491,22 @@ class WireGuardInvalidationTests(unittest.TestCase):
         self.assertGreater(fake.ps_calls, before)
 
 
+class PrefetchNoDoubleSnapshotTests(unittest.TestCase):
+    def test_failed_snapshot_probed_once_per_container(self):
+        from managers.awg_manager import AWGManager
+
+        class DegradedSSH:
+            def __init__(self):
+                self.state_calls = 0
+
+            def docker_container_state(self, name):
+                self.state_calls += 1
+                return None  # снимок недоступен: каждый вызов = docker ps
+
+        ssh = DegradedSSH()
+        AWGManager(ssh).prefetch_awg_state(['awg3', 'awg2'])
+        self.assertEqual(ssh.state_calls, 2)
+
+
 if __name__ == '__main__':
     unittest.main()
