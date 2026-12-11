@@ -81,10 +81,28 @@ class TelemtManager:
         out, _, _ = self.ssh.run_command(f"docker ps -a --filter name=^{self.container_name}$ --format '{{{{.Names}}}}'")
         return out.strip() == self.container_name
 
+    def _invalidate_snapshot(self):
+        fn = getattr(self.ssh, 'docker_ps_invalidate', None)
+        if fn:
+            try:
+                fn()
+            except Exception:
+                pass
+
     def get_server_status(self, protocol_type):
         exists = self.check_protocol_installed()
-        out, _, _ = self.ssh.run_command(f"docker inspect -f '{{{{.State.Running}}}}' {self.container_name} 2>/dev/null")
-        is_running = out.strip().lower() == 'true'
+        _st_fn = getattr(self.ssh, 'docker_container_state', None)
+        _st = None
+        if _st_fn:
+            try:
+                _st = _st_fn(self.container_name)
+            except Exception:
+                _st = None
+        if _st is not None:
+            is_running = _st[1]
+        else:
+            out, _, _ = self.ssh.run_command(f"docker inspect -f '{{{{.State.Running}}}}' {self.container_name} 2>/dev/null")
+            is_running = out.strip().lower() == 'true'
         
         status = {
             'container_exists': exists,
@@ -302,8 +320,11 @@ docker compose version
         return params
 
     def remove_container(self, protocol_type=None):
-        self.ssh.run_sudo_command(f"docker rm -f {self.container_name}")
-        self.ssh.run_sudo_command(f"rm -rf {self.remote_dir}")
+        try:
+            self.ssh.run_sudo_command(f"docker rm -f {self.container_name}")
+            self.ssh.run_sudo_command(f"rm -rf {self.remote_dir}")
+        finally:
+            self._invalidate_snapshot()
 
     def get_clients(self, protocol_type):
         api_data = {}

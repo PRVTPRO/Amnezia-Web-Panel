@@ -6244,11 +6244,17 @@ PersistentKeepalive = 25
         dns1 = AWG_DEFAULTS['dns1']
         dns2 = AWG_DEFAULTS['dns2']
         try:
-            out, _, _ = self.ssh.run_sudo_command(
-                "docker ps -a --filter name=^amnezia-dns$ --format '{{.Names}}'"
-            )
-            if 'amnezia-dns' in out:
-                dns1 = '172.29.172.254'
+            state_fn = getattr(self.ssh, 'docker_container_state', None)
+            state = state_fn('amnezia-dns') if state_fn else None
+            if state is not None:
+                if state[0]:
+                    dns1 = '172.29.172.254'
+            else:
+                out, _, _ = self.ssh.run_sudo_command(
+                    "docker ps -a --filter name=^amnezia-dns$ --format '{{.Names}}'"
+                )
+                if 'amnezia-dns' in out:
+                    dns1 = '172.29.172.254'
         except Exception:
             pass
         return f"{dns1}, {dns2}"

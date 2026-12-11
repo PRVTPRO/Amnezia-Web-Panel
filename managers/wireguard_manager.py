@@ -130,6 +130,14 @@ docker --version
             raise RuntimeError(f"Failed to install Docker: {err}")
         return out
 
+    def _invalidate_snapshot(self):
+        fn = getattr(self.ssh, 'docker_ps_invalidate', None)
+        if fn:
+            try:
+                fn()
+            except Exception:
+                pass
+
     def check_container_running(self):
         """Check if WireGuard container is running."""
         _st_fn = getattr(self.ssh, 'docker_container_state', None)
@@ -412,19 +420,22 @@ tail -f /dev/null
 
     def remove_container(self):
         """Remove WireGuard container."""
-        self.ssh.run_sudo_command(f"docker stop {self.CONTAINER_NAME}")
-        out, err, code = self.ssh.run_sudo_command(f"docker rm -fv {self.CONTAINER_NAME}")
-        detail = ((err or out) or '').strip()
-        container_gone = code == 0 or 'no such container' in detail.lower()
-        self.ssh.run_sudo_command(f"docker rmi {self.CONTAINER_NAME}")
-        # Remove the generated build context as well: it only ever holds the
-        # Dockerfile that the next install rewrites, so leaving it behind turns
-        # every uninstall into a leftover /opt/amnezia/amnezia-wireguard dir.
-        # Peer state (wg0.conf, clientsTable) is read through the container and
-        # is not kept here.
-        if container_gone:
-            self.ssh.run_sudo_command(f"rm -rf /opt/amnezia/{self.CONTAINER_NAME}")
-        return True
+        try:
+            self.ssh.run_sudo_command(f"docker stop {self.CONTAINER_NAME}")
+            out, err, code = self.ssh.run_sudo_command(f"docker rm -fv {self.CONTAINER_NAME}")
+            detail = ((err or out) or '').strip()
+            container_gone = code == 0 or 'no such container' in detail.lower()
+            self.ssh.run_sudo_command(f"docker rmi {self.CONTAINER_NAME}")
+            # Remove the generated build context as well: it only ever holds the
+            # Dockerfile that the next install rewrites, so leaving it behind turns
+            # every uninstall into a leftover /opt/amnezia/amnezia-wireguard dir.
+            # Peer state (wg0.conf, clientsTable) is read through the container and
+            # is not kept here.
+            if container_gone:
+                self.ssh.run_sudo_command(f"rm -rf /opt/amnezia/{self.CONTAINER_NAME}")
+            return True
+        finally:
+            self._invalidate_snapshot()
 
     # ===================== CLIENT MANAGEMENT =====================
 
@@ -1188,9 +1199,20 @@ AllowedIPs = {client_ip}/32
             pass
         dns1 = WG_DEFAULTS['dns1']
         dns2 = WG_DEFAULTS['dns2']
-        out, _, _ = self.ssh.run_sudo_command("docker ps -a --filter name=^amnezia-dns$ --format '{{.Names}}'")
-        if 'amnezia-dns' in out:
-            dns1 = '172.29.172.254'
+        _st_fn = getattr(self.ssh, 'docker_container_state', None)
+        _st = None
+        if _st_fn:
+            try:
+                _st = _st_fn('amnezia-dns')
+            except Exception:
+                _st = None
+        if _st is not None:
+            if _st[0]:
+                dns1 = '172.29.172.254'
+        else:
+            out, _, _ = self.ssh.run_sudo_command("docker ps -a --filter name=^amnezia-dns$ --format '{{.Names}}'")
+            if 'amnezia-dns' in out:
+                dns1 = '172.29.172.254'
         return f"{dns1}, {dns2}"
 
     @_serialized_table_write

@@ -324,10 +324,23 @@ class XrayManager:
         return 'active' in out2 or 'running' in out2.lower()
 
     def check_container_running(self):
+        _st_fn = getattr(self.ssh, 'docker_container_state', None)
+        if _st_fn:
+            _st = _st_fn(self.container_name)
+            if _st is not None:
+                return _st[1]
         out, _, _ = self.ssh.run_sudo_command(
             f"docker ps --filter name=^{self.container_name}$ --format '{{{{.Status}}}}'"
         )
         return 'Up' in out
+
+    def _invalidate_snapshot(self):
+        fn = getattr(self.ssh, 'docker_ps_invalidate', None)
+        if fn:
+            try:
+                fn()
+            except Exception:
+                pass
 
     def check_protocol_installed(self):
         _st_fn = getattr(self.ssh, 'docker_container_state', None)
@@ -782,30 +795,33 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         return {'status': 'success', 'protocol': self.protocol, 'port': port, 'log': results}
 
     def remove_container(self):
-        commands = (
-            (f"docker stop {self.container_name}", 'no such container'),
-            (f"docker rm -fv {self.container_name}", 'no such container'),
-        )
-        for command, absent_marker in commands:
-            out, err, code = self.ssh.run_sudo_command(command)
-            detail = (err or out or '').strip()
-            if code != 0 and absent_marker not in detail.lower():
-                raise RuntimeError(f"Xray uninstall failed: {detail or f'exit code {code}'}")
-        # Images are named per instance (amnezia-xray, amnezia-xray-2, ...), so
-        # the image belongs to this instance and must go with it. Re-tagged or
-        # shared images are still safe: never remove one another container uses.
-        if not self._image_in_use():
-            out, err, code = self.ssh.run_sudo_command(f"docker rmi {self.image_name}")
-            detail = (err or out or '').strip().lower()
-            if (code != 0 and 'no such image' not in detail
-                    and 'image is being used' not in detail):
-                raise RuntimeError(
-                    f"Xray uninstall failed: {detail or f'exit code {code}'}")
-        # The build context carries a single generated Dockerfile; the next
-        # install recreates it from scratch (--no-cache --pull). Drop it so an
-        # uninstalled instance leaves no /opt/amnezia/<container> directory.
-        self.ssh.run_sudo_command(f"rm -rf /opt/amnezia/{self.container_name}")
-        return True
+        try:
+            commands = (
+                (f"docker stop {self.container_name}", 'no such container'),
+                (f"docker rm -fv {self.container_name}", 'no such container'),
+            )
+            for command, absent_marker in commands:
+                out, err, code = self.ssh.run_sudo_command(command)
+                detail = (err or out or '').strip()
+                if code != 0 and absent_marker not in detail.lower():
+                    raise RuntimeError(f"Xray uninstall failed: {detail or f'exit code {code}'}")
+            # Images are named per instance (amnezia-xray, amnezia-xray-2, ...), so
+            # the image belongs to this instance and must go with it. Re-tagged or
+            # shared images are still safe: never remove one another container uses.
+            if not self._image_in_use():
+                out, err, code = self.ssh.run_sudo_command(f"docker rmi {self.image_name}")
+                detail = (err or out or '').strip().lower()
+                if (code != 0 and 'no such image' not in detail
+                        and 'image is being used' not in detail):
+                    raise RuntimeError(
+                        f"Xray uninstall failed: {detail or f'exit code {code}'}")
+            # The build context carries a single generated Dockerfile; the next
+            # install recreates it from scratch (--no-cache --pull). Drop it so an
+            # uninstalled instance leaves no /opt/amnezia/<container> directory.
+            self.ssh.run_sudo_command(f"rm -rf /opt/amnezia/{self.container_name}")
+            return True
+        finally:
+            self._invalidate_snapshot()
 
     def _image_in_use(self):
         """True when some container on the host still runs/uses our image."""
