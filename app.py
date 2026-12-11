@@ -3877,6 +3877,16 @@ def public_servers(servers):
     return out
 
 
+# T016 display cache is DISABLED for the /users snapshot by default:
+# on the production-size data.json (891 KB) a cache hit (deepcopy,
+# median 23.09 ms) measured slower than a fresh open+json.load
+# (median 17.24 ms), so the numbers do not justify the risk there
+# (see specs/002-code-audit-optimization/p2-t016-measurement.md).
+# load_display_data_cached() remains an opt-in API; flipping this flag
+# is the explicit opt-in for its single approved consumer.
+DISPLAY_CACHE_ENABLED = False
+
+
 def load_display_data_cached():
     """Opt-in display-only read (T016): generation+mtime cached load_data.
 
@@ -5825,9 +5835,11 @@ async def users_display_snapshot_middleware(request, call_next):
         return denied
     try:
         # The single approved T016 consumer: display-only /users snapshot.
-        # Sync file I/O + JSON parse must not block the event loop.
-        request.state.display_data_snapshot = await asyncio.to_thread(
-            load_display_data_cached)
+        # Sync file I/O + JSON parse must not block the event loop. Cache
+        # is disabled by default (DISPLAY_CACHE_ENABLED): prod-size
+        # measurement showed hits slower than a fresh parse.
+        reader = load_display_data_cached if DISPLAY_CACHE_ENABLED else load_data
+        request.state.display_data_snapshot = await asyncio.to_thread(reader)
     except Exception:
         # Fall back to the pre-pilot behaviour: handler/auth loads surface
         # the same error they would have raised without the snapshot.

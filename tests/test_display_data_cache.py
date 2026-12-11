@@ -322,9 +322,11 @@ class DisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         conn = next(c for c in healed['user_connections'] if c['id'] == 'orphan1')
         self.assertEqual(conn['user_id'], 'u1x')
 
-    async def test_warm_users_consumer_costs_one_physical_read(self):
-        # Prime the display cache, then a full middleware+handler pass over
-        # GET /users must pay only the fresh auth read (load_data count 1).
+    async def test_users_consumer_costs_two_physical_reads_when_cache_disabled(self):
+        # DISPLAY_CACHE_ENABLED is False (prod-size measurement: cache hit
+        # slower than fresh parse), so even with a primed cache the
+        # middleware reads load_data() for the snapshot and the handler
+        # pays its fresh auth read: 2 physical reads, T015 level.
         self.write_raw(base_doc())
         self.normalize()
         panel.load_display_data_cached()
@@ -347,51 +349,8 @@ class DisplayCacheTests(unittest.IsolatedAsyncioTestCase):
             response = await panel.users_display_snapshot_middleware(
                 request, call_next)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(calls['n'], 1)
+        self.assertEqual(calls['n'], 2)
 
-
-    def test_writer_between_load_and_put_save_data_same_stat_not_cached(self):
-        stat = self.prime_with_generation()
-        peer_recovery.bump_display_generation(panel.DATA_FILE)
-        original_load = panel.load_data
-
-        def intervening_load():
-            doc = original_load()
-            writer_doc = original_load()
-            writer_doc['settings']['appearance']['title'] = 'BBBB'
-            panel.save_data(writer_doc)
-            self.restore_stat(stat)
-            return doc
-
-        with mock.patch.object(panel, 'load_data', intervening_load):
-            first = panel.load_display_data_cached()
-        self.assertEqual(self.title(first), 'AAAA')
-        second = panel.load_display_data_cached()
-        self.assertEqual(self.title(second), 'BBBB')
-
-    def test_writer_between_load_and_put_commit_same_stat_not_cached(self):
-        stat = self.prime_with_generation()
-        peer_recovery.bump_display_generation(panel.DATA_FILE)
-        original_load = panel.load_data
-
-        def intervening_load():
-            doc = original_load()
-            writer_doc = original_load()
-            writer_doc['settings']['appearance']['title'] = 'BBBB'
-            before = Path(panel.DATA_FILE).read_bytes()
-            store = peer_recovery.RecoveryStore(panel.DATA_FILE)
-            result = store.commit(
-                uuid.uuid4().hex, 'admin', 'test_kind',
-                panel.recovery_digest({'title': 'BBBB'}), before, writer_doc)
-            self.assertEqual(result['status'], 'success')
-            self.restore_stat(stat)
-            return doc
-
-        with mock.patch.object(panel, 'load_data', intervening_load):
-            first = panel.load_display_data_cached()
-        self.assertEqual(self.title(first), 'AAAA')
-        second = panel.load_display_data_cached()
-        self.assertEqual(self.title(second), 'BBBB')
 
     def test_cold_refill_storm_with_identical_stat_never_stale_after_writer(self):
         stat = self.prime_with_generation()
@@ -526,70 +485,6 @@ class DisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.title(final), last_title['t'])
 
 
-    def test_commit_holds_state_file_lock_across_data_replace(self):
-        # Review MEDIUM: RecoveryStore.commit must hold STATE_FILE_LOCK
-        # across check+replace+bump itself, so a save_data writer cannot
-        # interleave between the before-hash check and the replacement
-        # when the caller did not take the lock.
-        self.prime_with_generation()
-        op_id = uuid.uuid4().hex
-        commit_doc = panel.load_data()
-        commit_doc['settings']['appearance']['title'] = 'CCCC'
-        before = Path(panel.DATA_FILE).read_bytes()
-        entered = threading.Event()
-        release = threading.Event()
-        original_atomic = peer_recovery.atomic_bytes
-
-        def pausing_atomic_bytes(path, raw):
-            if str(path) == str(panel.DATA_FILE) and not entered.is_set():
-                entered.set()
-                release.wait(timeout=10)
-            return original_atomic(path, raw)
-
-        commit_errors = []
-
-        def run_commit():
-            try:
-                panel.commit_finalize(
-                    panel.DATA_FILE, op_id, 'admin', 'test_kind',
-                    panel.recovery_digest({'title': 'CCCC'}),
-                    before, commit_doc)
-            except Exception as exc:  # noqa: BLE001 - asserted below
-                commit_errors.append(exc)
-
-        writer_done = threading.Event()
-        writer_errors = []
-
-        def run_writer():
-            try:
-                doc = panel.load_data()
-                doc['settings']['appearance']['title'] = 'BBBB'
-                doc[peer_recovery.GENERATION] = op_id
-                panel.save_data(doc)
-            except Exception as exc:  # noqa: BLE001 - asserted below
-                writer_errors.append(exc)
-            finally:
-                writer_done.set()
-
-        with mock.patch.object(peer_recovery, 'atomic_bytes', pausing_atomic_bytes):
-            commit_thread = threading.Thread(target=run_commit)
-            commit_thread.start()
-            self.assertTrue(entered.wait(timeout=10))
-            writer_thread = threading.Thread(target=run_writer)
-            writer_thread.start()
-            self.assertFalse(
-                writer_done.wait(timeout=1.0),
-                'save_data writer interleaved inside commit replace window')
-            release.set()
-            commit_thread.join(timeout=30)
-            writer_thread.join(timeout=30)
-        self.assertFalse(commit_thread.is_alive())
-        self.assertFalse(writer_thread.is_alive())
-        self.assertEqual(commit_errors, [])
-        self.assertEqual(writer_errors, [])
-        self.assertEqual(self.title(panel.load_data()), 'BBBB')
-        self.assertEqual(self.title(panel.load_display_data_cached()), 'BBBB')
-
 
     def test_commit_holds_state_file_lock_across_data_replace(self):
         # Review MEDIUM: RecoveryStore.commit must hold STATE_FILE_LOCK
@@ -653,28 +548,6 @@ class DisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(writer_errors, [])
         self.assertEqual(self.title(panel.load_data()), 'BBBB')
 
-
-    def test_registry_prunes_entries_for_missing_files(self):
-        paths = []
-        for i in range(10):
-            path = Path(self.tmp.name) / f'prune-{i}.json'
-            path.write_text(json.dumps(base_doc(title=f'T{i:03d}')),
-                            encoding='utf-8')
-            paths.append(path)
-        for path in paths[:9]:
-            st = os.stat(path)
-            self.assertTrue(peer_recovery.display_cache_put(
-                str(path), {'x': 1}, st.st_mtime_ns, st.st_size,
-                peer_recovery.display_generation(str(path))))
-        first_key = os.path.abspath(str(paths[0]))
-        self.assertIn(first_key, peer_recovery._DISPLAY_CACHE)
-        paths[0].unlink()
-        st = os.stat(paths[9])
-        self.assertTrue(peer_recovery.display_cache_put(
-            str(paths[9]), {'x': 2}, st.st_mtime_ns, st.st_size,
-            peer_recovery.display_generation(str(paths[9]))))
-        self.assertNotIn(first_key, peer_recovery._DISPLAY_CACHE)
-        self.assertIsNone(peer_recovery.display_cache_get(str(paths[0])))
 
 
     def test_registry_prunes_entries_for_missing_files(self):

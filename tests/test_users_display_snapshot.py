@@ -285,7 +285,7 @@ class SnapshotMiddlewareTests(DisplaySnapshotTestCase):
             method='GET', url=SimpleNamespace(path='/users'),
             session={}, cookies={}, headers={}, state=SimpleNamespace())
         calls = []
-        with mock.patch.object(panel, 'load_display_data_cached', fake_load):
+        with mock.patch.object(panel, 'load_data', fake_load):
             await self.run_middleware(request, calls)
         self.assertIsNotNone(seen['ident'])
         self.assertNotEqual(seen['ident'], threading.get_ident())
