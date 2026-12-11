@@ -82,6 +82,15 @@ class FakeSSH:
     def run_sudo_command(self, command, **kwargs):
         cmd = command.strip()
         self.commands.append(cmd)
+        if 'AWP_WAIT_CORE' in cmd:
+            # T011: удалённый poll возвращает READY только когда контейнер
+            # запущен с целевой версией из самой команды опроса.
+            match = re.search(r'target=([0-9A-Za-z.\-]*)', cmd)
+            target = match.group(1) if match else ''
+            if self.container_running and (
+                    not target or self.container_version == target):
+                return f'READY {self.container_version}\n', '', 0
+            return 'TIMEOUT state=false\n', '', 1
         if cmd.startswith('sleep'):
             return '', '', 0
         if 'xray run -test' in cmd:

@@ -399,6 +399,56 @@ class XrayManager:
                 % (machine or 'unknown', ', '.join(sorted(XRAY_ARCH_ZIPS))))
         return machine, arch
 
+    def _wait_for_core(self, target_version=None, timeout_sec=30):
+        """One bounded remote poll for a freshly started core.
+
+        The first check runs immediately (no fixed panel-side sleep), then
+        the remote loop sleeps 1s between checks, bounded by ``timeout_sec``.
+        Ready only when the container reports running and — if a target is
+        given — the exact target version; a growing restart counter fails
+        fast as a crash-loop. Returns ``(ready, version, verdict)``.
+        This does not replace ``_restart_core`` and its stability checks.
+        """
+        target = (target_version or '').lstrip('v')
+        # Version token is embedded unquoted (charset-checked) so the value
+        # stays readable in the sent command; anything odd becomes empty.
+        if not re.fullmatch(r'[0-9][0-9A-Za-z.\-]*', target or ''):
+            target = ''
+        script = (
+            'AWP_WAIT_CORE=1; '
+            f'name={shlex.quote(self.container_name)}; '
+            f'target={target}; '
+            'rc0=$(docker inspect -f \'{{.RestartCount}}\' "$name" 2>/dev/null); '
+            'case "$rc0" in \'\'|*[!0-9]*) rc0=-1;; esac; '
+            'last_state=\'\'; last_ver=\'\'; i=0; '
+            f'while [ $i -lt {int(timeout_sec)} ]; do '
+            'last_state=$(docker inspect -f \'{{.State.Running}}\' "$name" 2>/dev/null); '
+            'rc=$(docker inspect -f \'{{.RestartCount}}\' "$name" 2>/dev/null); '
+            'case "$rc" in \'\'|*[!0-9]*) rc=-1;; esac; '
+            'if [ "$rc0" -ge 0 ] && [ "$rc" -gt "$rc0" ]; then '
+            'echo "TIMEOUT crash-loop restarts $rc0->$rc"; exit 1; fi; '
+            'if [ "$last_state" = "true" ]; then '
+            'last_ver=$(docker exec "$name" /usr/bin/xray version 2>/dev/null '
+            '| sed -n \'s/^Xray \\(v*[0-9][^ ]*\\).*/\\1/p\' | head -n 1); '
+            'last_ver=${last_ver#v}; '
+            'if [ -z "$target" ] || [ "$last_ver" = "$target" ]; then '
+            'echo "READY $last_ver"; exit 0; fi; fi; '
+            'i=$((i+1)); '
+            f'if [ $i -lt {int(timeout_sec)} ]; then sleep 1; fi; '
+            'done; '
+            'echo "TIMEOUT state=$last_state version=$last_ver"; exit 1'
+        )
+        out, err, code = self.ssh.run_sudo_command(
+            f'bash -c {shlex.quote(script)}', timeout=int(timeout_sec) + 30)
+        verdict = ''
+        for line in (out or '').splitlines():
+            if line.startswith('READY'):
+                parts = line.split()
+                return True, (parts[1] if len(parts) > 1 else ''), line.strip()
+            if line.startswith('TIMEOUT'):
+                verdict = line.strip()
+        return False, None, verdict or (err or f'exit code {code}').strip()
+
     def update_core(self, target_release, progress=None, ingress_ip=None):
         """Rebuild the image with ``target_release`` and recreate the container.
 
@@ -468,22 +518,19 @@ class XrayManager:
         if code != 0:
             raise RuntimeError(f"Failed to run the new container: {err}")
 
-        def running_target_version():
-            self.ssh.run_sudo_command("sleep 3")
-            if not self.check_container_running():
-                return None
-            return self.get_core_version()
-
         report('check', 'waiting for the core to start')
-        version_now = running_target_version()
-        if (version_now or '').lstrip('v') != target_release.lstrip('v'):
-            report('error', f"the new core did not start (got {version_now or 'nothing'}); rolling back")
+        ready, version_now, verdict = self._wait_for_core(
+            target_release.lstrip('v'))
+        if not ready or (version_now or '').lstrip('v') != target_release.lstrip('v'):
+            report('error', f"the new core did not start ({verdict or version_now or 'nothing'}); rolling back")
             self.ssh.run_sudo_command(f"docker rm -fv {self.container_name}")
             self.ssh.run_sudo_command(
                 f"docker tag {self.image_name}:previous {self.image_name}")
             _, err, code = self.ssh.run_sudo_command(run_cmd)
             if code != 0:
+                self._invalidate_snapshot()
                 raise RuntimeError(f"rollback failed: {err}")
+            self._invalidate_snapshot()
             return {
                 'status': 'error',
                 'message': (f"Xray-core {target_release} did not start; "
@@ -493,6 +540,7 @@ class XrayManager:
             }
 
         # Success: retire the backup tag (the old image becomes dangling).
+        self._invalidate_snapshot()
         self.ssh.run_sudo_command(f"docker rmi {self.image_name}:previous")
         report('done', f"Xray-core is now {target_release}")
         return {
@@ -597,17 +645,23 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             _, plain_err, plain_code = self.ssh.run_sudo_command(
                 self._container_run_cmd(port))
             if plain_code != 0:
+                self._invalidate_snapshot()
                 raise RuntimeError(f"Failed to run the container: {err}")
+            self._invalidate_snapshot()
             raise RuntimeError(
                 f"Failed to publish the ports on {ingress_ip} ({err}) - "
                 "the container was restored without the binding")
         if code != 0:
+            self._invalidate_snapshot()
             raise RuntimeError(f"Failed to run the container: {err}")
         self.ssh.run_sudo_command(
             f"docker network connect amnezia-dns-net {self.container_name} || true")
-        self.ssh.run_sudo_command("sleep 3")
-        if not self.check_container_running():
-            raise RuntimeError("the container did not start after the recreation")
+        ready, _version, verdict = self._wait_for_core()
+        self._invalidate_snapshot()
+        if not ready:
+            raise RuntimeError(
+                "the container did not start after the recreation"
+                + (f" ({verdict})" if verdict else ""))
         return {'port': int(port)}
 
     def install_protocol(self, port=443, site_name='yahoo.com', transport='tcp',
