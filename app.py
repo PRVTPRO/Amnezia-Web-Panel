@@ -13154,9 +13154,14 @@ def api_instance_ipv6(request: Request, server_id: int, proto: str,
                     daemon=True).start()
             except Exception:
                 logger.exception("Failed to start IPv6 rebuild thread")
-                store.update(operation['id'], state='failed', reason='internal_error')
-                lock.release()
-                _aux_release(server_id, instance_token)
+                try:
+                    store.update(operation['id'], state='failed',
+                                 reason='internal_error')
+                except Exception:
+                    logger.exception("Could not record the failed IPv6 operation")
+                finally:
+                    lock.release()
+                    _aux_release(server_id, instance_token)
                 return JSONResponse({'error': 'internal_error', 'code': 'internal_error'}, status_code=500)
             return JSONResponse({'op_id': operation['id'], 'state': 'running'},
                                 status_code=202)
