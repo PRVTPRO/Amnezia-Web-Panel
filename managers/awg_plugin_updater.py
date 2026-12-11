@@ -452,20 +452,31 @@ class AwgPluginUpdater:
         """
         containers = containers if containers is not None else self._go_containers()
         marker = _group_marker()
-        parts = ['p="%s"' % marker]
+        # Inspect в shell выполняется только пока found=0 (ни бинарь этого
+        # контейнера, ни предыдущий ответ ещё не дали версию) — та же
+        # семантика общего набора, но без лишних inspect-вызовов.
+        parts = ['p="%s"' % marker, 'found=0']
         for name, _image in containers:
             quoted = shlex.quote(name)
             parts.append(
-                'docker exec %s sh -c '
+                'out=$(docker exec ' + quoted + ' sh -c '
                 '"amneziawg-go --version 2>/dev/null || wg --version 2>/dev/null" '
-                '2>/dev/null || true; echo "$p!BIN_%s $?"' % (quoted, name))
-            parts.append(
-                "docker inspect --format '{{index .Config.Labels "
-                "\"org.opencontainers.image.version\"}}' %s "
-                '2>/dev/null || true; echo "$p!LBL_%s $?"' % (quoted, name))
+                '2>/dev/null || true); printf \'%s\\n\' "$out"; '
+                'echo "$p!BIN_' + name + ' $?"; '
+                "if printf '%s' \"$out\" | grep -Eq "
+                "'[0-9]+\\.[0-9]+\\.[0-9]{8}'; then found=1; fi; "
+                'if [ "$found" = 0 ]; then '
+                'lout=$(docker inspect --format '
+                '\'{{index .Config.Labels "org.opencontainers.image.version"}}\' '
+                + quoted + ' 2>/dev/null || true); '
+                'printf \'%s\\n\' "$lout"; echo "$p!LBL_' + name + ' $?"; '
+                "if printf '%s' \"$lout\" | grep -Eq "
+                "'[0-9]+\\.[0-9]+\\.[0-9]{8}'; then found=1; fi; "
+                'else echo "$p!LBL_' + name + ' 0"; fi')
         parts.append('echo "$p!END 0"')
         command = '; '.join(parts)
-        out, _, _ = self._exec(command, timeout=60 + 120 * len(containers))
+        out, _, _ = self._exec(
+            command, timeout=min(300, 60 + 30 * len(containers)))
         sections, _codes = _parse_grouped(out, marker)
         damaged = 'END' not in sections or any(
             ('BIN_' + name) not in sections or ('LBL_' + name) not in sections

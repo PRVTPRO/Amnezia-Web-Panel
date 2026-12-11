@@ -36,6 +36,8 @@ class BatchSSH:
         self.applied_text = ''
         self.sysrc_text = ''
         self.drop = set()
+        self.timeouts = []
+        self.inspect_ran = []
 
     def _emit(self, marker, pairs):
         out = []
@@ -62,10 +64,23 @@ class BatchSSH:
             pairs.append(('END', ''))
             return self._emit(marker, pairs), '', 0
         if 'BIN_' in cmd:
+            # Симуляция shell-условия: inspect выполняется, только пока
+            # ни бинарь, ни уже спрошенный label не дали версию.
             pairs = []
+            found = False
             for name in self.bin_outputs:
-                pairs.append(('BIN_' + name, self.bin_outputs.get(name, '')))
-                pairs.append(('LBL_' + name, self.label_outputs.get(name, '')))
+                bin_out = self.bin_outputs.get(name, '')
+                pairs.append(('BIN_' + name, bin_out))
+                if re.search(r'\d+\.\d+\.\d{8}', bin_out or ''):
+                    found = True
+                if not found and 'found' in cmd:
+                    self.inspect_ran.append(name)
+                    label = self.label_outputs.get(name, '')
+                    pairs.append(('LBL_' + name, label))
+                    if re.search(r'\d+\.\d+\.\d{8}', label or ''):
+                        found = True
+                else:
+                    pairs.append(('LBL_' + name, ''))
             pairs.append(('END', ''))
             return self._emit(marker, pairs), '', 0
         if 'modinfo -F version' in cmd:
@@ -101,6 +116,7 @@ class BatchSSH:
 
     def run_command(self, cmd, timeout=60):
         self.commands.append(cmd)
+        self.timeouts.append(timeout)
         reply = self._group_reply(cmd)
         return reply if reply is not None else self._legacy_reply(cmd)
 
@@ -152,6 +168,29 @@ class BatchStatusTests(unittest.TestCase):
                       ('amnezia-awg3', 'img:latest')]
         result = AwgPluginUpdater(ssh)._userspace_version(containers)
         self.assertEqual(result, OLD)
+
+    def test_inspect_skipped_when_binary_already_answered(self):
+        ssh = BatchSSH()
+        ssh.bin_outputs = {'amnezia-awg2': 'amneziawg-go 0.0.20250522',
+                           'amnezia-awg3': 'amneziawg-go 0.0.20250606'}
+        ssh.label_outputs = {'amnezia-awg2': '3.1.20260101',
+                             'amnezia-awg3': '3.1.20261212'}
+        containers = [('amnezia-awg2', 'img:latest'),
+                      ('amnezia-awg3', 'img:latest')]
+        result = AwgPluginUpdater(ssh)._userspace_version(containers)
+        self.assertEqual(result, '0.0.20250606')
+        self.assertEqual(ssh.inspect_ran, [])
+        # Guard в самой команде: inspect только при found=0.
+        self.assertIn('found=0', ssh.commands[0])
+        self.assertIn('if [ "$found" = 0 ]', ssh.commands[0])
+
+    def test_group_timeout_narrowed_and_capped(self):
+        ssh = BatchSSH()
+        containers = [('amnezia-awg%d' % i, 'img:latest') for i in range(10)]
+        ssh.bin_outputs = {name: '' for name, _ in containers}
+        ssh.label_outputs = {name: '' for name, _ in containers}
+        AwgPluginUpdater(ssh)._userspace_version(containers)
+        self.assertEqual(ssh.timeouts, [300])
 
     def test_recorded_version_trusted_on_matching_srcversion(self):
         ssh = BatchSSH()
