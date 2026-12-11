@@ -2459,6 +2459,21 @@ docker --version
         fn = getattr(self.ssh, 'docker_container_state', None)
         return fn(container_name) if fn else None
 
+    def _running_direct(self, container_name):
+        """Direct docker ps probe used only when the snapshot is unavailable.
+
+        The snapshot and this probe answer different questions: the snapshot
+        is a cached fleet view, this is a fresh single-container check. Only a
+        successful query mentioning the exact container counts as running;
+        any failure keeps the previous degraded behaviour (skip it).
+        """
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+', container_name or ''):
+            return False
+        out, _err, code = self.ssh.run_sudo_command(
+            "docker ps --filter name=^%s$ --format '{{.Names}}'"
+            % container_name, timeout=30)
+        return code == 0 and container_name in (out or '').split()
+
     # ----- batched status prefetch: one SSH command for every AWG container -----
 
     def prefetch_awg_state(self, protocol_types, exit_protocols=None):
@@ -2478,10 +2493,13 @@ docker --version
         containers = []
         for proto in protocol_types:
             cname = self._container_name(proto)
-            # _snapshot_state уже ходил в docker_container_state: при None
-            # повторный вызов лишь дублирует docker ps на деградировавшем хосте.
             state = self._snapshot_state(cname)
-            if state and state[1]:
+            # A missing snapshot is not a stopped container: probe that one
+            # container directly instead of silently skipping it. A second
+            # docker_container_state() call would only repeat the failed
+            # snapshot, so the probe is a plain docker ps.
+            running = state[1] if state is not None else self._running_direct(cname)
+            if running:
                 containers.append(cname)
         if not containers:
             with _awg_batch_lock_of(self.ssh):
@@ -2814,10 +2832,13 @@ docker --version
         containers = []
         for proto in protocol_types:
             cname = self._container_name(proto)
-            # _snapshot_state уже ходил в docker_container_state: при None
-            # повторный вызов лишь дублирует docker ps на деградировавшем хосте.
             state = self._snapshot_state(cname)
-            if state and state[1]:
+            # A missing snapshot is not a stopped container: probe that one
+            # container directly instead of silently skipping it. A second
+            # docker_container_state() call would only repeat the failed
+            # snapshot, so the probe is a plain docker ps.
+            running = state[1] if state is not None else self._running_direct(cname)
+            if running:
                 containers.append(cname)
         if not containers:
             with _awg_batch_lock_of(self.ssh):

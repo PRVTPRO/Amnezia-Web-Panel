@@ -157,3 +157,55 @@ class RemoveInvalidatesTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class PrefetchFallbackTests(unittest.TestCase):
+    """A missing snapshot must not silently skip a running container.
+
+    The direct probe is a fresh single-container docker ps, not a second
+    (equally failed) snapshot call.
+    """
+
+    def make(self, snapshot_ok=True, running_name=None):
+        states = {running_name: (True, True)} if running_name and snapshot_ok else {}
+        direct = [('docker ps --filter', (running_name or '', '', 0))]
+        return FakeSSH(states, snapshot_ok=snapshot_ok, direct=direct)
+
+    def sent_commands(self, ssh):
+        return [c for c in ssh.commands if 'for c in' in c]
+
+    def test_awg_prefetch_probes_directly_when_snapshot_unavailable(self):
+        ssh = self.make(snapshot_ok=False, running_name='amnezia-awg')
+        AWGManager(ssh).prefetch_awg_state(['awg'])
+        sent = self.sent_commands(ssh)
+        self.assertEqual(len(sent), 1)
+        self.assertIn('amnezia-awg', sent[0])
+
+    def test_awg_prefetch_skips_when_snapshot_and_direct_fail(self):
+        ssh = FakeSSH(snapshot_ok=False, direct=[('docker ps --filter', ('', 'boom', 1))])
+        AWGManager(ssh).prefetch_awg_state(['awg'])
+        self.assertEqual(self.sent_commands(ssh), [])
+        self.assertEqual(ssh._awg_batch.get('containers'), {})
+
+    def test_awg_prefetch_uses_no_direct_probe_with_snapshot(self):
+        ssh = self.make(snapshot_ok=True, running_name='amnezia-awg')
+        AWGManager(ssh).prefetch_awg_state(['awg'])
+        self.assertEqual([c for c in ssh.commands if 'docker ps --filter' in c], [])
+
+    def test_ip_status_prefetch_probes_directly_when_snapshot_unavailable(self):
+        ssh = self.make(snapshot_ok=False, running_name='amnezia-awg')
+        AWGManager(ssh).prefetch_ip_status(['awg'])
+        sent = self.sent_commands(ssh)
+        self.assertEqual(len(sent), 1)
+        self.assertIn('amnezia-awg', sent[0])
+
+    def test_ip_status_prefetch_skips_when_snapshot_and_direct_fail(self):
+        ssh = FakeSSH(snapshot_ok=False, direct=[('docker ps --filter', ('', 'boom', 1))])
+        AWGManager(ssh).prefetch_ip_status(['awg'])
+        self.assertEqual(self.sent_commands(ssh), [])
+        self.assertEqual(ssh._awg_batch.get('containers'), {})
+
+    def test_ip_status_prefetch_uses_no_direct_probe_with_snapshot(self):
+        ssh = self.make(snapshot_ok=True, running_name='amnezia-awg')
+        AWGManager(ssh).prefetch_ip_status(['awg'])
+        self.assertEqual([c for c in ssh.commands if 'docker ps --filter' in c], [])
