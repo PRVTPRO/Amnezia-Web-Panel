@@ -3193,6 +3193,10 @@ class SmartRouteManager:
                 # Age is measured against the host clock: a skewed panel must
                 # not invent a multi-hour delay out of a few minutes of drift.
                 timer_age_sec = max(0, host_now - last_trigger_ts)
+            else:
+                # TS известен, а часы хоста потеряны: возраст честно unknown,
+                # и это деградация, а не здоровый таймер.
+                section_degraded.append('timer age unknown')
         timer_armed = bool(next_run)
         timer_stale = bool(
             not timer_armed

@@ -162,6 +162,8 @@ class HostStatusBatchTests(unittest.TestCase):
         self.assertIsNone(status['timer_age_sec'])
         self.assertFalse(any('timer stamp' in r
                              for r in status['degraded_reasons']))
+        self.assertFalse(any('timer age unknown' in r
+                             for r in status['degraded_reasons']))
 
     def test_stamp_without_host_clock_age_unknown_no_panel_clock(self):
         ssh = BatchSSH()
@@ -170,6 +172,9 @@ class HostStatusBatchTests(unittest.TestCase):
         self.assertIsNone(status['timer_age_sec'])
         self.assertEqual(status['last_trigger'], datetime.fromtimestamp(
             1760000000, timezone.utc).isoformat(timespec='seconds'))
+        # Известный TS без часов хоста — деградация, а не здоровый таймер.
+        self.assertIn('timer age unknown', status['degraded_reasons'])
+        self.assertFalse(status['timer_stale'])
 
 
 if __name__ == '__main__':
