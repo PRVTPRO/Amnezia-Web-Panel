@@ -728,7 +728,11 @@ class TorrentPlugin:
             server['protocols'][proto]['torrent_guard'] = mode
         if errors and not enabled:
             # Claiming "off" while blocking rules may remain is the dangerous
-            # direction: keep the flag on and report the errors.
+            # direction: keep the flag on and report the errors. The suspended
+            # modes of the instances that did turn off are kept for a later
+            # enable, otherwise their previous mode (count/on) is lost.
+            if applied:
+                self._save_record(plugin_key(server), record)
             result = self.status(server)
             result['errors'] = errors
             result['changes'] = dict(applied)

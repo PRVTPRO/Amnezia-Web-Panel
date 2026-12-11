@@ -47,9 +47,14 @@ class SetEnabledCommitTests(unittest.TestCase):
     def test_partial_apply_is_reported_but_not_committed(self):
         self.record['enabled'] = True
         service = self.service(['awg: boom'], applied={'awg': 'off'})
+        # The instance currently runs in "count", so a partial disable must
+        # remember that mode for a later enable.
+        service.mode_of = lambda server, proto: 'count'
         service.set_enabled(self.server, None, False)
         self.assertEqual(self.server['protocols']['awg']['torrent_guard'], 'off')
         self.assertTrue(self.record['enabled'])
+        self.assertEqual(self.record['suspended_modes'], {'awg': 'count'})
+        service._save_record.assert_called_once()
 
     def test_clean_apply_commits(self):
         service = self.service([], applied={'awg': 'on'})
