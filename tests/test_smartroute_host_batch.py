@@ -158,13 +158,24 @@ class HostStatusBatchTests(unittest.TestCase):
         self.assertFalse(any('status' in r and 'interrupted' in r
                              for r in status['degraded_reasons']))
 
+    def test_missing_instances_section_is_empty_list_with_degraded(self):
+        ssh = BatchSSH()
+        ssh.omit = {'INSTANCES'}
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(status['instances'], [])
+        self.assertIsInstance(status['instances'], list)
+        self.assertIn('smartroute instance markers are unavailable',
+                      status['degraded_reasons'])
+
     def test_no_terminators_at_all_means_everything_unknown(self):
         ssh = BatchSSH()
         ssh.omit = set(ssh.sections)
         status = SmartRouteManager(ssh).host_status()
         self.assertIsNone(status['base_prefixes_v4'])
         self.assertTrue(status['counts_error'])
-        self.assertIsNone(status['instances'])
+        self.assertEqual(status['instances'], [])
+        self.assertIn('smartroute instance markers are unavailable',
+                      status['degraded_reasons'])
         self.assertFalse(status['installed'])
         self.assertIsNone(status['timer_age_sec'])
         self.assertEqual(status['last_trigger'], '')

@@ -3144,7 +3144,9 @@ class SmartRouteManager:
             if re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}', candidate):
                 next_run = candidate
         if 'INSTANCES' not in sections:
-            instances = None
+            # Неизвестность видна по degraded-причине; сама форма поля —
+            # прежний список [] (совместимость JSON), а не null.
+            instances = []
             section_degraded.append('smartroute instance markers are unavailable')
         elif codes.get('INSTANCES') == 0 and sections['INSTANCES'].strip():
             instances = sorted(sections['INSTANCES'].split())
