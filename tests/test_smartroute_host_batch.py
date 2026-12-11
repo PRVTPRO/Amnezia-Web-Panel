@@ -141,6 +141,23 @@ class HostStatusBatchTests(unittest.TestCase):
         self.assertIn('status file is not valid JSON',
                       status['degraded_reasons'])
 
+    def test_missing_status_section_is_interrupted_probe_not_absent_file(self):
+        ssh = BatchSSH()
+        ssh.omit = {'STATUS'}
+        status = SmartRouteManager(ssh).host_status()
+        self.assertIn('interrupted', status['error'])
+        self.assertIn(status['error'], status['degraded_reasons'])
+        # Остальные секции при этом читаются как раньше.
+        self.assertEqual(status['base_prefixes_v4'], 8000)
+
+    def test_absent_status_file_section_present_is_not_an_error(self):
+        ssh = BatchSSH()
+        ssh.sections['STATUS'] = ('', 1)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertFalse(status.get('error'))
+        self.assertFalse(any('status' in r and 'interrupted' in r
+                             for r in status['degraded_reasons']))
+
     def test_no_terminators_at_all_means_everything_unknown(self):
         ssh = BatchSSH()
         ssh.omit = set(ssh.sections)

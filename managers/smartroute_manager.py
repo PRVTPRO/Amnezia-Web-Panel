@@ -3121,7 +3121,10 @@ class SmartRouteManager:
         sections, codes = _parse_marked_sections(out, marker)
         section_degraded = []
         if 'STATUS' not in sections:
-            status = {'error': 'status file is unavailable'}
+            # Секции нет вообще — проба прервалась (потерян терминатор), а не
+            # «файла нет»: отсутствующий файл даёт присутствующую секцию с
+            # rc!=0 и пустым выводом, это прежняя ветка status={} ниже.
+            status = {'error': 'status probe interrupted (section missing)'}
         elif codes.get('STATUS') == 0 and sections['STATUS'].strip():
             try:
                 status = json.loads(sections['STATUS'])
