@@ -3132,6 +3132,11 @@ class SmartRouteManager:
                 status = {'error': 'status file is not valid JSON'}
             if not isinstance(status, dict):
                 status = {'error': 'status file is not a JSON object'}
+        elif codes.get('STATUS') != 0 and sections['STATUS'].strip():
+            # Непустой частичный вывод с ошибкой — прерванная проба, а не
+            # честный пустой статус (пустое отсутствие файла — ветка ниже).
+            status = {'error': 'status probe interrupted (partial output, rc=%s)'
+                      % codes.get('STATUS')}
         else:
             status = {}
         next_run = ''
@@ -3168,7 +3173,9 @@ class SmartRouteManager:
         # unknown, часы панели как замену не подставляем.
         last_trigger_ts = None
         host_now = None
-        if 'STAMP' not in sections:
+        if 'STAMP' not in sections or codes.get('STAMP') != 0:
+            # rc!=0 — проба неуспешна: частичный вывод (в том числе TS=0)
+            # нельзя читать как «таймер ещё не срабатывал».
             section_degraded.append('timer stamp is unavailable')
         else:
             parts = [p.strip() for p in sections['STAMP'].splitlines()
@@ -3237,6 +3244,12 @@ class SmartRouteManager:
             aggregator = {'available': False,
                           'error': 'source status is unavailable'}
             section_degraded.append('source status is unavailable')
+        elif codes.get('SOURCE') != 0 and sections['SOURCE'].strip():
+            # Непустой обрыв с ошибкой — не здоровый available=False;
+            # пустое отсутствие файла (rc!=0, пусто) остаётся веткой ниже.
+            aggregator = {'available': False,
+                          'error': 'source status probe interrupted (partial output)'}
+            section_degraded.append('source status probe interrupted')
         elif codes.get('SOURCE') == 0 and sections['SOURCE'].strip():
             try:
                 doc = json.loads(sections['SOURCE'])

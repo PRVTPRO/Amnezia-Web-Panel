@@ -167,6 +167,45 @@ class HostStatusBatchTests(unittest.TestCase):
         self.assertIn('smartroute instance markers are unavailable',
                       status['degraded_reasons'])
 
+    def test_partial_status_with_rc1_is_interrupted_not_empty(self):
+        for partial in ('{"prefixes_v4": 8000, "pref', '{"prefixes_v4": 8000}'):
+            with self.subTest(partial=partial):
+                ssh = BatchSSH()
+                ssh.sections['STATUS'] = (partial, 1)
+                status = SmartRouteManager(ssh).host_status()
+                self.assertIn('interrupted', status['error'])
+                self.assertIn(status['error'], status['degraded_reasons'])
+                self.assertIsNone(status.get('prefixes_v4'))
+
+    def test_partial_source_with_rc1_is_interrupted(self):
+        ssh = BatchSSH()
+        ssh.sections['SOURCE'] = ('{"version": 1, "sour', 1)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertFalse(status['aggregator']['available'])
+        self.assertIn('interrupted', status['aggregator'].get('error', ''))
+        self.assertTrue(any('source status' in r and 'interrupted' in r
+                            for r in status['degraded_reasons']))
+
+    def test_absent_source_file_rc1_empty_is_not_interrupted(self):
+        ssh = BatchSSH()
+        ssh.sections['SOURCE'] = ('', 1)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertFalse(status['aggregator']['available'])
+        self.assertNotIn('error', status['aggregator'])
+        self.assertFalse(any('source status' in r
+                             for r in status['degraded_reasons']))
+
+    def test_failed_stamp_probe_is_unknown_not_never_fired(self):
+        for content in ('0\n1760003600', '1760000000\n1760003600'):
+            with self.subTest(content=content):
+                ssh = BatchSSH()
+                ssh.sections['STAMP'] = (content, 1)
+                status = SmartRouteManager(ssh).host_status()
+                self.assertEqual(status['last_trigger'], '')
+                self.assertIsNone(status['timer_age_sec'])
+                self.assertIn('timer stamp is unavailable',
+                              status['degraded_reasons'])
+
     def test_no_terminators_at_all_means_everything_unknown(self):
         ssh = BatchSSH()
         ssh.omit = set(ssh.sections)
