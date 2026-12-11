@@ -2924,7 +2924,8 @@ def build_host_status_script(marker):
         f'p="{marker}"; '
         f'cat {SMARTR_STATUS} 2>/dev/null; echo "$p!STATUS $?"; '
         "systemctl list-timers smartroute.timer --no-legend 2>/dev/null | "
-        "awk '{print $2, $3}'; echo \"$p!NEXT $?\"; "
+        # rc снимаем у systemctl (PIPESTATUS[0]), а не у awk в конце pipeline.
+        "awk '{print $2, $3}'; rc=${PIPESTATUS[0]}; echo \"$p!NEXT $rc\"; "
         f'ls {SMARTR_INSTANCES} 2>/dev/null; echo "$p!INSTANCES $?"; '
         f'{stamp_probe}; echo "$p!STAMP $?"; '
         f'for f in {SMARTR_V4} {SMARTR_MERGED} {SMARTR_FORCED} {SMARTR_ASN}; do '

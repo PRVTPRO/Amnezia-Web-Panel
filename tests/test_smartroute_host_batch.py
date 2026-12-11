@@ -268,5 +268,40 @@ class HostStatusBatchTests(unittest.TestCase):
         self.assertFalse(status['timer_stale'])
 
 
+class NextRunRcTests(unittest.TestCase):
+    """rc секции NEXT — это rc systemctl, а не awk из pipeline."""
+
+    def _next_rc(self, systemctl_body):
+        import os
+        import tempfile as _tf
+        ssh = BatchSSH()
+        SmartRouteManager(ssh).host_status()
+        cmd = ssh.calls[0][1]
+        script = shlex.split(cmd)[2]
+        with _tf.TemporaryDirectory() as td:
+            stub = os.path.join(td, 'systemctl')
+            with open(stub, 'w', encoding='utf-8', newline='\n') as fh:
+                fh.write('#!/bin/bash\n' + systemctl_body)
+            os.chmod(stub, 0o755)
+            env = dict(os.environ)
+            env['PATH'] = td + os.pathsep + env.get('PATH', '')
+            proc = subprocess.run(['bash', '-c', script], capture_output=True,
+                                  text=True, env=env, check=False)
+        for line in proc.stdout.splitlines():
+            if '!NEXT ' in line:
+                return line.rsplit(' ', 1)[-1].strip(), proc.stdout
+        self.fail(f'NEXT terminator not found in: {proc.stdout!r} {proc.stderr!r}')
+
+    def test_systemctl_failure_surfaces_in_next_rc(self):
+        rc, _out = self._next_rc('exit 1\n')
+        self.assertNotEqual(rc, '0')
+
+    def test_systemctl_success_next_rc_zero(self):
+        rc, out = self._next_rc(
+            'echo "x 2026-10-14 11:00:00 UTC"\n')
+        self.assertEqual(rc, '0')
+        self.assertIn('2026-10-14 11:00:00', out)
+
+
 if __name__ == '__main__':
     unittest.main()
