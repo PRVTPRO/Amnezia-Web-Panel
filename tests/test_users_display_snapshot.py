@@ -71,6 +71,34 @@ class DisplaySnapshotTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class UsersPageSnapshotTests(DisplaySnapshotTestCase):
+    def test_denied_panel_access_users_reads_no_data_file(self):
+        original_access = dict(panel._PANEL_ACCESS)
+        original_load = panel.load_data
+        calls = {'n': 0}
+
+        def counting():
+            calls['n'] += 1
+            return original_load()
+
+        try:
+            with mock.patch.object(panel, 'load_data', counting):
+                with TestClient(panel.app) as client:
+                    # Startup refreshes _PANEL_ACCESS from the seeded
+                    # settings, so enable domain_only only after startup.
+                    panel._PANEL_ACCESS.update({
+                        'ip_allowlist_enabled': False, 'ip_allowlist': [],
+                        'domain_only': True, 'allowed_domain': 'allowed.test',
+                        'fleet_ips': []})
+                    calls['n'] = 0
+                    response = client.get(
+                        '/users', headers={'Host': 'evil.example'},
+                        follow_redirects=False)
+        finally:
+            panel._PANEL_ACCESS.clear()
+            panel._PANEL_ACCESS.update(original_access)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(calls['n'], 0)
+
     def test_users_page_contract_preserved(self):
         with TestClient(panel.app) as client:
             self.login(client, 'admin')
@@ -247,6 +275,28 @@ class SnapshotMiddlewareTests(DisplaySnapshotTestCase):
         self.assertIsNotNone(seen['ident'])
         self.assertNotEqual(seen['ident'], threading.get_ident())
         self.assertEqual(calls[0]['servers'], [])
+
+    async def test_snapshot_attached_under_root_path_scope(self):
+        request = SimpleNamespace(
+            method='GET', url=SimpleNamespace(path='/panel/users'),
+            scope={'path': '/panel/users', 'root_path': '/panel'},
+            session={}, cookies={}, headers={}, state=SimpleNamespace())
+        calls = []
+        await self.run_middleware(request, calls)
+        self.assertEqual(len(calls), 1)
+        self.assertIsNotNone(calls[0])
+        self.assertEqual(calls[0]['servers'][0]['name'], 'file-server')
+
+    async def test_snapshot_attached_under_root_path_scope(self):
+        request = SimpleNamespace(
+            method='GET', url=SimpleNamespace(path='/panel/users'),
+            scope={'path': '/panel/users', 'root_path': '/panel'},
+            session={}, cookies={}, headers={}, state=SimpleNamespace())
+        calls = []
+        await self.run_middleware(request, calls)
+        self.assertEqual(len(calls), 1)
+        self.assertIsNotNone(calls[0])
+        self.assertEqual(calls[0]['servers'][0]['name'], 'file-server')
 
     async def test_one_snapshot_and_one_auth_read_per_users_request(self):
         original = panel.load_data

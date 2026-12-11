@@ -483,18 +483,17 @@ def _panel_access_denied(kind):
     return response
 
 
-@app.middleware("http")
-async def panel_access_middleware(request, call_next):
-    """IP allowlist and domain-only mode from the global settings.
+def _panel_access_gate(request):
+    """Denied response for panel-access settings, or None when allowed.
 
-    Registered after the other middlewares, so it runs first: a denied caller
-    never reaches auth, templates or static files. Loopback stays allowed so
-    the admin can always recover through an SSH tunnel; the managed fleet
-    hosts are allowed implicitly (data.json servers[].host).
+    Shared by panel_access_middleware and the /users snapshot pilot: the
+    snapshot middleware is registered last (outermost), so without this
+    check a denied caller would still trigger a full data.json read
+    before reaching the gate (review MEDIUM).
     """
     access = _PANEL_ACCESS
     if not access.get('ip_allowlist_enabled') and not access.get('domain_only'):
-        return await call_next(request)
+        return None
     client_ip = _request_client_ip(request)
     loopback = _is_loopback_ip(client_ip)
     if access.get('domain_only') and not loopback:
@@ -506,6 +505,21 @@ async def panel_access_middleware(request, call_next):
         entries = list(access.get('ip_allowlist') or []) + list(access.get('fleet_ips') or [])
         if not _ip_allowed(client_ip, entries):
             return _panel_access_denied('ip')
+    return None
+
+
+@app.middleware("http")
+async def panel_access_middleware(request, call_next):
+    """IP allowlist and domain-only mode from the global settings.
+
+    Registered after the other middlewares, so it runs first: a denied caller
+    never reaches auth, templates or static files. Loopback stays allowed so
+    the admin can always recover through an SSH tunnel; the managed fleet
+    hosts are allowed implicitly (data.json servers[].host).
+    """
+    denied = _panel_access_gate(request)
+    if denied is not None:
+        return denied
     return await call_next(request)
 
 
@@ -5790,8 +5804,18 @@ async def users_display_snapshot_middleware(request, call_next):
     and is destroyed when the response finishes. Auth, ownership and
     commit paths ignore it and keep reading fresh state (design §2/§6).
     """
-    if request.method != 'GET' or request.url.path != '/users':
+    scope = getattr(request, 'scope', None) or {}
+    raw_path = scope.get('path') or getattr(
+        getattr(request, 'url', None), 'path', '') or ''
+    root_path = scope.get('root_path', '') or ''
+    path = (raw_path[len(root_path):]
+            if root_path and raw_path.startswith(root_path + '/')
+            else raw_path)
+    if request.method != 'GET' or path != '/users':
         return await call_next(request)
+    denied = _panel_access_gate(request)
+    if denied is not None:
+        return denied
     try:
         # The single approved T016 consumer: display-only /users snapshot.
         # Sync file I/O + JSON parse must not block the event loop.
