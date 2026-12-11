@@ -3156,7 +3156,13 @@ class SmartRouteManager:
         elif codes.get('INSTANCES') == 0 and sections['INSTANCES'].strip():
             instances = sorted(sections['INSTANCES'].split())
         else:
-            instances = []
+            instances = sorted(sections['INSTANCES'].split()) \
+                if sections['INSTANCES'].strip() else []
+            if codes.get('INSTANCES') != 0:
+                # Прерванная проба: имена (если есть) показываем, но пустой
+                # список больше не притворяется честно пустым.
+                section_degraded.append(
+                    'smartroute instance markers are unavailable')
         # Timer health. An "active" timer with no next elapse (host-a 2026-11-19)
         # or a last trigger hours old means nothing re-applies the list while
         # the card still shows green. The age is computed here so the UI never

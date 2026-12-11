@@ -206,6 +206,30 @@ class HostStatusBatchTests(unittest.TestCase):
                 self.assertIn('timer stamp is unavailable',
                               status['degraded_reasons'])
 
+    def test_instances_rc1_is_degraded_not_silent_empty(self):
+        ssh = BatchSSH()
+        ssh.sections['INSTANCES'] = ('', 1)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(status['instances'], [])
+        self.assertIn('smartroute instance markers are unavailable',
+                      status['degraded_reasons'])
+
+    def test_instances_partial_rc1_keeps_names_with_degraded(self):
+        ssh = BatchSSH()
+        ssh.sections['INSTANCES'] = ('amnezia-awg2', 1)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(status['instances'], ['amnezia-awg2'])
+        self.assertIn('smartroute instance markers are unavailable',
+                      status['degraded_reasons'])
+
+    def test_instances_empty_rc0_is_legit_empty_list(self):
+        ssh = BatchSSH()
+        ssh.sections['INSTANCES'] = ('', 0)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(status['instances'], [])
+        self.assertNotIn('smartroute instance markers are unavailable',
+                         status['degraded_reasons'])
+
     def test_no_terminators_at_all_means_everything_unknown(self):
         ssh = BatchSSH()
         ssh.omit = set(ssh.sections)
