@@ -65,7 +65,8 @@ class XrayUpdateWorkerTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(panel, '_invalidate_ip_status') as invalidate:
             await panel._run_xray_update({'id': 'op1', 'server_uid': 'u1'},
                                          0, 'xray', None)
-        self.assertEqual(finished[0][0], 'success')
+        # Exactly one terminal status: a second op_finish would overwrite it.
+        self.assertEqual([status for status, _ in finished], ['success'])
         ssh.disconnect.assert_called_once()
         invalidate.assert_called_once_with('u1')
 
@@ -87,7 +88,8 @@ class XrayUpdateWorkerTests(unittest.IsolatedAsyncioTestCase):
                                   side_effect=RuntimeError('cache')):
             await panel._run_xray_update({'id': 'op1', 'server_uid': 'u1'},
                                          0, 'xray', None)
-        self.assertEqual(finished[0][0], 'success')
+        # Exactly one terminal status: a second op_finish would overwrite it.
+        self.assertEqual([status for status, _ in finished], ['success'])
 
     async def test_error_logging_failure_still_finishes_the_operation(self):
         finished = []
