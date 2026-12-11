@@ -5794,7 +5794,9 @@ async def users_display_snapshot_middleware(request, call_next):
         return await call_next(request)
     try:
         # The single approved T016 consumer: display-only /users snapshot.
-        request.state.display_data_snapshot = load_display_data_cached()
+        # Sync file I/O + JSON parse must not block the event loop.
+        request.state.display_data_snapshot = await asyncio.to_thread(
+            load_display_data_cached)
     except Exception:
         # Fall back to the pre-pilot behaviour: handler/auth loads surface
         # the same error they would have raised without the snapshot.

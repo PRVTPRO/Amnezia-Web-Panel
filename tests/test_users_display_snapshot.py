@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -225,6 +226,27 @@ class SnapshotMiddlewareTests(DisplaySnapshotTestCase):
         calls = []
         await self.run_middleware(request, calls)
         self.assertEqual(calls, [None])
+
+    async def test_snapshot_read_runs_off_event_loop_thread(self):
+        # Review MEDIUM: sync file I/O + JSON parse must not block the
+        # event loop in async middleware.
+        import threading
+        seen = {'ident': None}
+
+        def fake_load():
+            seen['ident'] = threading.get_ident()
+            return {'servers': [], 'users': [], 'user_connections': [],
+                    'settings': {}}
+
+        request = SimpleNamespace(
+            method='GET', url=SimpleNamespace(path='/users'),
+            session={}, cookies={}, headers={}, state=SimpleNamespace())
+        calls = []
+        with mock.patch.object(panel, 'load_display_data_cached', fake_load):
+            await self.run_middleware(request, calls)
+        self.assertIsNotNone(seen['ident'])
+        self.assertNotEqual(seen['ident'], threading.get_ident())
+        self.assertEqual(calls[0]['servers'], [])
 
     async def test_one_snapshot_and_one_auth_read_per_users_request(self):
         original = panel.load_data
