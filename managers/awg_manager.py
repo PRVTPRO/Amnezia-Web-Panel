@@ -4559,26 +4559,28 @@ x_warp_up() {
     def remove_container(self, protocol_type):
         """Remove AWG container (mirrors remove_container.sh)."""
         container_name = self._container_name(protocol_type)
-        self.ssh.run_sudo_command(f"docker stop {container_name}")
-        out, err, code = self.ssh.run_sudo_command(f"docker rm -fv {container_name}")
-        detail = ((err or out) or '').strip()
-        container_gone = code == 0 or 'no such container' in detail.lower()
-        self.ssh.run_sudo_command(f"docker rmi {container_name}")
-        # The build context holds a single generated Dockerfile and is recreated
-        # by the next install (build uses --no-cache --pull), so a removed
-        # instance must not leave /opt/amnezia/<container> behind. Peer state
-        # lives elsewhere (/opt/amnezia/awg inside the container, rollbacks in
-        # /opt/amnezia/backups) and is untouched. Only drop the directory once
-        # the container is really gone, so a failed removal stays retryable.
-        if container_gone:
-            self.ssh.run_sudo_command(f"rm -rf /opt/amnezia/{container_name}")
-        else:
-            logger.warning(
-                "remove_container: %s still present (%s); keeping /opt/amnezia/%s",
-                container_name, detail or f'exit code {code}', container_name)
-        if hasattr(self.ssh, 'docker_ps_invalidate'):
-            self.ssh.docker_ps_invalidate()
-        return True
+        try:
+            self.ssh.run_sudo_command(f"docker stop {container_name}")
+            out, err, code = self.ssh.run_sudo_command(f"docker rm -fv {container_name}")
+            detail = ((err or out) or '').strip()
+            container_gone = code == 0 or 'no such container' in detail.lower()
+            self.ssh.run_sudo_command(f"docker rmi {container_name}")
+            # The build context holds a single generated Dockerfile and is recreated
+            # by the next install (build uses --no-cache --pull), so a removed
+            # instance must not leave /opt/amnezia/<container> behind. Peer state
+            # lives elsewhere (/opt/amnezia/awg inside the container, rollbacks in
+            # /opt/amnezia/backups) and is untouched. Only drop the directory once
+            # the container is really gone, so a failed removal stays retryable.
+            if container_gone:
+                self.ssh.run_sudo_command(f"rm -rf /opt/amnezia/{container_name}")
+            else:
+                logger.warning(
+                    "remove_container: %s still present (%s); keeping /opt/amnezia/%s",
+                    container_name, detail or f'exit code {code}', container_name)
+            return True
+        finally:
+            if hasattr(self.ssh, 'docker_ps_invalidate'):
+                self.ssh.docker_ps_invalidate()
 
     def _backup_container_state(self, container_name, results=None):
         """Snapshot the container's /opt/amnezia/awg to a timestamped host dir.

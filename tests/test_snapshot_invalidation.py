@@ -508,5 +508,35 @@ class PrefetchNoDoubleSnapshotTests(unittest.TestCase):
         self.assertEqual(ssh.state_calls, 2)
 
 
+class AwgRemoveInvalidationTests(unittest.TestCase):
+    def _fake(self, raise_on_rm=False):
+        fake = SnapshotFake()
+        fake.host['amnezia-awg3'] = 'running'
+
+        def run_sudo(cmd, timeout=60):
+            fake.commands.append(cmd)
+            if 'docker rm -fv' in cmd and raise_on_rm:
+                raise RuntimeError('rm boom')
+            if 'docker rm -fv' in cmd:
+                fake.host.pop('amnezia-awg3', None)
+            return '', '', 0
+
+        fake.run_sudo_command = run_sudo
+        return fake
+
+    def test_remove_success_invalidates(self):
+        from managers.awg_manager import AWGManager
+        fake = self._fake()
+        self.assertTrue(AWGManager(fake).remove_container('awg3'))
+        self.assertEqual(fake.invalidated, 1)
+
+    def test_remove_failure_invalidates_via_finally(self):
+        from managers.awg_manager import AWGManager
+        fake = self._fake(raise_on_rm=True)
+        with self.assertRaises(RuntimeError):
+            AWGManager(fake).remove_container('awg3')
+        self.assertEqual(fake.invalidated, 1)
+
+
 if __name__ == '__main__':
     unittest.main()
