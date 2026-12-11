@@ -40,7 +40,6 @@ SMARTR_TIMER_MIGRATION_KEY = 'smartroute_timer_v1'
 # hour cannot hide a real outage for long.
 SMARTR_PREFIX_CACHE_TTL = 15 * 60
 
-
 class SmartRouteError(Exception):
     """User-facing failure with a stable code for the UI/i18n."""
 
@@ -97,7 +96,11 @@ class SmartRouteService:
         self._repair_backoff = {}
         # uid -> (monotonic_ts, error, v4_count); see _prefix_list_health.
         self._prefix_cache = {}
-
+        # Per-server serialization of the mutations that touch the containers:
+        # a pause (set_enabled) and a per-instance toggle (set_split) used to
+        # interleave their SSH calls, and a refresh could re-apply a stale
+        # snapshot of the link flags. Nested order is always server lock, then
+        # the per-protocol lock above.
     # ----- helpers -----
 
     def _server(self, data, server_id):
@@ -787,8 +790,6 @@ class SmartRouteService:
 
     # ----- self-healing after container restarts -----
 
-    # ----- self-healing after container restarts -----
-
     async def migrate_timer(self, server_id=None):
         """Re-install the host timer with an absolute schedule, once per host.
 
@@ -977,6 +978,16 @@ class SmartRouteService:
             identity = self._identity(server)
             label = server.get('name') or server.get('uid') or idx
             uid = server.get('uid') or f'#{idx}'
+            cached_prefix = self._cached_prefix_list(uid)
+            if cached_prefix is not None and cached_prefix[1] < SMARTR_MIN_PREFIXES:
+                list_error, list_count = cached_prefix
+                logger.warning(
+                    "smartroute: reconcile of %s skipped - prefix list is not "
+                    "usable (v4=%s error=%s)", label, list_count, list_error or 'none')
+                report.append({'server': label, 'protocol': '-',
+                               'skipped': 'prefix-list',
+                               'prefixes_v4': list_count, 'error': list_error})
+                continue
             try:
                 smartr = await self._smartr(server)
             except Exception as err:

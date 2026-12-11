@@ -153,6 +153,9 @@ class TorrentPlugin:
         self._health = {}
         self._health_lock = threading.Lock()
         self._installed_cache = {'stamp': None, 'servers': {}}
+        # Set when the state file exists but cannot be read: save() must then
+        # refuse to overwrite it (see load()).
+        self._load_error = None
 
     # ---------- пути и стор ----------
 
@@ -170,18 +173,47 @@ class TorrentPlugin:
     def _empty(self):
         return {'version': STATE_VERSION, 'servers': {}}
 
+    @staticmethod
+    def _file_stamp(path):
+        """(mtime_ns, size) of the state file, or None when it is absent."""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
     def load(self):
         with self._lock:
+            path = self.state_file
             try:
-                with open(self.state_file, 'r', encoding='utf-8') as handle:
+                with open(path, 'r', encoding='utf-8') as handle:
                     raw = json.load(handle)
-            except (OSError, ValueError):
+            except FileNotFoundError:
+                self._load_error = None
+                return self._empty()
+            except (OSError, ValueError) as exc:
+                # The file exists but is unreadable/corrupt. Reads fall back to
+                # an empty view (the UI must not crash), but a write would
+                # destroy the evidence - save() refuses while this exact file
+                # is still there.
+                self._load_error = {'path': path,
+                                    'stamp': self._file_stamp(path),
+                                    'reason': type(exc).__name__}
+                logger.warning('Torrent plugin state is unreadable (%s); '
+                               'refusing to overwrite it', exc)
                 return self._empty()
             if not isinstance(raw, dict) or raw.get('version') != STATE_VERSION:
+                self._load_error = {'path': path,
+                                    'stamp': self._file_stamp(path),
+                                    'reason': 'unsupported_version'}
                 return self._empty()
             servers = raw.get('servers')
             if not isinstance(servers, dict):
+                self._load_error = {'path': path,
+                                    'stamp': self._file_stamp(path),
+                                    'reason': 'invalid_structure'}
                 return self._empty()
+            self._load_error = None
             clean = {'version': STATE_VERSION, 'servers': {}}
             for key, entry in servers.items():
                 if not isinstance(entry, dict):
@@ -195,6 +227,21 @@ class TorrentPlugin:
         path = self.state_file
         directory = os.path.dirname(path)
         with self._lock:
+            # An unreadable file still on disk is evidence, not an empty store:
+            # writing would erase whatever it contained. Once the file changes
+            # (fixed or archived), the write is allowed again.
+            error = self._load_error
+            if error is None and os.path.exists(path):
+                # Nothing was read in this process yet: read once, so a
+                # direct save() cannot overwrite an unreadable file either.
+                self.load()
+                error = self._load_error
+            if error and error.get('path') == path:
+                if self._file_stamp(path) == error.get('stamp'):
+                    raise PluginError(
+                        'state_unreadable',
+                        'Plugin state file is unreadable (%s); fix or archive it '
+                        'before saving' % error.get('reason'), 409)
             os.makedirs(directory, exist_ok=True)
             fd, tmp = tempfile.mkstemp(
                 prefix=os.path.basename(path) + '.', suffix='.tmp',
@@ -718,14 +765,31 @@ class TorrentPlugin:
                 or (settings['default_mode'] if proto in allowed else 'off'))
                 for proto in protocols}
         else:
-            suspended = {proto: self.mode_of(server, proto)
-                         for proto in protocols
-                         if self.mode_of(server, proto) != 'off'}
+            # Merge with what an earlier partial disable saved: a retry only
+            # sees the instances that are still on, and replacing the dict
+            # would lose the modes of the ones already turned off (they would
+            # come back as 'on' on the next enable instead of count/on).
+            suspended = dict(record.get('suspended_modes') or {})
+            suspended.update({proto: self.mode_of(server, proto)
+                              for proto in protocols
+                              if self.mode_of(server, proto) != 'off'})
             record['suspended_modes'] = suspended
             wanted = {proto: 'off' for proto in protocols}
         applied, errors = self._apply(server, wanted, guard_for)
         for proto, mode in applied.items():
             server['protocols'][proto]['torrent_guard'] = mode
+        if errors and not enabled:
+            # Claiming "off" while blocking rules may remain is the dangerous
+            # direction: keep the flag on and report the errors. The suspended
+            # modes of the instances that did turn off are kept for a later
+            # enable, otherwise their previous mode (count/on) is lost.
+            if applied:
+                self._save_record(plugin_key(server), record)
+            result = self.status(server)
+            result['errors'] = errors
+            result['changes'] = dict(applied)
+            result['partial'] = True
+            return result
         record['enabled'] = bool(enabled)
         if enabled:
             record['suspended_modes'] = {}

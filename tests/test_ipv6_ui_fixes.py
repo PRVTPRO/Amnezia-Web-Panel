@@ -99,6 +99,13 @@ TORRENT_GUARD_KEYS = {
     'torrent_guard_count',
     'torrent_guard_off',
     'torrent_guard_saved',
+    'torrent_guard_card_title',
+    'torrent_guard_card_enabled',
+    'torrent_guard_card_disabled',
+    'torrent_guard_card_degraded',
+    'torrent_guard_card_hint',
+    'torrent_guard_card_off_hint',
+    'torrent_guard_card_unsupported',
     'torrent_activity_text',
     'torrent_sig_handshake',
     'torrent_sig_dht_query',
@@ -392,6 +399,56 @@ IPV4_POLICY_KEYS = {
     'ipv4_recreate_confirm', 'ipv4_ingress_saved',
 }
 
+# 3proxy account manager (SOCKS5 + HTTP listeners) on the server page.
+PROXY_KEYS = {
+    'proxy_account_created', 'proxy_account_deleted',
+    'proxy_account_disabled', 'proxy_account_enabled',
+    'proxy_account_missing', 'proxy_account_name',
+    'proxy_account_name_placeholder', 'proxy_account_saved',
+    'proxy_account_title_create', 'proxy_account_title_edit',
+    'proxy_accounts_btn', 'proxy_accounts_empty', 'proxy_accounts_empty_desc',
+    'proxy_accounts_title', 'proxy_acl_add', 'proxy_acl_hint',
+    'proxy_acl_remove', 'proxy_acl_title', 'proxy_add_account',
+    'proxy_advanced', 'proxy_any_ip', 'proxy_applying', 'proxy_bind_user',
+    'proxy_check_port', 'proxy_conns_hint', 'proxy_conns_label', 'proxy_copy',
+    'proxy_copy_failed', 'proxy_creating', 'proxy_delete_confirm',
+    'proxy_deleting', 'proxy_disable_btn', 'proxy_dns_hint',
+    'proxy_dns_label', 'proxy_dns_server', 'proxy_dns_servers',
+    'proxy_edit_btn', 'proxy_enable_btn', 'proxy_gb', 'proxy_gen_login',
+    'proxy_hide_password', 'proxy_http_disabled', 'proxy_http_enabled',
+    'proxy_http_enabled_hint', 'proxy_http_off_key', 'proxy_http_port',
+    'proxy_install_http_enabled', 'proxy_install_http_enabled_hint',
+    'proxy_install_http_port', 'proxy_install_http_port_hint',
+    'proxy_key_btn', 'proxy_key_copied', 'proxy_key_hint', 'proxy_key_note',
+    'proxy_key_title', 'proxy_key_unavailable', 'proxy_limits_title',
+    'proxy_listener_http_off', 'proxy_listener_socks_off',
+    'proxy_listener_type', 'proxy_listener_type_hint', 'proxy_listening',
+    'proxy_load_error', 'proxy_log_days', 'proxy_log_days_hint',
+    'proxy_log_format', 'proxy_log_format_hint', 'proxy_log_format_vars',
+    'proxy_login', 'proxy_login_invalid', 'proxy_maxconn_hint',
+    'proxy_maxconn_label', 'proxy_maxconn_placeholder', 'proxy_mbps',
+    'proxy_name_required', 'proxy_no_bind', 'proxy_no_limit', 'proxy_none',
+    'proxy_not_set', 'proxy_password', 'proxy_password_hint',
+    'proxy_password_invalid', 'proxy_period_day', 'proxy_period_month',
+    'proxy_period_week', 'proxy_port_busy_msg', 'proxy_port_busy_unknown',
+    'proxy_port_check_failed', 'proxy_port_checking', 'proxy_port_free_msg',
+    'proxy_port_invalid_msg', 'proxy_port_not_checked', 'proxy_quota',
+    'proxy_quota_label', 'proxy_quota_period', 'proxy_rate_in',
+    'proxy_rate_out', 'proxy_recreate_btn', 'proxy_recreate_sub',
+    'proxy_recreate_text', 'proxy_recreate_title', 'proxy_regen_password',
+    'proxy_saving', 'proxy_settings_btn', 'proxy_settings_saved',
+    'proxy_settings_title', 'proxy_settings_warning', 'proxy_show_password',
+    'proxy_socks_port', 'proxy_socks_port_hint', 'proxy_speed',
+    'proxy_status_active', 'proxy_status_conn_limit', 'proxy_status_disabled',
+    'proxy_status_quota_exhausted', 'proxy_type_both', 'proxy_type_hint',
+    'proxy_type_http', 'proxy_type_label', 'proxy_type_socks5',
+    'proxy_upstream', 'proxy_upstream_hint', 'proxy_upstream_host',
+    'proxy_upstream_login', 'proxy_upstream_pass', 'proxy_upstream_port',
+    'proxy_upstream_title', 'proxy_upstream_type',
+    # Prod-layer key outside the 3proxy panel: server list search box.
+    'list_search_placeholder',
+}
+
 # Lazy CodeMirror loader (P6): the one user-visible failure message.
 LAZY_EDITOR_KEYS = {'editor_load_failed'}
 CONFIG_NAME_KEYS = {
@@ -443,6 +500,51 @@ WORKER_KEYS = {
     'worker_unavailable', 'worker_used', 'worker_value', 'worker_volumes', 'worker_yes',
 }
 
+# I1 masking block (per-instance special-junk packet): install and settings.
+DIAG_KEYS = {
+    'diag_add_target',
+    'diag_done',
+    'diag_download',
+    'diag_duplicate_target',
+    'diag_footnote',
+    'diag_install_missing',
+    'diag_installing',
+    'diag_invalid_target',
+    'diag_jitter',
+    'diag_last_check',
+    'diag_license_hint',
+    'diag_loss_desc',
+    'diag_loss_hint',
+    'diag_loss_pct',
+    'diag_loss_title',
+    'diag_mbps',
+    'diag_measuring',
+    'diag_ms',
+    'diag_never',
+    'diag_no_targets',
+    'diag_not_measured',
+    'diag_open',
+    'diag_ping',
+    'diag_refresh',
+    'diag_remove_target',
+    'diag_rtt',
+    'diag_run_all',
+    'diag_run_test',
+    'diag_clear_targets',
+    'diag_speedtest_desc',
+    'diag_speedtest_failed',
+    'diag_speedtest_title',
+    'diag_speedtest_unreachable',
+    'diag_target',
+    'diag_target_not_found',
+    'diag_target_placeholder',
+    'diag_title',
+    'diag_too_many_targets',
+    'diag_upload',
+    'diag_when',
+    'close',
+}
+
 AWG_I1_KEYS = {
     'awg_i1_ascii_only', 'awg_i1_auto_badge', 'awg_i1_bad_tag',
     'awg_i1_badge_custom', 'awg_i1_canonical_tag',
@@ -473,6 +575,15 @@ SRV_WARP_NO_AWG_KEYS = {
 }
 # VPN-карточка на странице сервера подписывает ключ инстанса полем «Контейнер».
 SRV_CARD_CONTAINER_KEYS = {'container'}
+# Ключи двухфазного окна ключей (DB-first + live-обогащение): состояние строки
+# до ответа live-запроса и ошибки фонового обновления. Добавлены 26.11 без
+# регистрации здесь, поэтому frozen-хэш падал на неизменённом каталоге.
+LIVE_STATE_KEYS = {
+    'peer_queue_error_uncertain', 'peer_queue_state_uncertain',
+    'owner_change_cancelled',
+    'user_conns_live_failed', 'user_conns_live_updating',
+    'user_conns_state_unknown',
+}
 
 # WARP profile import from another panel server (hosts whose provider filters
 # TLS by SNI, so api.cloudflareclient.com is unreachable while the tunnel works).
@@ -498,6 +609,7 @@ SRV_WARP_IMPORT_KEYS = {
     'srv_warp_err_budget',
 }
 LATER_FEATURE_KEYS = {
+    'saved',
     'exit_awg3', 'exit_awg3_hint',
     'max_connections_per_user_hint', 'max_connections_per_user_label',
     'haproxy_desc', 'haproxy_port_hint', 'last_seen',
@@ -810,15 +922,15 @@ class TestC6Translations(unittest.TestCase):
                                     - COPY_INSTANCE_KEYS - LATER_FEATURE_KEYS
                                     - RELEASE_1811_KEYS - USER_LIMIT_KEYS - TELEGRAM_ACCOUNT_KEYS
                                     - LIFECYCLE_FENCE_KEYS - STORAGE_KEYS
-                                    - SAVED_KEY - DB_FIRST_KEYS - WORKER_KEYS
-                                    - SUBSCRIPTION_KEYS - CLOSE_KEYS - PEER_QUEUE_KEYS
-                                    - EXIT_DNS_KEYS - WORKER_KEYS
+                                    - SUBSCRIPTION_KEYS - CLOSE_KEYS - DIAG_KEYS
+                                    - WORKER_KEYS - SAVED_KEY - DB_FIRST_KEYS
+                                    - PEER_QUEUE_KEYS - EXIT_DNS_KEYS
                                     - SSH_HELP_KEYS - SMARTROUTE_TIMER_KEYS
                                     - SMARTROUTE_V2_KEYS
                                     - IPV4_POLICY_KEYS - SRV_CARD_CONTAINER_KEYS
                                     - SELF_SERVICE_DELETE_KEYS - PROXY_KEYS
                                     - SRV_WARP_INSTANCE_KEYS - LAZY_EDITOR_KEYS
-                                    - XRAY_WARP_EGRESS_KEYS - CONFIG_NAME_KEYS))
+                                    - XRAY_WARP_EGRESS_KEYS - CONFIG_NAME_KEYS - LIVE_STATE_KEYS))
         self.assertEqual(hashlib.sha256(previous.encode('utf-8')).hexdigest(),
                          PRE_PANEL_ACCESS_KEYS_SHA256,
                          'Existing catalogue changed outside the declared additions')
@@ -836,7 +948,7 @@ class TestC6Translations(unittest.TestCase):
                         | LAZY_EDITOR_KEYS | SRV_CARD_CONTAINER_KEYS
                         | SRV_WARP_INSTANCE_KEYS | SRV_CARD_CONTAINER_KEYS
                         | SELF_SERVICE_DELETE_KEYS | PROXY_KEYS | LAZY_EDITOR_KEYS
-                        | XRAY_WARP_EGRESS_KEYS | CONFIG_NAME_KEYS):
+                        | XRAY_WARP_EGRESS_KEYS | CONFIG_NAME_KEYS | LIVE_STATE_KEYS):
                 self.assertIn(key, data)
                 self.assertTrue(str(data[key]).strip(), "%s empty in %s" % (key, locale))
 

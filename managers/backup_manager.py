@@ -329,6 +329,59 @@ PYEOF
     done
   fi
 done
+# The REALITY inbound key is the server's long-term identity. It must not
+# travel in a downloadable archive: it is replaced with a throwaway key and
+# the archive is marked, so a later restore can warn that the real identity
+# has to be re-established.
+reality_scrubbed=0
+for f in "$work_dir"/host/opt/amnezia/xray*/server.json "$work_dir"/container/opt/amnezia/xray*/server.json; do
+  [ -f "$f" ] || continue
+  if python3 - "$f" "$f.awp-scrub" <<'PYEOF'
+import base64
+import json
+import os
+import secrets
+import sys
+
+source, sibling = sys.argv[1:3]
+try:
+    with open(source, encoding='utf-8') as handle:
+        config = json.load(handle)
+except (OSError, ValueError):
+    sys.exit(10)
+scrubbed = False
+for inbound in (config.get('inbounds') if isinstance(config, dict) else None) or []:
+    stream = inbound.get('streamSettings') if isinstance(inbound, dict) else None
+    reality = stream.get('realitySettings') if isinstance(stream, dict) else None
+    if isinstance(reality, dict) and reality.get('privateKey'):
+        reality['privateKey'] = base64.b64encode(secrets.token_bytes(32)).decode()
+        scrubbed = True
+if not scrubbed:
+    sys.exit(10)
+with open(sibling, 'w', encoding='utf-8') as handle:
+    json.dump(config, handle, indent=2)
+    handle.write(chr(10))
+with open(sibling, 'rb') as fresh, open(source, 'r+b') as original:
+    original.write(fresh.read())
+    original.truncate()
+os.remove(sibling)
+PYEOF
+  then reality_scrubbed=$((reality_scrubbed+1)); fi
+done
+if [ "$reality_scrubbed" -gt 0 ]; then
+  python3 - "$work_dir/backup-info.json" <<'PYEOF'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, encoding='utf-8') as handle:
+    info = json.load(handle)
+info['reality_key_scrubbed'] = True
+with open(path, 'w', encoding='utf-8') as handle:
+    json.dump(info, handle, ensure_ascii=False)
+    handle.write(chr(10))
+PYEOF
+fi
 for c in {containers_words}; do
   if [ -n "$c" ] && docker inspect "$c" >/dev/null 2>&1; then
     if [ "$c" = "$container" ]; then
@@ -661,6 +714,11 @@ echo "restore_success"
         if code != 0:
             return {'status': 'error', 'message': err or out or 'Failed to restore backup'}
         result = {'status': 'success', 'protocol': protocol, 'filename': filename}
+        if info.get('reality_key_scrubbed'):
+            # The archived REALITY key was replaced with a throwaway: the
+            # restored instance keeps serving but its identity is new only if
+            # the operator re-issues it. Surface that instead of staying silent.
+            result['reality_key_scrubbed'] = True
         if warp_outbound:
             # The archive carries the WARP outbound without the identity it
             # belongs to: the caller has to show the instance as cut off.

@@ -501,7 +501,6 @@ class WarpTranslationsTests(unittest.TestCase):
         entry, so the card showed `srv_warp_err_source_unreachable` instead of
         a sentence.
         """
-        """A mapped value that is missing prints the raw key in the card."""
         page = (ROOT / 'templates' / 'server.html').read_text(encoding='utf-8')
         block = re.search(r'const WARP_ERROR_KEYS = \{(.*?)\};', page, re.S)
         self.assertIsNotNone(block, 'WARP_ERROR_KEYS not found')
