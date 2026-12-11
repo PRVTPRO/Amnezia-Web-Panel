@@ -259,7 +259,34 @@ class TorrentPlugin:
                     except OSError:
                         pass
 
-    def record(self, server):
+    def _snapshot(self):
+        """Один снимок стора на запрос (без глобального кэша)."""
+        return self.load()
+
+    def _snapshot_checked(self):
+        """Снимок для путей, где ошибка чтения обязана прервать операцию:
+        пустой mapping из битого файла нельзя принимать за «плагина нет»."""
+        with self._lock:
+            state = self.load()
+            error = self._load_error
+        if error:
+            raise PluginError(
+                'state_unreadable',
+                'Plugin state file is unreadable (%s); fix or archive it '
+                'before proceeding' % error.get('reason'), 409)
+        return state
+
+    @staticmethod
+    def _record_from(state, server):
+        key = plugin_key(server)
+        if not key or not isinstance(state, dict):
+            return None
+        record = ((state.get('servers') or {}).get(key) or {}).get(PLUGIN_ID)
+        return record if isinstance(record, dict) else None
+
+    def record(self, server, _state=None):
+        if _state is not None:
+            return self._record_from(_state, server)
         key = plugin_key(server)
         if not key:
             return None
@@ -293,8 +320,11 @@ class TorrentPlugin:
     def merge_settings(self, base, patch):
         return merge_settings(base, patch or {})
 
-    def installed(self, server):
+    def installed(self, server, _state=None):
         """Быстрая проверка для рендера страниц (кэш по mtime файла)."""
+        if _state is not None:
+            record = self._record_from(_state, server)
+            return bool(record and record.get('installed'))
         key = plugin_key(server)
         if not key:
             return False
@@ -314,18 +344,19 @@ class TorrentPlugin:
 
     # ---------- настройки и инстансы ----------
 
-    def settings(self, server):
-        record = self.record(server) or {}
+    def settings(self, server, _state=None):
+        record = self.record(server, _state=_state) or {}
         return merge_settings(record.get('settings') or {}, {})
 
-    def capable(self, server, include_wireguard=None):
+    def capable(self, server, include_wireguard=None, _state=None):
         """Инстансы сервера, где фильтр вообще может работать.
 
         Имя инстанса: ``awg3__2`` — база до ``__``. Сравниваем с точным
         списком протоколов, где трафик на интерфейсе расшифрован.
         """
         if include_wireguard is None:
-            include_wireguard = self.settings(server)['include_wireguard']
+            include_wireguard = self.settings(
+                server, _state=_state)['include_wireguard']
         protocols = server.get('protocols') or {}
         out = []
         for proto, entry in protocols.items():
@@ -345,9 +376,9 @@ class TorrentPlugin:
             return DEFAULT_MODE
         return normalize_mode(entry.get('torrent_guard') or DEFAULT_MODE)
 
-    def modes(self, server):
+    def modes(self, server, _state=None):
         return {proto: self.mode_of(server, proto)
-                for proto in self.capable(server)}
+                for proto in self.capable(server, _state=_state)}
 
     # ---------- здоровье ----------
 
@@ -374,7 +405,7 @@ class TorrentPlugin:
         with self._health_lock:
             self._health.pop(key, None)
 
-    def health_for(self, server):
+    def health_for(self, server, _state=None):
         key = plugin_key(server)
         # Health — память процесса, а обход идёт только по текущим инстансам.
         # Запись удалённого (или переставшего подходить) инстанса иначе
@@ -382,7 +413,8 @@ class TorrentPlugin:
         # по контейнеру, которого уже нет. Чистим такие записи при чтении.
         # Пустой/отсутствующий список инстансов ничего не доказывает —
         # тогда записи не трогаем.
-        live = set(self.capable(server)) if server.get('protocols') else None
+        live = set(self.capable(server, _state=_state)) \
+            if server.get('protocols') else None
         with self._health_lock:
             bucket = dict(self._health.get(key) or {})
             stale = [proto for proto in bucket if live is not None and proto not in live]
@@ -493,13 +525,18 @@ class TorrentPlugin:
         return added
 
     def ttl_map(self, servers):
-        """key -> секунды TTL по настройкам установленных серверов."""
+        """key -> секунды TTL по настройкам установленных серверов.
+
+        Стор читается ровно один раз; битый стор прерывает вызов
+        (PluginError), а не превращается в пустой mapping.
+        """
+        state = self._snapshot_checked()
         mapping = {}
         for server in servers or []:
             key = plugin_key(server)
-            if not key or not self.installed(server):
+            if not key or not self.installed(server, _state=state):
                 continue
-            days = self.settings(server)['marks_ttl_days']
+            days = self.settings(server, _state=state)['marks_ttl_days']
             mapping[key] = int(days) * 86400
         return mapping
 
@@ -539,14 +576,21 @@ class TorrentPlugin:
 
     # ---------- статус ----------
 
-    def status(self, server):
-        record = self.record(server) or {}
+    def status(self, server, _state=None):
+        # Один снимок стора на запрос: record/capable/health_for не
+        # перечитывают файл. Для status сохраняется старое fallback-поведение
+        # при битом сторе (пустой вид, UI не падает) — прерывать обязаны
+        # только ttl_map/prune, где пустой mapping означал бы потерю журнала.
+        if _state is None:
+            _state = self._snapshot()
+        record = self.record(server, _state=_state) or {}
         installed = bool(record.get('installed'))
         settings = merge_settings(record.get('settings') or {}, {})
-        protocols = self.capable(server, settings['include_wireguard']) \
+        protocols = self.capable(server, settings['include_wireguard'],
+                                 _state=_state) \
             if installed else []
         modes = {proto: self.mode_of(server, proto) for proto in protocols}
-        health = self.health_for(server) if installed else {
+        health = self.health_for(server, _state=_state) if installed else {
             'state': 'unknown', 'ok': None, 'error': '',
             'checked_at': None, 'protocols': {}}
         marks = self.summary(server) if installed else {}
