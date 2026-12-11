@@ -220,12 +220,15 @@ class UpdateCoreTests(unittest.TestCase):
         self.assertIn('--build-arg XRAY_ARCH=arm64-v8a',
                       self.docker_cmd('docker build')[0])
 
-    def test_unknown_arch_falls_back_to_x64(self):
+    def test_unknown_arch_is_an_explicit_error(self):
+        # Never default to the x86_64 asset: on an unknown machine that
+        # binary cannot run, yet the container would look "installed".
         self.ssh.arch = 'riscv64'
-        self.update('v26.11.7')
-        dockerfiles = [content for content, path in self.ssh.uploads
-                       if path.endswith('/Dockerfile')]
-        self.assertIn('ARG XRAY_ARCH="64"', dockerfiles[0])
+        with self.assertRaises(RuntimeError) as caught:
+            self.update('v26.11.7')
+        self.assertIn('srv_xray_arch_unsupported', str(caught.exception))
+        self.assertIn('riscv64', str(caught.exception))
+        self.assertEqual(self.docker_cmd('docker build'), [])
 
 
 class ArchMapTests(unittest.TestCase):

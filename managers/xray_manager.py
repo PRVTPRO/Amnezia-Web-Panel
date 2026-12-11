@@ -362,9 +362,15 @@ class XrayManager:
         return match.group(1) if match else None
 
     def get_node_arch(self):
-        """Machine architecture of the node, for the release archive name."""
+        """Machine architecture of the node, for the release archive name.
+
+        Returns the raw ``uname -m`` value (``''`` when the probe failed):
+        the caller decides whether it is a supported one. Defaulting an
+        unknown machine to x86_64 here would install a wrong binary and
+        still report success.
+        """
         out, _, _ = self.ssh.run_command("uname -m")
-        return (out or '').strip() or 'x86_64'
+        return (out or '').strip()
 
     def update_core(self, target_release, progress=None, ingress_ip=None):
         """Rebuild the image with ``target_release`` and recreate the container.
@@ -392,8 +398,15 @@ class XrayManager:
             return {'status': 'success', 'updated': False,
                     'version': current, 'log': [f"core is already {current}"]}
 
-        arch = XRAY_ARCH_ZIPS.get(self.get_node_arch(), '64')
-        report('arch', f"node architecture: {self.get_node_arch()} (asset: {arch})")
+        machine = self.get_node_arch()
+        arch = XRAY_ARCH_ZIPS.get(machine)
+        if not arch:
+            # Never default to an x86_64 asset: on an unknown machine that
+            # binary cannot run, and the container would be "installed".
+            raise RuntimeError(
+                'srv_xray_arch_unsupported: %r (supported: %s)'
+                % (machine or 'unknown', ', '.join(sorted(XRAY_ARCH_ZIPS))))
+        report('arch', f"node architecture: {machine} (asset: {arch})")
 
         # Keep the running image until the new one is proven working.
         self.ssh.run_sudo_command(

@@ -724,7 +724,7 @@ load_translations()
 
 # Global lock for data.json access to prevent race conditions during async operations
 from peer_lifecycle_lock import serialize_peer_lifecycle
-from ipv6_operations import OperationStore
+from ipv6_operations import OperationStore, OperationStoreError
 import peer_lifecycle_lock
 from peer_accounting import guard_user_deletions, ownership_rows
 from peer_recovery import (RecoveryStore, RecoveryError, PanelLease, STATE_FILE_LOCK,
@@ -6884,7 +6884,7 @@ async def api_delete_server(request: Request, server_id: int, server_uid: Option
                         operation_id = uuid.uuid4().hex
                         # Bearer callers have no session; _actor_id resolves the
                         # token owner and falls back to 'admin'.
-                        actor = _actor_id(request, True)
+                        actor = _actor_id(request, authorized)
                         for conn in current_blocked:
                             finalize_connection_record(
                                 data, conn, current, archive_states.get(conn.get('id')),
@@ -13079,7 +13079,15 @@ def api_ipv6_operation(request: Request, server_id: int, op_id: str):
         return JSONResponse({'error': 'Server not found'}, status_code=404)
     server = data['servers'][server_id]
     uid = server.get('uid') or f'#{server_id}'
-    operation = _op_store().get(op_id)
+    try:
+        operation = _op_store().get(op_id)
+    except OperationStoreError:
+        # An unreadable journal is not "no such operation": say so, and never
+        # let a poll silently trigger a rewrite of the journal.
+        logger.error('IPv6 operation journal is unreadable', exc_info=True)
+        return JSONResponse({'error': 'operation journal is unreadable',
+                             'code': 'operation_journal_unreadable'},
+                            status_code=503)
     if not operation or operation.get('server_uid') != uid:
         return JSONResponse({'error': 'Operation not found'}, status_code=404)
     return operation
@@ -13089,7 +13097,8 @@ def api_ipv6_operation(request: Request, server_id: int, op_id: str):
 @serialize_peer_lifecycle
 async def api_uninstall_protocol(request: Request, server_id: int, req: ProtocolRequest,
                                  archive_blocking: bool = False):
-    if not _require_admin_strict(request):
+    admin = _require_admin_strict(request)
+    if not admin:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -13161,7 +13170,7 @@ async def api_uninstall_protocol(request: Request, server_id: int, req: Protocol
                         }, status_code=409)
                     before = pathlib_read_data_bytes()
                     operation_id = uuid.uuid4().hex
-                    actor = _actor_id(request, True)
+                    actor = _actor_id(request, admin)
                     for conn in current_blocked:
                         observed = archive_states.get(conn.get('id'))
                         if conn.get('last_bytes') != archive_baselines.get(conn.get('id')):
