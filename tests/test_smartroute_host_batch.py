@@ -230,6 +230,42 @@ class HostStatusBatchTests(unittest.TestCase):
         self.assertNotIn('smartroute instance markers are unavailable',
                          status['degraded_reasons'])
 
+    def test_next_rc1_is_degraded_not_silent_empty(self):
+        for content in ('2026-10-14 11:00:00', ''):
+            with self.subTest(content=content):
+                ssh = BatchSSH()
+                ssh.sections['NEXT'] = (content, 1)
+                status = SmartRouteManager(ssh).host_status()
+                self.assertEqual(status['next_run'], '')
+                self.assertIn('next timer run is unavailable',
+                              status['degraded_reasons'])
+
+    def test_next_empty_rc0_no_extra_degraded(self):
+        ssh = BatchSSH()
+        ssh.sections['NEXT'] = ('', 0)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(status['next_run'], '')
+        self.assertNotIn('next timer run is unavailable',
+                         status['degraded_reasons'])
+        self.assertIn('prefix update timer is stale',
+                      status['degraded_reasons'])
+
+    def test_installed_probe_failure_rc127_is_degraded(self):
+        ssh = BatchSSH()
+        ssh.sections['INSTALLED'] = ('', 127)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertFalse(status['installed'])
+        self.assertIn('smartroute installation check failed',
+                      status['degraded_reasons'])
+
+    def test_installed_absent_rc1_is_plain_not_installed(self):
+        ssh = BatchSSH()
+        ssh.sections['INSTALLED'] = ('', 1)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertFalse(status['installed'])
+        self.assertNotIn('smartroute installation check failed',
+                         status['degraded_reasons'])
+
     def test_no_terminators_at_all_means_everything_unknown(self):
         ssh = BatchSSH()
         ssh.omit = set(ssh.sections)

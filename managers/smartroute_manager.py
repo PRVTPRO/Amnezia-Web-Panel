@@ -3149,6 +3149,10 @@ class SmartRouteManager:
             candidate = sections['NEXT'].strip().splitlines()[0].strip()
             if re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}', candidate):
                 next_run = candidate
+        if 'NEXT' in sections and codes.get('NEXT') != 0:
+            # Сбой systemctl (rc снят PIPESTATUS-ом): частичный/пустой вывод
+            # не должен выглядеть как «таймера нет».
+            section_degraded.append('next timer run is unavailable')
         if 'INSTANCES' not in sections:
             # Неизвестность видна по degraded-причине; сама форма поля —
             # прежний список [] (совместимость JSON), а не null.
@@ -3302,6 +3306,9 @@ class SmartRouteManager:
             degraded.append('smartroute installation state is unavailable')
         else:
             installed = 'yes' in sections['INSTALLED'].split()
+            if codes.get('INSTALLED') not in (0, 1):
+                # rc=1 — честное «файла нет»; прочий rc — проба не состоялась.
+                degraded.append('smartroute installation check failed')
         status['degraded_reasons'] = degraded
         return {
             **status,
