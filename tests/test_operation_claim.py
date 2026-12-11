@@ -1,4 +1,7 @@
 """One atomic claim per server: the check and the reservation cannot interleave."""
+import os
+import shutil
+import tempfile
 import threading
 import unittest
 
@@ -7,8 +10,14 @@ import app as panel
 
 class OperationClaimTests(unittest.TestCase):
     def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self._data_file = panel.DATA_FILE
+        panel.DATA_FILE = os.path.join(self.tmp, 'data.json')
+        self.addCleanup(setattr, panel, 'DATA_FILE', self._data_file)
         panel._INSTALL_OPS.clear()
         panel._INSTALL_ACTIVE.clear()
+        panel._INSTALL_OPS_LOADED['done'] = False
         panel._awg_plugin_ops.clear()
         panel._awg_plugin_active.clear()
         panel._awg_plugin_loaded['done'] = True
@@ -73,6 +82,35 @@ class OperationClaimTests(unittest.TestCase):
         self.assertIsNone(second_error)
         self.finish(first)
         self.finish(second)
+
+    def test_install_and_awg_claims_do_not_both_win(self):
+        results = []
+        barrier = threading.Barrier(2)
+
+        def claim_install():
+            barrier.wait()
+            results.append(('install',) + panel._claim_install_operation(
+                0, 'protocol', 10))
+
+        def claim_awg():
+            barrier.wait()
+            results.append(('awg',) + panel._claim_awg_plugin_operation(
+                0, 'kernel_module', 10))
+
+        threads = [threading.Thread(target=claim_install),
+                   threading.Thread(target=claim_awg)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        winners = [entry for entry in results if entry[2]]
+        self.assertEqual(len(winners), 1)
+        kind, op, _error = winners[0]
+        if kind == 'awg':
+            self.drop_awg(op)
+        else:
+            self.finish(op)
 
     def test_finished_operation_frees_the_server(self):
         op, _error = panel._claim_install_operation(0, 'protocol', 10)
