@@ -104,7 +104,7 @@ class OperationClaimTests(unittest.TestCase):
         for thread in threads:
             thread.join()
 
-        winners = [entry for entry in results if entry[2]]
+        winners = [entry for entry in results if entry[1]]
         self.assertEqual(len(winners), 1)
         kind, op, _error = winners[0]
         if kind == 'awg':
