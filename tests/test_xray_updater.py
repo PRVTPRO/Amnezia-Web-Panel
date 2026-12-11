@@ -230,6 +230,15 @@ class UpdateCoreTests(unittest.TestCase):
         self.assertIn('riscv64', str(caught.exception))
         self.assertEqual(self.docker_cmd('docker build'), [])
 
+    def test_install_refuses_an_unknown_arch_before_building(self):
+        # The install path builds the same image and must use the same map,
+        # not the default '64' archive.
+        self.ssh.arch = 'riscv64'
+        with self.assertRaises(RuntimeError) as caught:
+            self.mgr.install_protocol()
+        self.assertIn('srv_xray_arch_unsupported', str(caught.exception))
+        self.assertEqual(self.docker_cmd('docker build'), [])
+
 
 class ArchMapTests(unittest.TestCase):
     def test_known_machines_map_to_xray_assets(self):

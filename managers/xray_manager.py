@@ -372,20 +372,6 @@ class XrayManager:
         out, _, _ = self.ssh.run_command("uname -m")
         return (out or '').strip()
 
-    def release_arch(self):
-        """(machine, archive suffix) for this node, or an explicit error.
-
-        One probe, one mapping: both the install and the update path use it,
-        so an unknown architecture can never fall back to the x86_64 asset.
-        """
-        machine = self.get_node_arch()
-        arch = XRAY_ARCH_ZIPS.get(machine)
-        if not arch:
-            raise RuntimeError(
-                'srv_xray_arch_unsupported: %r (supported: %s)'
-                % (machine or 'unknown', ', '.join(sorted(XRAY_ARCH_ZIPS))))
-        return machine, arch
-
     def _release_arch(self):
         """(machine, asset suffix) for this node, or an explicit refusal.
 
@@ -622,6 +608,9 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             raise ValueError(f"Unsupported Xray transport: {transport}")
         from managers.port_validation import validate_port
         port = validate_port(port)
+        # Resolve the architecture BEFORE touching the old container: an
+        # unknown machine must fail while the working install is still there.
+        _machine, arch = self._release_arch()
         results = []
 
         if not self.check_docker_installed():
