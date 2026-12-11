@@ -83,14 +83,6 @@ class DisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         return result
 
     def prime_with_generation(self):
-        self.write_raw(base_doc())
-        self.normalize()
-        self.commit_with_title('AAAA')
-        primed = panel.load_display_data_cached()
-        self.assertEqual(self.title(primed), 'AAAA')
-        return self.stat()
-
-    def prime_with_generation(self):
         """Normalized file carrying _recovery_generation, cache primed."""
         self.write_raw(base_doc())
         self.normalize()
@@ -186,6 +178,8 @@ class DisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         got = panel.load_display_data_cached()
         self.assertEqual(got['servers'], [])
         self.assertNotEqual(self.title(got), 'AAAA')
+        self.assertNotIn(os.path.abspath(panel.DATA_FILE),
+                         peer_recovery._DISPLAY_CACHE)
         self.write_raw(base_doc(title='CCCC'))
         got = panel.load_display_data_cached()
         self.assertEqual(self.title(got), 'CCCC')
@@ -655,6 +649,53 @@ class DisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(commit_errors, [])
         self.assertEqual(writer_errors, [])
         self.assertEqual(self.title(panel.load_data()), 'BBBB')
+
+
+    def test_registry_prunes_entries_for_missing_files(self):
+        paths = []
+        for i in range(10):
+            path = Path(self.tmp.name) / f'prune-{i}.json'
+            path.write_text(json.dumps(base_doc(title=f'T{i:03d}')),
+                            encoding='utf-8')
+            paths.append(path)
+        for path in paths[:9]:
+            st = os.stat(path)
+            self.assertTrue(peer_recovery.display_cache_put(
+                str(path), {'x': 1}, st.st_mtime_ns, st.st_size,
+                peer_recovery.display_generation(str(path))))
+        first_key = os.path.abspath(str(paths[0]))
+        self.assertIn(first_key, peer_recovery._DISPLAY_CACHE)
+        paths[0].unlink()
+        st = os.stat(paths[9])
+        self.assertTrue(peer_recovery.display_cache_put(
+            str(paths[9]), {'x': 2}, st.st_mtime_ns, st.st_size,
+            peer_recovery.display_generation(str(paths[9]))))
+        self.assertNotIn(first_key, peer_recovery._DISPLAY_CACHE)
+        self.assertIsNone(peer_recovery.display_cache_get(str(paths[0])))
+
+
+    def test_registry_prunes_entries_for_missing_files(self):
+        paths = []
+        for i in range(10):
+            p = Path(self.tmp.name) / f'cache{i}.json'
+            p.write_text(json.dumps({'i': i}), encoding='utf-8')
+            paths.append(p)
+        for p in paths:
+            st = os.stat(p)
+            self.assertTrue(peer_recovery.display_cache_put(
+                str(p), {'i': 1}, st.st_mtime_ns, st.st_size,
+                peer_recovery.display_generation(str(p))))
+        first = os.path.abspath(str(paths[0]))
+        self.assertIn(first, peer_recovery._DISPLAY_CACHE)
+        paths[0].unlink()
+        extra = Path(self.tmp.name) / 'cache-extra.json'
+        extra.write_text('{}', encoding='utf-8')
+        st = os.stat(extra)
+        self.assertTrue(peer_recovery.display_cache_put(
+            str(extra), {'i': 99}, st.st_mtime_ns, st.st_size,
+            peer_recovery.display_generation(str(extra))))
+        self.assertNotIn(first, peer_recovery._DISPLAY_CACHE)
+        self.assertIsNone(peer_recovery.display_cache_get(str(paths[0])))
 
 
 if __name__ == '__main__':

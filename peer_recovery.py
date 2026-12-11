@@ -65,7 +65,13 @@ def display_cache_get(path):
 
     A miss covers: no entry, generation mismatch, stat failure, or an
     mtime_ns/size mismatch. Callers must then do a fresh read; a read
-    error is never masked by a stale entry.
+    error is never masked by a stale entry. A stat failure drops the
+    entry (self-heal for missing/replaced files).
+
+    The stored document is never mutated after put (put stores its own
+    copy, get returns copies), so the deepcopy can safely run AFTER the
+    lock is released, keeping STATE_FILE_LOCK hold time minimal
+    (review LOW).
     """
     key = _display_key(path)
     with STATE_FILE_LOCK:
@@ -78,10 +84,11 @@ def display_cache_get(path):
         try:
             st = os.stat(key)
         except OSError:
+            _DISPLAY_CACHE.pop(key, None)
             return None
         if st.st_mtime_ns != mtime_ns or st.st_size != size:
             return None
-        return copy.deepcopy(document)
+    return copy.deepcopy(document)
 
 
 def display_cache_put(path, document, mtime_ns, size, expected_generation):
@@ -95,6 +102,9 @@ def display_cache_put(path, document, mtime_ns, size, expected_generation):
     under the writer's new generation.
     """
     key = _display_key(path)
+    # Copy before taking the lock so STATE_FILE_LOCK hold time stays
+    # limited to stat/generation checks and the store (review LOW).
+    stored = copy.deepcopy(document)
     with STATE_FILE_LOCK:
         if _DISPLAY_GENERATIONS.get(key, 0) != expected_generation:
             return False
@@ -104,8 +114,12 @@ def display_cache_put(path, document, mtime_ns, size, expected_generation):
             return False
         if st.st_mtime_ns != mtime_ns or st.st_size != size:
             return False
-        _DISPLAY_CACHE[key] = (expected_generation, mtime_ns, size,
-                               copy.deepcopy(document))
+        _DISPLAY_CACHE[key] = (expected_generation, mtime_ns, size, stored)
+        if len(_DISPLAY_CACHE) > 8:
+            for other in list(_DISPLAY_CACHE):
+                if other != key and not os.path.exists(other):
+                    _DISPLAY_CACHE.pop(other, None)
+                    _DISPLAY_GENERATIONS.pop(other, None)
         return True
 
 
