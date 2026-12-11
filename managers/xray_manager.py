@@ -625,9 +625,6 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         results.append("Building Docker image...")
         config_dir = self._config_dir()
         dockerfile_folder = f"/opt/amnezia/{self.container_name}"
-        # The install path must refuse an unknown architecture exactly like
-        # the update path: the default archive is x86_64 and would "succeed".
-        _machine, arch = self._release_arch()
         dockerfile_content = self._dockerfile_content(arch=arch)
         self.ssh.run_sudo_command(f"mkdir -p {dockerfile_folder}")
         self.ssh.upload_file_sudo(dockerfile_content, f"{dockerfile_folder}/Dockerfile")

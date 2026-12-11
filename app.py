@@ -13017,7 +13017,15 @@ def api_instance_ipv6(request: Request, server_id: int, proto: str,
             return _ipv6_error(RuntimeError(blocked))
         if req.enabled and blocked == 'needs_recreate':
             store = _op_store()
-            operation = store.create(uid, 'instance_ipv6', proto)
+            try:
+                operation = store.create(uid, 'instance_ipv6', proto)
+            except OperationStoreError:
+                # An unreadable journal is not a generic internal error: say
+                # what it is and never let the create overwrite it.
+                logger.error('IPv6 operation journal is unreadable', exc_info=True)
+                return JSONResponse(
+                    {'error': 'operation journal is unreadable',
+                     'code': 'operation_journal_unreadable'}, status_code=503)
             handed_off = True
 
             def work():
