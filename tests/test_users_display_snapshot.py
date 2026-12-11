@@ -230,9 +230,12 @@ class SnapshotMiddlewareTests(DisplaySnapshotTestCase):
         self.assertFalse(hasattr(request.state, 'display_data_snapshot'))
 
     async def test_middleware_attaches_then_destroys_snapshot(self):
+        # The snapshot is only attached for an authorized admin/support
+        # session: the middleware resolves the actor first.
         request = SimpleNamespace(
             method='GET', url=SimpleNamespace(path='/users'),
-            session={}, cookies={}, headers={}, state=SimpleNamespace())
+            session={'user_id': 'admin-id'}, cookies={}, headers={},
+            state=SimpleNamespace())
         calls = []
         await self.run_middleware(request, calls)
         self.assertEqual(len(calls), 1)
@@ -248,7 +251,8 @@ class SnapshotMiddlewareTests(DisplaySnapshotTestCase):
         def make():
             return SimpleNamespace(
                 method='GET', url=SimpleNamespace(path='/users'),
-                session={}, cookies={}, headers={}, state=SimpleNamespace())
+                session={'user_id': 'admin-id'}, cookies={}, headers={},
+                state=SimpleNamespace())
 
         first, second = make(), make()
         await asyncio.gather(
@@ -272,30 +276,33 @@ class SnapshotMiddlewareTests(DisplaySnapshotTestCase):
 
     async def test_snapshot_read_runs_off_event_loop_thread(self):
         # Review MEDIUM: sync file I/O + JSON parse must not block the
-        # event loop in async middleware.
+        # event loop in async middleware - neither the actor resolve nor
+        # the display read.
         import threading
-        seen = {'ident': None}
+        idents = []
+        original = panel.load_data
 
-        def fake_load():
-            seen['ident'] = threading.get_ident()
-            return {'servers': [], 'users': [], 'user_connections': [],
-                    'settings': {}}
+        def recording():
+            idents.append(threading.get_ident())
+            return original()
 
         request = SimpleNamespace(
             method='GET', url=SimpleNamespace(path='/users'),
-            session={}, cookies={}, headers={}, state=SimpleNamespace())
+            session={'user_id': 'admin-id'}, cookies={}, headers={},
+            state=SimpleNamespace())
         calls = []
-        with mock.patch.object(panel, 'load_data', fake_load):
+        with mock.patch.object(panel, 'load_data', recording):
             await self.run_middleware(request, calls)
-        self.assertIsNotNone(seen['ident'])
-        self.assertNotEqual(seen['ident'], threading.get_ident())
-        self.assertEqual(calls[0]['servers'], [])
+        self.assertTrue(idents)
+        self.assertNotIn(threading.get_ident(), idents)
+        self.assertEqual(calls[0]['servers'][0]['name'], 'file-server')
 
     async def test_snapshot_attached_under_root_path_scope(self):
         request = SimpleNamespace(
             method='GET', url=SimpleNamespace(path='/panel/users'),
             scope={'path': '/panel/users', 'root_path': '/panel'},
-            session={}, cookies={}, headers={}, state=SimpleNamespace())
+            session={'user_id': 'admin-id'}, cookies={}, headers={},
+            state=SimpleNamespace())
         calls = []
         await self.run_middleware(request, calls)
         self.assertEqual(len(calls), 1)
@@ -329,3 +336,42 @@ class SnapshotMiddlewareTests(DisplaySnapshotTestCase):
 if __name__ == '__main__':
     unittest.main()
 
+
+    async def test_anonymous_request_reads_nothing_and_gets_no_snapshot(self):
+        # Review MEDIUM: the snapshot used to be read before authorization,
+        # so an anonymous GET /users paid a full data.json read. Now the
+        # actor is resolved first and the snapshot is skipped.
+        original_load = panel.load_data
+        calls = {'n': 0}
+
+        def counting():
+            calls['n'] += 1
+            return original_load()
+
+        request = SimpleNamespace(
+            method='GET', url=SimpleNamespace(path='/users'),
+            session={}, cookies={}, headers={}, state=SimpleNamespace())
+        seen = []
+
+        async def call_next(req):
+            seen.append(getattr(req.state, 'display_data_snapshot', None))
+            return 'response'
+
+        with mock.patch.object(panel, 'load_data', counting):
+            await panel.users_display_snapshot_middleware(request, call_next)
+        self.assertEqual(calls['n'], 0)
+        self.assertEqual(seen, [None])
+
+    async def test_plain_user_request_gets_no_snapshot(self):
+        request = SimpleNamespace(
+            method='GET', url=SimpleNamespace(path='/users'),
+            session={'user_id': 'alice-id'}, cookies={}, headers={},
+            state=SimpleNamespace())
+        seen = []
+
+        async def call_next(req):
+            seen.append(getattr(req.state, 'display_data_snapshot', None))
+            return 'response'
+
+        await panel.users_display_snapshot_middleware(request, call_next)
+        self.assertEqual(seen, [None])

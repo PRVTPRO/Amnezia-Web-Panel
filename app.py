@@ -525,6 +525,16 @@ async def panel_access_middleware(request, call_next):
 
 # Sessions must wrap every other middleware: the auth middleware above
 # reads request.session, so SessionMiddleware has to sit outside it.
+# The display-snapshot pilot resolves the actor from the session, so it must
+# be registered BEFORE SessionMiddleware: Starlette inserts each middleware at
+# the front, so the session middleware added below ends up outside of it. The
+# panel access gate is re-checked by the pilot itself before any read.
+async def _users_snapshot_forward(request, call_next):
+    return await users_display_snapshot_middleware(request, call_next)
+
+
+app.middleware("http")(_users_snapshot_forward)
+
 app.add_middleware(SessionMiddleware, secret_key=os.environ.get('SECRET_KEY', secrets.token_hex(32)),
                    max_age=12 * 60 * 60, same_site='lax',
                    # Off by default for HTTP-only installs and the test client;
@@ -5813,7 +5823,6 @@ async def worker_page(request: Request, server_id: int):
                worker_port=(server.get('worker') or {}).get('port', worker_client.DEFAULT_PORT))
 
 
-@app.middleware("http")
 async def users_display_snapshot_middleware(request, call_next):
     """T015 pilot: attach ONE display snapshot for GET /users only.
 
@@ -5833,6 +5842,20 @@ async def users_display_snapshot_middleware(request, call_next):
     denied = _panel_access_gate(request)
     if denied is not None:
         return denied
+    # Authorize BEFORE reading: a display snapshot must not cost file work
+    # for a caller that is not allowed in. The actor resolved here is the
+    # request's single auth read and is handed to the page, so anonymous or
+    # non-privileged requests never touch data.json.
+    actor = await asyncio.to_thread(get_current_user, request)
+    state = getattr(request, 'state', None)
+    if state is not None:
+        try:
+            state._users_page_actor = actor
+            state._users_page_actor_resolved = True
+        except Exception:
+            pass
+    if actor is None or actor.get('role') not in ('admin', 'support'):
+        return await call_next(request)
     try:
         # The single approved T016 consumer: display-only /users snapshot.
         # Sync file I/O + JSON parse must not block the event loop. Cache
@@ -5859,7 +5882,14 @@ async def users_display_snapshot_middleware(request, call_next):
 
 @app.get('/users', response_class=HTMLResponse, tags=["System Templates"])
 def users_page(request: Request):
-    user = get_current_user(request)
+    # The middleware resolved the actor freshly before reading the display
+    # snapshot; reuse that exact object instead of a second auth read. A
+    # direct handler call (tests, other routers) still resolves it here.
+    state = getattr(request, 'state', None)
+    if state is not None and getattr(state, '_users_page_actor_resolved', False):
+        user = getattr(state, '_users_page_actor', None)
+    else:
+        user = get_current_user(request)
     if not user:
         return RedirectResponse(url='/login', status_code=302)
     if user['role'] not in ('admin', 'support'):
