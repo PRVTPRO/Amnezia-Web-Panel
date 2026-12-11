@@ -10172,6 +10172,7 @@ _INSTALL_OPS = {}
 _INSTALL_ACTIVE = {}
 _INSTALL_OPS_LOADED = {'done': False}
 _INSTALL_OPS_IO_LOCK = threading.Lock()
+_INSTALL_CLAIM_LOCK = threading.Lock()
 
 
 def _install_stage_step(flow, stage):
@@ -10389,6 +10390,47 @@ def _install_running(server_id):
     return False
 
 
+def _claim_install_operation(server_id, flow, total, protocol=None):
+    """Атомарно занять install-операцию и сохранить её журнал."""
+    with _INSTALL_CLAIM_LOCK:
+        if _install_running(server_id):
+            return None, 'operation_in_progress'
+        op = op_create(server_id, flow, total)
+        if protocol is not None:
+            op['protocol'] = protocol
+            _install_ops_save()
+        return op, None
+
+
+def _claim_awg_plugin_operation(server_id, component, total):
+    """Атомарно занять обновление AWG-плагина в его собственном реестре."""
+    with _INSTALL_CLAIM_LOCK:
+        _awg_plugin_load()
+        _awg_plugin_prune()
+        if _install_running(server_id):
+            return None, 'operation_in_progress'
+        op_id = uuid.uuid4().hex
+        op = {
+            'id': op_id,
+            'server_id': server_id,
+            'component': component,
+            'target': None,
+            'state': 'running',
+            'lines': [],
+            'result': None,
+            'error': None,
+            'cancel_requested': False,
+            'step': 0,
+            'total': total,
+            'percent': 0,
+            'started_at': datetime.now().isoformat(timespec='seconds'),
+        }
+        _awg_plugin_ops[op_id] = op
+        _awg_plugin_active[(server_id, component)] = op_id
+        _awg_plugin_save()
+        return op, None
+
+
 @app.get('/api/servers/{server_id}/install/progress', tags=["Protocols"])
 def api_install_progress(request: Request, server_id: int,
                          protocol: str | None = None,
@@ -10435,8 +10477,9 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         if not is_valid_protocol(req.protocol):
             return JSONResponse({'error': 'Invalid protocol type'}, status_code=400)
-        _install_ops_load()
-        if (server_id, 'protocol') in _INSTALL_ACTIVE:
+        op, claim_error = _claim_install_operation(
+            server_id, 'protocol', PROTOCOL_INSTALL_TOTAL, protocol=req.protocol)
+        if claim_error:
             return JSONResponse(
                 {'error': 'A protocol installation is already running on this server',
                  'code': 'install_in_progress'},
@@ -10448,10 +10491,16 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
         base_protocol = protocol_base(req.protocol)
         if req.install_another:
             if base_protocol not in MULTI_INSTANCE_PROTOCOLS:
-                return JSONResponse({'error': 'Multiple instances are not supported for this protocol yet'}, status_code=400)
+                message = 'Multiple instances are not supported for this protocol yet'
+                op_log(op, 'error', message)
+                op_finish(op, 'failed', error={'code': 'install_failed',
+                                               'message': message})
+                return JSONResponse({'error': message}, status_code=400)
             install_protocol = next_protocol_key(server.get('protocols', {}), base_protocol)
         else:
             install_protocol = req.protocol
+        op['protocol'] = install_protocol
+        _install_ops_save()
         install_base = protocol_base(install_protocol)
         warp_record = warp_proto_record(warp_state_store.load(), server.get('uid'),
                                         install_protocol)
@@ -10496,6 +10545,9 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
             try:
                 normalize_special_junk(awg_special_junk)
             except ValueError as e:
+                op_log(op, 'error', str(e))
+                op_finish(op, 'failed', error={'code': 'install_failed',
+                                               'message': str(e)})
                 return JSONResponse({'error': str(e)}, status_code=400)
         # Masking domain of the generated I1. Empty means "pick at random":
         # the manager still generates a per-instance packet, so an install
@@ -10505,6 +10557,9 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
             try:
                 i1_domain = awg_i1_domain_from(req.awg_i1_domain, req.awg_i1_pool)
             except ValueError as e:
+                op_log(op, 'error', str(e))
+                op_finish(op, 'failed', error={'code': 'bad_i1_domain',
+                                               'message': str(e)})
                 return JSONResponse({'error': str(e), 'code': 'bad_i1_domain'},
                                     status_code=400)
 
@@ -10535,13 +10590,13 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
             for port, proto in ports_to_check:
                 owner = used.get(proto, {}).get(port)
                 if owner:
-                    return JSONResponse(
-                        {'error': f'Port {port}/{proto} is already used by {owner}. '
-                                  f'Choose another port.'},
-                        status_code=400)
+                    message = (f'Port {port}/{proto} is already used by {owner}. '
+                               f'Choose another port.')
+                    op_log(op, 'error', message)
+                    op_finish(op, 'failed', error={'code': 'install_failed',
+                                                   'message': message})
+                    return JSONResponse({'error': message}, status_code=400)
 
-        op = op_create(server_id, 'protocol', PROTOCOL_INSTALL_TOTAL)
-        op['protocol'] = install_protocol
         op_log(op, 'start', f"installing {protocol_display_name(install_protocol)} "
                             f"on {server.get('name') or server.get('host') or server_id}")
         op_log(op, 'docker', 'checking Docker on the server')
@@ -10632,6 +10687,9 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
                     })
                 except ValueError as e:
                     ssh.disconnect()
+                    op_log(op, 'error', str(e))
+                    op_finish(op, 'failed', error={'code': 'install_failed',
+                                                   'message': str(e)})
                     return JSONResponse({'error': str(e)}, status_code=400)
                 socks_accounts = [proxy_assign_counters([], socks_account)]
             # Переустановка HTTP-only инстанса не должна поднимать SOCKS:
@@ -10842,7 +10900,10 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
             op_log(op, 'build', f"installation failed: {e}")
             op_finish(op, 'failed', error={'code': 'install_failed', 'message': str(e)})
         return JSONResponse({'error': str(e)}, status_code=400)
-    except SrvWarpError:
+    except SrvWarpError as e:
+        if op is not None:
+            op_log(op, 'error', str(e))
+            op_finish(op, 'failed', error={'code': e.code, 'message': str(e)})
         raise
     except Exception as e:
         logger.exception("Error installing protocol")
@@ -11971,6 +12032,7 @@ AWG_PLUGIN_OP_KEEP = 20
 _awg_plugin_ops = {}
 _awg_plugin_active = {}
 _awg_plugin_loaded = {'done': False}
+_awg_plugin_lock = threading.RLock()
 
 
 def _awg_plugin_store_path():
@@ -11982,9 +12044,10 @@ def _awg_plugin_save():
     path = _awg_plugin_store_path()
     tmp = path + '.tmp'
     try:
-        with open(tmp, 'w', encoding='utf-8') as handle:
-            json.dump(list(_awg_plugin_ops.values()), handle, ensure_ascii=False)
-        os.replace(tmp, path)
+        with _awg_plugin_lock:
+            with open(tmp, 'w', encoding='utf-8') as handle:
+                json.dump(list(_awg_plugin_ops.values()), handle, ensure_ascii=False)
+            os.replace(tmp, path)
     except Exception:
         # Persistence is a convenience: never fail the update because the
         # journal file cannot be written.
@@ -12097,39 +12160,21 @@ async def api_awg_plugin_update(request: Request, server_id: int, req: AwgPlugin
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     if req.component not in AWG_PLUGIN_COMPONENTS:
         return JSONResponse({'error': 'Unknown component', 'code': 'unsupported'}, status_code=400)
-    _awg_plugin_load()
-    _awg_plugin_prune()
-    key = (server_id, req.component)
-    if key in _awg_plugin_active:
+    op, claim_error = _claim_awg_plugin_operation(
+        server_id, req.component, AWG_PLUGIN_TOTAL_STEPS)
+    if claim_error:
         return JSONResponse(
             {'error': 'An update of this component is already running',
              'code': 'update_in_progress'},
             status_code=409,
         )
-
-    op_id = uuid.uuid4().hex
-    op = {
-        'id': op_id,
-        'server_id': server_id,
-        'component': req.component,
-        'target': req.target,
-        'state': 'running',
-        'lines': [],
-        'result': None,
-        'error': None,
-        'cancel_requested': False,
-        'step': 0,
-        'total': AWG_PLUGIN_TOTAL_STEPS,
-        'percent': 0,
-        'started_at': datetime.now().isoformat(timespec='seconds'),
-    }
-    _awg_plugin_ops[op_id] = op
-    _awg_plugin_save()
-    _awg_plugin_active[key] = op_id
+    with _awg_plugin_lock:
+        op['target'] = req.target
+        _awg_plugin_save()
     asyncio.create_task(_run_awg_plugin_update(
-        op_id, server_id, req.component, req.target, bool(req.allow_interrupt),
+        op['id'], server_id, req.component, req.target, bool(req.allow_interrupt),
     ))
-    return {'operation_id': op_id}
+    return {'operation_id': op['id']}
 
 
 async def _run_awg_plugin_update(op_id, server_id, component, target, allow_interrupt):
@@ -12587,15 +12632,13 @@ async def api_xray_update(request: Request, server_id: int,
     data = load_data()
     if not 0 <= server_id < len(data['servers']):
         return JSONResponse({'error': 'Server not found'}, status_code=404)
-    _install_ops_load()
-    if _install_running(server_id):
+    op, claim_error = _claim_install_operation(
+        server_id, 'xray_update', XRAY_UPDATE_TOTAL, protocol=req.protocol)
+    if claim_error:
         return JSONResponse(
             {'error': 'Another operation is running on this server',
-             'code': 'operation_in_progress'},
+             'code': claim_error},
             status_code=409)
-    op = op_create(server_id, 'xray_update', total=XRAY_UPDATE_TOTAL)
-    op['protocol'] = req.protocol
-    _install_ops_save()
     asyncio.create_task(_run_xray_update(
         op, server_id, req.protocol, (req.target or '').strip() or None))
     return {'operation_id': op['id']}
