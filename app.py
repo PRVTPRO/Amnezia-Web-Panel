@@ -11992,11 +11992,27 @@ def _awg_plugin_save():
             fd, tmp = tempfile.mkstemp(prefix='.awg-plugin-ops-', suffix='.tmp',
                                       dir=directory)
             try:
-                with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-                    handle.write(payload)
-                    handle.flush()
-                    os.fsync(handle.fileno())
+                try:
+                    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                        handle.write(payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                except Exception:
+                    # os.fdopen owns fd only after it succeeded; a failure
+                    # before that would leak the descriptor.
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    raise
                 os.replace(tmp, path)
+                if os.name != 'nt':
+                    # Make the rename itself durable, not only the file data.
+                    directory_fd = os.open(directory, os.O_RDONLY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
             finally:
                 if os.path.exists(tmp):
                     os.unlink(tmp)
@@ -12112,8 +12128,9 @@ async def api_awg_plugin_update(request: Request, server_id: int, req: AwgPlugin
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     if req.component not in AWG_PLUGIN_COMPONENTS:
         return JSONResponse({'error': 'Unknown component', 'code': 'unsupported'}, status_code=400)
-    _awg_plugin_load()
-    _awg_plugin_prune()
+    with _awg_plugin_lock:
+        _awg_plugin_load()
+        _awg_plugin_prune()
     key = (server_id, req.component)
     if key in _awg_plugin_active:
         return JSONResponse(
@@ -12242,13 +12259,14 @@ def api_awg_plugin_update_cancel(request: Request, server_id: int, op_id: str):
         return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
     if op['state'] != 'running':
         return JSONResponse({'error': 'Operation is not running', 'code': 'not_running'}, status_code=409)
-    op['cancel_requested'] = True
-    op['lines'].append({
-        'ts': datetime.now().isoformat(timespec='seconds'),
-        'stage': 'cancel',
-        'text': 'cancellation requested; stopping at the next safe boundary',
-    })
-    _awg_plugin_save()
+    with _awg_plugin_lock:
+        op['cancel_requested'] = True
+        op['lines'].append({
+            'ts': datetime.now().isoformat(timespec='seconds'),
+            'stage': 'cancel',
+            'text': 'cancellation requested; stopping at the next safe boundary',
+        })
+        _awg_plugin_save()
     return {'status': 'cancelling'}
 
 
