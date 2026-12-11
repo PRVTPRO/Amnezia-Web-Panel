@@ -1,6 +1,7 @@
 """T011: ожидание старта ядра — один удалённый bounded poll, без sleep 3.
 
-Фейк stateful: poll-команда (маркер AWP_WAIT_CORE) возвращает READY только
+Фейк stateful: poll-команда (распознаётся по READY/sleep 1/docker inspect)
+возвращает READY только
 когда контейнер реально запущен с целевой версией; сценарии timeout /
 crash-loop / wrong-version обязаны заканчиваться rollback, а не успехом.
 """
@@ -64,7 +65,7 @@ class FakeSSH:
     def run_sudo_command(self, command, **kwargs):
         cmd = command.strip()
         self.commands.append(cmd)
-        if 'AWP_WAIT_CORE' in cmd:
+        if 'READY' in cmd and 'sleep 1' in cmd and 'docker inspect' in cmd:
             self.poll_calls += 1
             return self._poll_reply(cmd)
         if cmd.startswith('sleep'):
@@ -131,13 +132,16 @@ class CoreWaitTests(unittest.TestCase):
         result = mgr.update_core('v26.11.7', progress=lambda s, m: None)
         self.assertEqual(result['status'], 'success')
         self.assertEqual(ssh.poll_calls, 1)
-        poll = [c for c in ssh.commands if 'AWP_WAIT_CORE' in c][0]
+        poll = [c for c in ssh.commands
+                if 'READY' in c and 'sleep 1' in c and 'docker inspect' in c][0]
         self.assertIn('sleep 1', poll)  # ожидание — внутри удалённой команды
 
     def test_poll_script_is_valid_bash_with_immediate_first_check(self):
         ssh, mgr = self._mgr('fast')
         mgr.update_core('v26.11.7', progress=lambda s, m: None)
-        poll = [c for c in ssh.commands if 'AWP_WAIT_CORE' in c][0]
+        poll = [c for c in ssh.commands
+                if 'READY' in c and 'sleep 1' in c and 'docker inspect' in c][0]
+        self.assertNotIn('AWP_WAIT_CORE', poll)
         parts = shlex.split(poll)
         self.assertEqual(parts[:2], ['bash', '-c'])
         proc = subprocess.run(['bash', '-n'], input=parts[2], text=True,

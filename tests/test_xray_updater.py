@@ -82,7 +82,7 @@ class FakeSSH:
     def run_sudo_command(self, command, **kwargs):
         cmd = command.strip()
         self.commands.append(cmd)
-        if 'AWP_WAIT_CORE' in cmd:
+        if 'READY' in cmd and 'sleep 1' in cmd and 'docker inspect' in cmd:
             # T011: удалённый poll возвращает READY только когда контейнер
             # запущен с целевой версией из самой команды опроса.
             match = re.search(r'target=([0-9A-Za-z.\-]*)', cmd)

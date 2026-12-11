@@ -415,7 +415,6 @@ class XrayManager:
         if not re.fullmatch(r'[0-9][0-9A-Za-z.\-]*', target or ''):
             target = ''
         script = (
-            'AWP_WAIT_CORE=1; '
             f'name={shlex.quote(self.container_name)}; '
             f'target={target}; '
             'rc0=$(docker inspect -f \'{{.RestartCount}}\' "$name" 2>/dev/null); '
