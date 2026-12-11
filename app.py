@@ -12253,13 +12253,15 @@ def api_awg_plugin_update_cancel(request: Request, server_id: int, op_id: str):
     """
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
-    _awg_plugin_load()
-    op = _awg_plugin_ops.get(op_id)
-    if not op or op['server_id'] != server_id:
-        return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
-    if op['state'] != 'running':
-        return JSONResponse({'error': 'Operation is not running', 'code': 'not_running'}, status_code=409)
+    # Read and mutate the operation under its lock: _awg_plugin_load() and the
+    # journal writers both touch the same registry.
     with _awg_plugin_lock:
+        _awg_plugin_load()
+        op = _awg_plugin_ops.get(op_id)
+        if not op or op['server_id'] != server_id:
+            return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
+        if op['state'] != 'running':
+            return JSONResponse({'error': 'Operation is not running', 'code': 'not_running'}, status_code=409)
         op['cancel_requested'] = True
         op['lines'].append({
             'ts': datetime.now().isoformat(timespec='seconds'),
@@ -12275,26 +12277,34 @@ def api_awg_plugin_update_status(request: Request, server_id: int, op_id: str):
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     _awg_plugin_load()
-    op = _awg_plugin_ops.get(op_id)
-    if not op or op['server_id'] != server_id:
-        return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
     try:
         offset = max(0, int(request.query_params.get('offset', 0)))
     except (TypeError, ValueError):
         offset = 0
-    lines = op['lines']
+    # One snapshot for the slice AND next_offset: a line appended between
+    # them would otherwise be skipped by the next poll (it would be before
+    # the new offset but never delivered).
+    with _awg_plugin_lock:
+        _awg_plugin_load()
+        op = _awg_plugin_ops.get(op_id)
+        if not op or op['server_id'] != server_id:
+            return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
+        lines = list(op.get('lines') or [])
+        snapshot = {
+            'component': op.get('component'),
+            'target': op.get('target'),
+            'state': op.get('state'),
+            'step': op.get('step', 0),
+            'total': op.get('total', AWG_PLUGIN_TOTAL_STEPS),
+            'percent': op.get('percent', 0),
+            'result': op.get('result'),
+            'error': op.get('error'),
+            'started_at': op.get('started_at'),
+            'finished_at': op.get('finished_at'),
+        }
     return {
         'operation_id': op_id,
-        'component': op['component'],
-        'target': op['target'],
-        'state': op['state'],
-        'step': op.get('step', 0),
-        'total': op.get('total', AWG_PLUGIN_TOTAL_STEPS),
-        'percent': op.get('percent', 0),
-        'result': op['result'],
-        'error': op['error'],
-        'started_at': op['started_at'],
-        'finished_at': op.get('finished_at'),
+        **snapshot,
         'lines': lines[offset:],
         'next_offset': len(lines),
     }
