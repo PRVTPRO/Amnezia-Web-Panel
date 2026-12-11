@@ -12941,6 +12941,11 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
             finally:
                 ssh.disconnect()
             store.update(operation['id'], state='done', step='done')
+        except OperationStoreError:
+            # The journal itself is unreadable: a second update would raise
+            # again and kill the thread with a traceback. The file is left
+            # untouched and the poll endpoint answers 503.
+            logger.error("Docker IPv6 operation journal is unreadable; status not recorded")
         except RuntimeError as exc:
             code = str(exc).strip() or 'docker_bridge_ipv6_missing'
             if code not in IPV6_CONFLICT_CODES:
@@ -13038,6 +13043,8 @@ def api_instance_ipv6(request: Request, server_id: int, proto: str,
                     finally:
                         worker_ssh.disconnect()
                     store.update(operation['id'], state='done', step='done')
+                except OperationStoreError:
+                    logger.error("IPv6 operation journal is unreadable for %s; status not recorded", proto)
                 except RuntimeError as exc:
                     code = str(exc).strip() or 'env_off'
                     if code not in IPV6_CONFLICT_CODES:
