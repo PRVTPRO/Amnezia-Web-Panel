@@ -391,7 +391,10 @@ server {{
             f"-v {self.LETSENCRYPT_DIR}:/etc/letsencrypt:ro "
             f"{self.IMAGE_NAME}"
         )
-        return self.ssh.run_sudo_command(run_cmd, timeout=60)
+        try:
+            return self.ssh.run_sudo_command(run_cmd, timeout=60)
+        finally:
+            self._invalidate_snapshot()
 
     def _run_certbot_renewer(self, domain, email):
         loop_script = f"""
@@ -405,17 +408,20 @@ while :; do
   sleep 12h & wait $!
 done
 """
-        self.ssh.run_sudo_command(f"docker rm -fv {self.CERTBOT_CONTAINER_NAME} || true")
-        run_cmd = (
-            f"docker run -d --restart always "
-            f"--name {self.CERTBOT_CONTAINER_NAME} "
-            f"--pid=container:{self.CONTAINER_NAME} "
-            f"-v {self.CERTBOT_WWW_DIR}:/var/www/certbot "
-            f"-v {self.LETSENCRYPT_DIR}:/etc/letsencrypt "
-            f"--entrypoint /bin/sh "
-            f"{self.CERTBOT_IMAGE} -c {_q(loop_script)}"
-        )
-        return self.ssh.run_sudo_command(run_cmd, timeout=60)
+        try:
+            self.ssh.run_sudo_command(f"docker rm -fv {self.CERTBOT_CONTAINER_NAME} || true")
+            run_cmd = (
+                f"docker run -d --restart always "
+                f"--name {self.CERTBOT_CONTAINER_NAME} "
+                f"--pid=container:{self.CONTAINER_NAME} "
+                f"-v {self.CERTBOT_WWW_DIR}:/var/www/certbot "
+                f"-v {self.LETSENCRYPT_DIR}:/etc/letsencrypt "
+                f"--entrypoint /bin/sh "
+                f"{self.CERTBOT_IMAGE} -c {_q(loop_script)}"
+            )
+            return self.ssh.run_sudo_command(run_cmd, timeout=60)
+        finally:
+            self._invalidate_snapshot()
 
     def _wait_for_certificate(self, domain):
         wait_script = f"""
@@ -435,6 +441,15 @@ exit 1
         return self.ssh.run_sudo_command(f"sh -c {_q(wait_script)}", timeout=330)
 
     def install_protocol(self, protocol_type='nginx', port=None, email=None, domain=None):
+        # Запуск/стоп контейнеров ниже (включая failed-ветки с stop/rm)
+        # обязан сбросить снимок в finally: иначе статус после установки
+        # отдаёт старое состояние (например certbot_running=False).
+        try:
+            return self._install_protocol_impl(protocol_type, port, email, domain)
+        finally:
+            self._invalidate_snapshot()
+
+    def _install_protocol_impl(self, protocol_type='nginx', port=None, email=None, domain=None):
         from managers.port_validation import validate_port
         port = validate_port(self.DEFAULT_PORT if port is None else port)
         if not self.check_docker_installed():

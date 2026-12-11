@@ -409,14 +409,17 @@ fi
 
 tail -f /dev/null
 """
-        self.ssh.upload_file(start_script, "/tmp/_wg_start.sh")
-        self.ssh.run_sudo_command(f"docker cp /tmp/_wg_start.sh {self.CONTAINER_NAME}:/opt/amnezia/start.sh")
-        self.ssh.run_sudo_command(f"docker exec {self.CONTAINER_NAME} chmod +x /opt/amnezia/start.sh")
-        self.ssh.run_command("rm -f /tmp/_wg_start.sh")
+        try:
+            self.ssh.upload_file(start_script, "/tmp/_wg_start.sh")
+            self.ssh.run_sudo_command(f"docker cp /tmp/_wg_start.sh {self.CONTAINER_NAME}:/opt/amnezia/start.sh")
+            self.ssh.run_sudo_command(f"docker exec {self.CONTAINER_NAME} chmod +x /opt/amnezia/start.sh")
+            self.ssh.run_command("rm -f /tmp/_wg_start.sh")
 
-        self.ssh.run_sudo_command(f"docker restart {self.CONTAINER_NAME}")
-        import time
-        time.sleep(5)
+            self.ssh.run_sudo_command(f"docker restart {self.CONTAINER_NAME}")
+            import time
+            time.sleep(5)
+        finally:
+            self._invalidate_snapshot()
 
     def remove_container(self):
         """Remove WireGuard container."""
@@ -564,10 +567,13 @@ tail -f /dev/null
     def save_server_config(self, config_content):
         """Save the server WireGuard config and restart container."""
         config_content = self._sanitize_server_config(config_content)
-        self.ssh.upload_file(config_content.replace('\r\n', '\n'), "/tmp/_wg_edit_config.conf")
-        self.ssh.run_sudo_command(f"docker cp /tmp/_wg_edit_config.conf {self.CONTAINER_NAME}:{self.CONFIG_PATH}")
-        self.ssh.run_command("rm -f /tmp/_wg_edit_config.conf")
-        self.ssh.run_sudo_command(f"docker restart {self.CONTAINER_NAME}")
+        try:
+            self.ssh.upload_file(config_content.replace('\r\n', '\n'), "/tmp/_wg_edit_config.conf")
+            self.ssh.run_sudo_command(f"docker cp /tmp/_wg_edit_config.conf {self.CONTAINER_NAME}:{self.CONFIG_PATH}")
+            self.ssh.run_command("rm -f /tmp/_wg_edit_config.conf")
+            self.ssh.run_sudo_command(f"docker restart {self.CONTAINER_NAME}")
+        finally:
+            self._invalidate_snapshot()
 
     def _get_server_public_key(self):
         """Get server public key."""

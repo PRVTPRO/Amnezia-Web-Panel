@@ -667,6 +667,17 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
 
     def install_protocol(self, port=443, site_name='yahoo.com', transport='tcp',
                          ingress_ip=None):
+        # Контейнер создаётся/пересоздаётся в любом месте ниже, в том числе
+        # на failed-путях после stop/rm: снимок обязан перечитаться в finally,
+        # иначе следующий статус видит старое состояние.
+        try:
+            return self._install_protocol_impl(
+                port, site_name, transport, ingress_ip)
+        finally:
+            self._invalidate_snapshot()
+
+    def _install_protocol_impl(self, port=443, site_name='yahoo.com', transport='tcp',
+                         ingress_ip=None):
         """Full installation of Xray.
 
         transport: 'tcp' keeps the legacy TCP+Vision preset, 'xhttp' moves
@@ -1108,6 +1119,10 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         except XrayControlError as exc:
             raise XrayStartError(
                 'Xray could not be confirmed running (' + str(exc) + ')') from exc
+        finally:
+            # stop/start меняет видимое состояние: успешный и failed restart
+            # одинаково обязаны сбросить снимок (логику проверок не трогаем).
+            self._invalidate_snapshot()
 
     def _restore_config(self, text, sidecar=KEEP):
         """Put back a configuration that was running a moment ago - it needs

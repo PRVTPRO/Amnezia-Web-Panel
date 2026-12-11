@@ -274,5 +274,222 @@ class XrayInvalidationTests(unittest.TestCase):
         self.assertGreater(fake.ps_calls, before)
 
 
+class XrayInstallFake(SnapshotFake):
+    def __init__(self):
+        super().__init__()
+        self.fail_build = False
+        self.image_version = '26.11.9'
+
+    def run_command(self, cmd, timeout=60):
+        self.commands.append(cmd)
+        if 'uname -m' in cmd:
+            return 'x86_64\n', '', 0
+        if 'docker --version' in cmd:
+            return 'Docker version 27\n', '', 0
+        if 'systemctl is-active' in cmd:
+            return 'active\n', '', 0
+        return '', '', 0
+
+    def run_sudo_command(self, cmd, timeout=60):
+        self.commands.append(cmd)
+        if 'docker stop' in cmd or 'docker rm -fv' in cmd:
+            self.host.pop('amnezia-xray', None)
+            return '', '', 0
+        if 'docker build' in cmd:
+            return ('', 'boom', 1) if self.fail_build else ('', '', 0)
+        if 'x25519' in cmd:
+            return 'Private key: privXYZ\nPublic key: pubXYZ\n', '', 0
+        if 'openssl rand' in cmd:
+            return 'abcd1234\n', '', 0
+        if 'docker run -d' in cmd:
+            self.host['amnezia-xray'] = 'running'
+            return '', '', 0
+        return '', '', 0
+
+
+class XrayInstallInvalidationTests(unittest.TestCase):
+    def test_install_success_next_status_sees_container(self):
+        fake = XrayInstallFake()
+        mgr = XrayManager(fake)
+        self.assertFalse(mgr.check_protocol_installed())  # prime: absent
+        result = mgr.install_protocol(port=443)
+        self.assertEqual(result['status'], 'success')
+        before = fake.ps_calls
+        self.assertTrue(mgr.check_protocol_installed())
+        self.assertGreater(fake.ps_calls, before)
+
+    def test_install_failure_still_invalidates(self):
+        fake = XrayInstallFake()
+        fake.fail_build = True
+        mgr = XrayManager(fake)
+        self.assertFalse(mgr.check_protocol_installed())
+        with self.assertRaises(RuntimeError):
+            mgr.install_protocol(port=443)
+        before = fake.ps_calls
+        self.assertFalse(mgr.check_protocol_installed())
+        self.assertGreater(fake.ps_calls, before)
+
+
+class RestartCoreFake(SnapshotFake):
+    def __init__(self):
+        super().__init__()
+        self.host['amnezia-xray'] = 'running'
+        self.fail_start = False
+
+    def run_command(self, cmd, timeout=60):
+        return '', '', 0
+
+    def run_sudo_command(self, cmd, timeout=60):
+        self.commands.append(cmd)
+        if 'docker stop' in cmd:
+            self.host['amnezia-xray'] = 'exited'
+            return '', '', 0
+        if 'docker start' in cmd:
+            if self.fail_start:
+                return '', 'boom', 1
+            self.host['amnezia-xray'] = 'running'
+            return '', '', 0
+        if 'docker inspect' in cmd and 'State.Status' in cmd:
+            state = self.host.get('amnezia-xray')
+            word = 'running' if state == 'running' else 'exited'
+            return f'{word} 0\n', '', 0
+        return '', '', 0
+
+
+class RestartCoreInvalidationTests(unittest.TestCase):
+    def test_restart_success_next_status_rereads(self):
+        from managers.xray_manager import XrayManager as XM
+        fake = RestartCoreFake()
+        mgr = XM(fake)
+        self.assertTrue(mgr.check_container_running())
+        mgr._restart_core()
+        before = fake.ps_calls
+        self.assertTrue(mgr.check_container_running())
+        self.assertGreater(fake.ps_calls, before)
+
+    def test_restart_failed_start_next_status_not_stale_true(self):
+        fake = RestartCoreFake()
+        fake.fail_start = True
+        mgr = XrayManager(fake)
+        self.assertTrue(mgr.check_container_running())
+        with self.assertRaises(Exception):
+            mgr._restart_core()
+        before = fake.ps_calls
+        self.assertFalse(mgr.check_container_running())
+        self.assertGreater(fake.ps_calls, before)
+
+
+class NginxFake(SnapshotFake):
+    def __init__(self):
+        super().__init__()
+        self.fail_certbot_run = False
+
+    def run_command(self, cmd, timeout=60):
+        self.commands.append(cmd)
+        if 'docker --version' in cmd:
+            return 'Docker version 27\n', '', 0
+        if 'systemctl is-active' in cmd:
+            return 'active\n', '', 0
+        return '', '', 0
+
+    def run_sudo_command(self, cmd, timeout=60):
+        self.commands.append(cmd)
+        if 'docker run -d' in cmd and 'amnezia-nginx-certbot' in cmd:
+            if self.fail_certbot_run:
+                return '', 'boom', 1
+            self.host['amnezia-nginx-certbot'] = 'running'
+            return '', '', 0
+        if 'docker run -d' in cmd and 'amnezia-nginx' in cmd:
+            self.host['amnezia-nginx'] = 'running'
+            return '', '', 0
+        if 'docker rm -fv' in cmd or 'docker stop' in cmd:
+            for name in ('amnezia-nginx-certbot', 'amnezia-nginx'):
+                if name in cmd:
+                    self.host.pop(name, None)
+            return '', '', 0
+        return '', '', 0
+
+
+class NginxInvalidationTests(unittest.TestCase):
+    def test_install_success_certbot_status_fresh(self):
+        from managers.nginx_manager import NginxManager
+        fake = NginxFake()
+        mgr = NginxManager(fake)
+        self.assertFalse(mgr.check_protocol_installed())  # prime: absent
+        result = mgr.install_protocol(domain='example.com',
+                                      email='a@example.com')
+        self.assertEqual(result['status'], 'success', result)
+        self.assertTrue(result['certbot_running'])
+        before = fake.ps_calls
+        self.assertTrue(mgr.check_certbot_running())
+        self.assertGreater(fake.ps_calls, before)
+
+    def test_install_certbot_failure_next_status_rereads(self):
+        from managers.nginx_manager import NginxManager
+        fake = NginxFake()
+        fake.fail_certbot_run = True
+        mgr = NginxManager(fake)
+        self.assertFalse(mgr.check_protocol_installed())
+        result = mgr.install_protocol(domain='example.com',
+                                      email='a@example.com')
+        self.assertEqual(result['status'], 'error')
+        before = fake.ps_calls
+        self.assertFalse(mgr.check_container_running())
+        self.assertGreater(fake.ps_calls, before)
+
+
+class WireGuardFake(SnapshotFake):
+    def __init__(self):
+        super().__init__()
+        self.host['amnezia-wireguard'] = 'running'
+        self.fail_restart = False
+        self.raise_on_restart = False
+
+    def upload_file(self, content, path, mode=None):
+        self.uploads.append((path, content))
+        return True
+
+    def run_command(self, cmd, timeout=60):
+        self.commands.append(cmd)
+        return '', '', 0
+
+    def run_sudo_command(self, cmd, timeout=60):
+        self.commands.append(cmd)
+        if 'docker restart' in cmd:
+            if self.raise_on_restart:
+                raise RuntimeError('restart boom')
+            if self.fail_restart:
+                self.host['amnezia-wireguard'] = 'exited'
+            return '', '', 0
+        return '', '', 0
+
+
+class WireGuardInvalidationTests(unittest.TestCase):
+    def test_upload_start_script_restart_failure_next_status(self):
+        from unittest import mock
+        from managers.wireguard_manager import WireGuardManager
+        fake = WireGuardFake()
+        fake.fail_restart = True
+        mgr = WireGuardManager(fake)
+        self.assertTrue(mgr.check_container_running())
+        with mock.patch('time.sleep', lambda *a: None):
+            mgr._upload_start_script(443)
+        before = fake.ps_calls
+        self.assertFalse(mgr.check_container_running())
+        self.assertGreater(fake.ps_calls, before)
+
+    def test_save_server_config_restart_raise_invalidates(self):
+        from managers.wireguard_manager import WireGuardManager
+        fake = WireGuardFake()
+        fake.raise_on_restart = True
+        mgr = WireGuardManager(fake)
+        self.assertTrue(mgr.check_container_running())
+        with self.assertRaises(RuntimeError):
+            mgr.save_server_config('ListenPort = 51820\n')
+        before = fake.ps_calls
+        self.assertTrue(mgr.check_container_running())
+        self.assertGreater(fake.ps_calls, before)
+
+
 if __name__ == '__main__':
     unittest.main()
