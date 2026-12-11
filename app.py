@@ -3967,8 +3967,15 @@ def tpl(request, template, **kwargs):
     }
     # A caller that already resolved the actor fresh in this request may
     # hand it over via kwargs; tpl then spends no second auth read. The
-    # actor is never cached across requests by this path.
-    if 'current_user' not in kwargs:
+    # actor is never cached across requests by this path. Only the exact
+    # object the handler marked on request.state (_actor) is trusted: an
+    # arbitrary current_user kwarg is discarded and resolved fresh
+    # (review LOW — caller-supplied identity must never render).
+    supplied_actor = kwargs.pop('current_user', None)
+    state_actor = getattr(getattr(request, 'state', None), '_actor', None)
+    if supplied_actor is not None and supplied_actor is state_actor:
+        ctx['current_user'] = supplied_actor
+    else:
         ctx['current_user'] = get_current_user(request)
     ctx.update(kwargs)
     return templates.TemplateResponse(template, ctx)
@@ -5845,6 +5852,15 @@ def users_page(request: Request):
         return RedirectResponse(url='/login', status_code=302)
     if user['role'] not in ('admin', 'support'):
         return RedirectResponse(url='/my', status_code=302)
+    # Mark the fresh actor for tpl(): identity check there trusts only
+    # this exact object, never an arbitrary current_user kwarg.
+    state = getattr(request, 'state', None)
+    if state is not None:
+        try:
+            state._actor = user
+            state._actor_resolved = True
+        except Exception:
+            pass
     data = _request_display_data(request)
     # Enrich copies only: this snapshot may be shared with tpl() below.
     users_list = [dict(u) for u in data.get('users', [])]

@@ -168,6 +168,21 @@ class SnapshotUnitTests(DisplaySnapshotTestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response.headers['location'], '/login')
 
+    def test_tpl_ignores_arbitrary_current_user_kwarg(self):
+        # Review LOW: tpl() must never render a caller-supplied identity;
+        # only the actor resolved fresh for this request (marked on
+        # request.state by the handler) may be handed over.
+        request = self.fake_request(session={'user_id': 'alice-id'})
+        servers = panel.load_data()['servers']
+        response = panel.tpl(
+            request, 'users.html', servers=servers,
+            servers_public=panel.public_servers(servers),
+            current_user={'id': 'admin-id', 'role': 'admin',
+                          'username': 'admin'})
+        body = response.body.decode('utf-8')
+        self.assertIn('nav-username">alice', body)
+        self.assertNotIn('admin-id', body)
+
     def test_handler_enriches_copies_not_the_snapshot(self):
         snapshot = panel.load_data()
         snapshot['servers'] = [dict(snapshot['servers'][0], name='snap-server')]
