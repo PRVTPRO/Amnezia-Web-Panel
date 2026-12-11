@@ -204,6 +204,18 @@ class OperationClaimTests(unittest.TestCase):
         self.assertTrue(token)
         panel._aux_release(0, token)
 
+    def test_instance_ipv6_recreate_claims_the_server(self):
+        # api_instance_ipv6 creates a background operation too: without the
+        # aux claim an install could start during the container rebuild.
+        import ast
+        import inspect
+        source = inspect.getsource(panel.api_instance_ipv6)
+        tree = ast.parse(source)
+        calls = {node.func.id for node in ast.walk(tree)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+        self.assertIn('_aux_reserve', calls)
+        self.assertIn('_aux_release', calls)
+
     def test_aux_reservations_are_per_server(self):
         token = panel._aux_reserve(0, 'ipv4_egress')
         self.assertTrue(token)
