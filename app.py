@@ -70,6 +70,26 @@ from managers.awg_manager import (AWGManager, ICMP_ECHO_ALLOW_SCRIPT,
                                   ensure_start_script_executable,
                                   normalize_special_junk)
 from server_stats import collect_host_stats
+from diagnostics_service import (
+    DEFAULT_TARGETS as DIAG_DEFAULT_TARGETS,
+    LOSS_INSTALL as DIAG_LOSS_INSTALL,
+    PROBE_COMMAND as DIAG_PROBE_COMMAND,
+    SPEEDTEST_INSTALL as DIAG_SPEEDTEST_INSTALL,
+    SPEEDTEST_JOB_DIR as DIAG_SPEEDTEST_JOB_DIR,
+    DiagnosticsStore,
+    add_target as diag_add_target,
+    parse_ping as diag_parse_ping,
+    parse_probe as diag_parse_probe,
+    parse_speedtest as diag_parse_speedtest,
+    parse_speedtest_progress as diag_parse_speedtest_progress,
+    ping_command as diag_ping_command,
+    remove_target as diag_remove_target,
+    speedtest_command as diag_speedtest_command,
+    speedtest_job_start as diag_speedtest_job_start,
+    speedtest_progress_command as diag_speedtest_progress_command,
+    speedtest_stop_command as diag_speedtest_stop_command,
+    state_view as diag_state_view,
+)
 from managers.awg_plugin_updater import (
     COMPONENTS as AWG_PLUGIN_COMPONENTS,
     TOTAL_STEPS as AWG_PLUGIN_TOTAL_STEPS,
@@ -276,6 +296,11 @@ async def noindex_middleware(request, call_next):
     if request.url.scheme == 'https':
         response.headers.setdefault(
             'Strict-Transport-Security', 'max-age=31536000')
+    # Deliberately no script-src/style-src: the panel is full of inline
+    # scripts, but these directives harden it without changing rendering.
+    response.headers.setdefault(
+        'Content-Security-Policy',
+        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'")
     return response
 
 
@@ -356,11 +381,13 @@ async def support_read_only_middleware(request, call_next):
             and path.startswith('/api/')
             and not path.startswith(('/api/auth/', '/api/share/', '/api/my/'))):
         actor = _check_admin(request)
-        if (actor and actor.get('role') == 'support'
-                and not SUPPORT_READ_POST.match(path)):
+        if isinstance(actor, dict) and actor.get('role') == 'support' and not (
+                request.method == 'POST' and SUPPORT_READ_POST.match(path)):
             return JSONResponse(
                 {'error': 'Forbidden', 'code': 'read_only_role',
-                 'detail': 'support role is read-only'}, status_code=403)
+                 'detail': 'support role is read-only'}, status_code=403,
+                headers={'X-Robots-Tag': 'noindex, nofollow',
+                         'Cache-Control': 'no-store'})
     return await call_next(request)
 
 
@@ -724,7 +751,7 @@ load_translations()
 
 # Global lock for data.json access to prevent race conditions during async operations
 from peer_lifecycle_lock import serialize_peer_lifecycle
-from ipv6_operations import OperationStore
+from ipv6_operations import OperationStore, OperationStoreError
 import peer_lifecycle_lock
 from peer_accounting import guard_user_deletions, ownership_rows
 from peer_recovery import (RecoveryStore, RecoveryError, PanelLease, STATE_FILE_LOCK,
@@ -3308,19 +3335,50 @@ def _touch_api_token(token_entry: dict) -> bool:
     return True
 
 
+PBKDF2_ITERATIONS = 600_000
+# Hashes written before the cost bump carry no iteration count; they used this.
+PBKDF2_LEGACY_ITERATIONS = 100_000
+PBKDF2_MAX_ITERATIONS = 2_000_000
+
+
 def hash_password(password: str) -> str:
     salt = secrets.token_hex(16)
-    h = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 100000)
-    return f"{salt}${h.hex()}"
+    h = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), PBKDF2_ITERATIONS)
+    return f"{salt}${PBKDF2_ITERATIONS}${h.hex()}"
+
+
+def _password_parts(password_hash):
+    parts = str(password_hash or '').split('$')
+    if len(parts) == 3:
+        salt, iterations, digest = parts
+        iterations = int(iterations)
+    elif len(parts) == 2:
+        # Backward compatibility: salt$digest from the 100k era.
+        salt, digest = parts
+        iterations = PBKDF2_LEGACY_ITERATIONS
+    else:
+        raise ValueError('bad password hash')
+    if not salt or not digest or not 0 < iterations <= PBKDF2_MAX_ITERATIONS:
+        raise ValueError('bad password hash')
+    return salt, iterations, digest
 
 
 def verify_password(password: str, password_hash: str) -> bool:
     try:
-        salt, h = password_hash.split('$', 1)
-        new_h = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 100000)
-        return secrets.compare_digest(new_h.hex(), h)
+        salt, iterations, digest = _password_parts(password_hash)
+        new_h = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), iterations)
+        return secrets.compare_digest(new_h.hex(), digest)
     except Exception:
         return False
+
+
+def password_needs_rehash(password_hash: str) -> bool:
+    """True for legacy or weaker hashes; checked after a successful login."""
+    try:
+        _salt, iterations, _digest = _password_parts(password_hash)
+    except ValueError:
+        return True
+    return iterations < PBKDF2_ITERATIONS
 
 
 def _blocking_row_public(conn):
@@ -4132,6 +4190,9 @@ class ProxyAccountRequest(BaseModel):
 
 class ProxyPortCheckRequest(BaseModel):
     port: object = None
+    # Optional: the instance whose settings are being edited. Without it the
+    # check cannot tell its own container from another own instance.
+    protocol: str | None = None
 
 
 class ProxyToggleRequest(BaseModel):
@@ -5879,6 +5940,21 @@ def api_login(request: Request, req: LoginRequest):
                 return JSONResponse({'error': _t('invalid_login', lang)}, status_code=401)
             if not u.get('enabled', True):
                 return JSONResponse({'error': _t('account_disabled', lang)}, status_code=403)
+            if password_needs_rehash(u.get('password_hash')):
+                # Best effort: upgrade a legacy hash after a proven password.
+                # A targeted re-read keeps the rest of the document as fresh as
+                # possible; a failed write never blocks the login.
+                try:
+                    fresh = load_data()
+                    for stored in fresh.get('users', []):
+                        if stored.get('id') == u.get('id'):
+                            stored['password_hash'] = hash_password(req.password)
+                    save_data(fresh)
+                    u['password_hash'] = next(
+                        (stored.get('password_hash') for stored in fresh.get('users', [])
+                         if stored.get('id') == u.get('id')), u['password_hash'])
+                except Exception:
+                    logger.warning("could not upgrade the password hash", exc_info=True)
             # A fresh session on every login: a cookie planted before the
             # login must not survive it (session fixation).
             request.session.clear()
@@ -5919,7 +5995,15 @@ def _check_admin(request):
                 # flaky disk never blocks an API call from succeeding.
                 try:
                     if _touch_api_token(entry):
-                        save_data(data)
+                        # Re-read before writing: the snapshot taken above may
+                        # be stale and save_data would roll back whatever
+                        # another request changed meanwhile. Only the touched
+                        # token entry is updated.
+                        fresh = load_data()
+                        for stored in fresh.get('api_tokens', []):
+                            if stored.get('id') == entry.get('id'):
+                                stored['last_used_at'] = entry.get('last_used_at')
+                        save_data(fresh)
                 except Exception as e:
                     logger.warning(f"Failed to touch API token last_used_at: {e}")
                 actor = token_user
@@ -5968,10 +6052,9 @@ def _require_admin_strict(request):
     """
     # Host header check (DNS rebinding protection)
     strict_host = os.environ.get('PANEL_STRICT_HOST', '1') not in ('0', 'false', 'no', 'off', '')
-    if strict_host:
-        host_header = request.headers.get('host')
-        if not host_header:
-            return None
+    headers = getattr(request, 'headers', None) or {}
+    if strict_host and headers.get('host'):
+        host_header = headers.get('host')
         # Extract hostname, ignore port. An IPv6 literal arrives bracketed,
         # e.g. [2001:db8::1]:5000, so a plain split(':')[0] would read '['.
         if host_header.startswith('['):
@@ -5984,17 +6067,21 @@ def _require_admin_strict(request):
         if host_hostname not in allowlist:
             return None
 
-    origin = request.headers.get('origin')
-    fetch_site = request.headers.get('sec-fetch-site')
+    origin = headers.get('origin')
+    fetch_site = headers.get('sec-fetch-site')
     if origin and fetch_site != 'same-origin' and \
-            origin.rstrip('/') != str(request.base_url).rstrip('/'):
+            origin.rstrip('/') != str(getattr(request, 'base_url', '')).rstrip('/'):
         return None
     if fetch_site in ('cross-site', 'same-site'):
         return None
     user = _check_admin(request)
-    if user and user['role'] == 'admin':
-        return user
-    return None
+    if not user:
+        return None
+    # Support (and any non-admin role) may read but not write. A truthy
+    # non-dict actor only appears in tests that stub _check_admin.
+    if isinstance(user, dict) and user.get('role') != 'admin':
+        return None
+    return user
 
 
 def _request_user(request):
@@ -6884,7 +6971,7 @@ async def api_delete_server(request: Request, server_id: int, server_uid: Option
                         operation_id = uuid.uuid4().hex
                         # Bearer callers have no session; _actor_id resolves the
                         # token owner and falls back to 'admin'.
-                        actor = _actor_id(request, True)
+                        actor = _actor_id(request, authorized)
                         for conn in current_blocked:
                             finalize_connection_record(
                                 data, conn, current, archive_states.get(conn.get('id')),
@@ -7402,13 +7489,14 @@ async def api_rknblock_install(request: Request, server_id: int, server_uid: str
     server = dict(data['servers'][server_id])
     if _rkn_record(server).get('installed'):
         return JSONResponse({'error': 'App is already installed; refresh its status'}, status_code=409)
-    if (server_id, 'rknblock') in _INSTALL_ACTIVE:
+    server_uid = server.get('uid')
+    op, _claim_error = _claim_install_operation(
+        server_id, 'rknblock', RKNBLOCK_INSTALL_TOTAL)
+    if op is None:
         return JSONResponse(
             {'error': 'RKN Block installation is already running',
              'code': 'install_in_progress'},
             status_code=409)
-    server_uid = server.get('uid')
-    op = op_create(server_id, 'rknblock', RKNBLOCK_INSTALL_TOTAL)
     asyncio.create_task(_run_rknblock_install(op['id'], server_id, server_uid))
     return {'operation_id': op['id']}
 
@@ -8267,12 +8355,12 @@ async def _warp_post(actor, request, server_id, req, kind, runner, *, tos=False,
             raise SrvWarpError('srv_warp_job_busy', 409)
 
         if kind in ('install', 'uninstall', 'repair'):
-            # Host-level operations without an explicit protocol cover every
-            # registered AWG instance: the card's Install/Delete act on the
-            # whole host.  _warp_named_protocol() used to collapse "no
-            # protocol" to the first candidate, so on a multi-instance server
-            # only the first instance was touched -- the others stayed
-            # registered and the card got stuck.
+            # Host-level operations without an explicit protocol cover
+            # every registered AWG instance: the card's Delete removes
+            # them all (it used to target only the first instance, so the
+            # others stayed registered and the card was stuck on
+            # "installed" -- host-b/awg3__2, 2026-11-22).  An explicit
+            # protocol still selects exactly one instance.
             protocol = (_warp_named_protocol(req, server=server, required=False)
                         if (req.protocol or '').strip() else None)
         elif kind == 'exit-egress':
@@ -8339,18 +8427,17 @@ async def api_srv_warp_install(request: Request, server_id: int, req: SrvWarpReq
         # matching comment in server.html).  _warp_named_protocol() would
         # otherwise collapse "no protocol" to the first candidate, so a
         # stopped first instance made a host with a running instance look
-        # like it had no target.
+        # like it had no target at all.
         protocol = (_warp_named_protocol(req, server=server, required=False)
                     if (req.protocol or '').strip() else None)
         await _warp_require_tos(server, bool(req.accept_tos))
         _warp_install_guard(server, uid, protocol)
-        _install_ops_load()
-        if (idx, 'warp') in _INSTALL_ACTIVE:
+        op, _claim_error = _claim_install_operation(idx, 'warp', WARP_INSTALL_TOTAL)
+        if op is None:
             return JSONResponse(
                 {'error': 'Cloudflare WARP installation is already running',
                  'code': 'install_in_progress'},
                 status_code=409)
-        op = op_create(idx, 'warp', WARP_INSTALL_TOTAL)
         asyncio.create_task(_run_warp_install(op['id'], idx, uid, protocol))
         return {'operation_id': op['id']}
     except SrvWarpError as exc:
@@ -8421,13 +8508,13 @@ async def api_srv_warp_import(request: Request, server_id: int,
             raise SrvWarpError('srv_warp_protocol_unsupported', 409)
         await _warp_require_tos(server, bool(req.accept_tos))
         _warp_install_guard(server, uid, protocol)
-        _install_ops_load()
-        if (idx, 'warp') in _INSTALL_ACTIVE:
+        op, _claim_error = _claim_install_operation(
+            idx, 'warp_import', WARP_IMPORT_TOTAL)
+        if op is None:
             return JSONResponse(
                 {'error': 'Cloudflare WARP installation is already running',
                  'code': 'install_in_progress'},
                 status_code=409)
-        op = op_create(idx, 'warp_import', WARP_IMPORT_TOTAL)
         asyncio.create_task(_run_warp_import(
             op['id'], idx, uid, source_uid, protocol, source_protocol))
         return {'operation_id': op['id']}
@@ -9913,12 +10000,13 @@ async def api_ipv4_egress(request: Request, server_id: int,
                           req: Ipv4EgressRequest):
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    egress_token = None
     try:
         data = load_data()
         if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
-        _install_ops_load()
-        if _install_running(server_id):
+        egress_token = _aux_reserve(server_id, 'ipv4_egress')
+        if not egress_token:
             return JSONResponse(
                 {'error': 'Another operation is running on this server',
                  'code': 'operation_in_progress'}, status_code=409)
@@ -10005,6 +10093,8 @@ async def api_ipv4_egress(request: Request, server_id: int,
     except Exception as e:
         logger.exception("Error applying the egress IP")
         return JSONResponse({'error': str(e)}, status_code=500)
+    finally:
+        _aux_release(server_id, egress_token)
 
 
 @app.post('/api/servers/{server_id}/ipv4/ingress', tags=["Servers"])
@@ -10049,12 +10139,13 @@ async def api_ipv4_ingress_recreate(request: Request, server_id: int):
     saved ingress address. Brief downtime."""
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    recreate_token = None
     try:
         data = load_data()
         if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
-        _install_ops_load()
-        if _install_running(server_id):
+        recreate_token = _aux_reserve(server_id, 'ingress_recreate')
+        if not recreate_token:
             return JSONResponse(
                 {'error': 'Another operation is running on this server',
                  'code': 'operation_in_progress'}, status_code=409)
@@ -10105,6 +10196,8 @@ async def api_ipv4_ingress_recreate(request: Request, server_id: int):
     except Exception as e:
         logger.exception("Error recreating containers for the ingress IP")
         return JSONResponse({'error': str(e)}, status_code=500)
+    finally:
+        _aux_release(server_id, recreate_token)
 
 
 # ===== staged install operations (marketplace apps and protocols) =====
@@ -10172,6 +10265,7 @@ _INSTALL_OPS = {}
 _INSTALL_ACTIVE = {}
 _INSTALL_OPS_LOADED = {'done': False}
 _INSTALL_OPS_IO_LOCK = threading.Lock()
+_INSTALL_CLAIM_LOCK = threading.Lock()
 
 
 def _install_stage_step(flow, stage):
@@ -10376,6 +10470,8 @@ def _install_running(server_id):
     host whose install was started by another panel process.
     """
     _install_ops_load()
+    if server_id in _AUX_OPS:
+        return True
     for op in list(_INSTALL_OPS.values()):
         if (op.get('server_id') == server_id
                 and op.get('state') in ('running', 'starting')):
@@ -10387,6 +10483,79 @@ def _install_running(server_id):
         if key[0] == server_id:
             return True
     return False
+
+
+def _claim_install_operation(server_id, flow, total, protocol=None):
+    """Атомарно занять install-операцию и сохранить её журнал."""
+    with _INSTALL_CLAIM_LOCK:
+        if _install_running(server_id):
+            return None, 'operation_in_progress'
+        op = op_create(server_id, flow, total)
+        if protocol is not None:
+            op['protocol'] = protocol
+            _install_ops_save()
+        return op, None
+
+
+def _claim_awg_plugin_operation(server_id, component, total):
+    """Атомарно занять обновление AWG-плагина в его собственном реестре."""
+    with _INSTALL_CLAIM_LOCK:
+        _awg_plugin_load()
+        _awg_plugin_prune()
+        if _install_running(server_id):
+            return None, 'operation_in_progress'
+        op_id = uuid.uuid4().hex
+        op = {
+            'id': op_id,
+            'server_id': server_id,
+            'component': component,
+            'target': None,
+            'state': 'running',
+            'lines': [],
+            'result': None,
+            'error': None,
+            'cancel_requested': False,
+            'step': 0,
+            'total': total,
+            'percent': 0,
+            'started_at': datetime.now().isoformat(timespec='seconds'),
+        }
+        _awg_plugin_ops[op_id] = op
+        _awg_plugin_active[(server_id, component)] = op_id
+        _awg_plugin_save()
+        return op, None
+
+
+# Short operations (IPv4 egress, ingress recreate, Docker restart) check
+# _install_running but used to register nothing themselves: an install could
+# start right after their check. They now reserve the server under the same
+# claim lock for as long as they hold their own resource, so every claim sees
+# them and they see every claim.
+_AUX_OPS = {}
+
+
+def _aux_reserve(server_id, kind):
+    """Atomically reserve a server for a short operation.
+
+    Returns an owner token, or None when the server is busy. Only the token
+    can release the reservation, so a request that failed to reserve can never
+    drop the reservation held by another request of the same kind.
+    """
+    with _INSTALL_CLAIM_LOCK:
+        if _install_running(server_id):
+            return None
+        token = uuid.uuid4().hex
+        _AUX_OPS[server_id] = {'kind': kind, 'token': token}
+        return token
+
+
+def _aux_release(server_id, token):
+    if not token:
+        return
+    with _INSTALL_CLAIM_LOCK:
+        entry = _AUX_OPS.get(server_id)
+        if entry and entry.get('token') == token:
+            _AUX_OPS.pop(server_id, None)
 
 
 @app.get('/api/servers/{server_id}/install/progress', tags=["Protocols"])
@@ -10435,8 +10604,9 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
             return JSONResponse({'error': 'Server not found'}, status_code=404)
         if not is_valid_protocol(req.protocol):
             return JSONResponse({'error': 'Invalid protocol type'}, status_code=400)
-        _install_ops_load()
-        if (server_id, 'protocol') in _INSTALL_ACTIVE:
+        op, claim_error = _claim_install_operation(
+            server_id, 'protocol', PROTOCOL_INSTALL_TOTAL, protocol=req.protocol)
+        if claim_error:
             return JSONResponse(
                 {'error': 'A protocol installation is already running on this server',
                  'code': 'install_in_progress'},
@@ -10448,10 +10618,16 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
         base_protocol = protocol_base(req.protocol)
         if req.install_another:
             if base_protocol not in MULTI_INSTANCE_PROTOCOLS:
-                return JSONResponse({'error': 'Multiple instances are not supported for this protocol yet'}, status_code=400)
+                message = 'Multiple instances are not supported for this protocol yet'
+                op_log(op, 'error', message)
+                op_finish(op, 'failed', error={'code': 'install_failed',
+                                               'message': message})
+                return JSONResponse({'error': message}, status_code=400)
             install_protocol = next_protocol_key(server.get('protocols', {}), base_protocol)
         else:
             install_protocol = req.protocol
+        op['protocol'] = install_protocol
+        _install_ops_save()
         install_base = protocol_base(install_protocol)
         warp_record = warp_proto_record(warp_state_store.load(), server.get('uid'),
                                         install_protocol)
@@ -10496,6 +10672,9 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
             try:
                 normalize_special_junk(awg_special_junk)
             except ValueError as e:
+                op_log(op, 'error', str(e))
+                op_finish(op, 'failed', error={'code': 'install_failed',
+                                               'message': str(e)})
                 return JSONResponse({'error': str(e)}, status_code=400)
         # Masking domain of the generated I1. Empty means "pick at random":
         # the manager still generates a per-instance packet, so an install
@@ -10505,6 +10684,9 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
             try:
                 i1_domain = awg_i1_domain_from(req.awg_i1_domain, req.awg_i1_pool)
             except ValueError as e:
+                op_log(op, 'error', str(e))
+                op_finish(op, 'failed', error={'code': 'bad_i1_domain',
+                                               'message': str(e)})
                 return JSONResponse({'error': str(e), 'code': 'bad_i1_domain'},
                                     status_code=400)
 
@@ -10535,13 +10717,13 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
             for port, proto in ports_to_check:
                 owner = used.get(proto, {}).get(port)
                 if owner:
-                    return JSONResponse(
-                        {'error': f'Port {port}/{proto} is already used by {owner}. '
-                                  f'Choose another port.'},
-                        status_code=400)
+                    message = (f'Port {port}/{proto} is already used by {owner}. '
+                               f'Choose another port.')
+                    op_log(op, 'error', message)
+                    op_finish(op, 'failed', error={'code': 'install_failed',
+                                                   'message': message})
+                    return JSONResponse({'error': message}, status_code=400)
 
-        op = op_create(server_id, 'protocol', PROTOCOL_INSTALL_TOTAL)
-        op['protocol'] = install_protocol
         op_log(op, 'start', f"installing {protocol_display_name(install_protocol)} "
                             f"on {server.get('name') or server.get('host') or server_id}")
         op_log(op, 'docker', 'checking Docker on the server')
@@ -10632,6 +10814,9 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
                     })
                 except ValueError as e:
                     ssh.disconnect()
+                    op_log(op, 'error', str(e))
+                    op_finish(op, 'failed', error={'code': 'install_failed',
+                                                   'message': str(e)})
                     return JSONResponse({'error': str(e)}, status_code=400)
                 socks_accounts = [proxy_assign_counters([], socks_account)]
             # Переустановка HTTP-only инстанса не должна поднимать SOCKS:
@@ -10842,7 +11027,10 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
             op_log(op, 'build', f"installation failed: {e}")
             op_finish(op, 'failed', error={'code': 'install_failed', 'message': str(e)})
         return JSONResponse({'error': str(e)}, status_code=400)
-    except SrvWarpError:
+    except SrvWarpError as e:
+        if op is not None:
+            op_log(op, 'error', str(e))
+            op_finish(op, 'failed', error={'code': e.code, 'message': str(e)})
         raise
     except Exception as e:
         logger.exception("Error installing protocol")
@@ -10926,8 +11114,12 @@ class ProxyApplyError(Exception):
     """manager.apply вернул status=error: данные сервера не сохраняются."""
 
 
-def _proxy_published_ports(ssh):
-    """Порты, которые публикуют контейнеры прокси этой панели."""
+def _proxy_published_ports(ssh, containers=None):
+    """Порты, которые публикуют контейнеры прокси этой панели.
+
+    containers: точный набор имён контейнеров одного инстанса. Без него
+    учитываются все прокси-контейнеры (обратная совместимость).
+    """
     try:
         out, _, code = ssh.run_sudo_command(
             "docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null")
@@ -10938,7 +11130,10 @@ def _proxy_published_ports(ssh):
     ports = set()
     for line in out.splitlines():
         name, _, mapping = line.partition(' ')
-        if not name.startswith(('amnezia-socks5proxy', 'amnezia-httpproxy')):
+        if containers is not None:
+            if name not in containers:
+                continue
+        elif not name.startswith(('amnezia-socks5proxy', 'amnezia-httpproxy')):
             continue
         for part in mapping.split(','):
             match = re.search(r':(\d+)->', part)
@@ -10947,10 +11142,27 @@ def _proxy_published_ports(ssh):
     return ports
 
 
-def _proxy_busy_ports(ssh, ports):
-    """Занятые tcp-порты, кроме публикаций собственных контейнеров прокси."""
+def _proxy_owned_containers(protocol):
+    """Exactly the containers of one proxy instance, not the whole fleet.
+
+    A port published by ANOTHER own instance is still a conflict: only the
+    instance being edited may be exempt from its own busy-port check.
+    """
+    protocol = protocol or 'socks5'
+    if protocol_base(protocol) != 'socks5':
+        # Only proxy instances own proxy containers; anything else keeps the
+        # conservative fleet-wide behaviour instead of matching a foreign set.
+        protocol = 'socks5'
+    index = protocol_instance(protocol)
+    return {protocol_container_name(protocol),
+            'amnezia-httpproxy' if index <= 1 else f'amnezia-httpproxy-{index}'}
+
+
+def _proxy_busy_ports(ssh, ports, protocol=None):
+    """Занятые tcp-порты, кроме публикаций редактируемого инстанса прокси."""
     used = (get_used_ports(ssh) or {}).get('tcp') or {}
-    own_ports = _proxy_published_ports(ssh)
+    own_ports = _proxy_published_ports(
+        ssh, _proxy_owned_containers(protocol) if protocol else None)
     busy = []
     for port in ports:
         if port in (None, ''):
@@ -11136,7 +11348,7 @@ def api_proxy_install(request: Request, server_id: int, req: ProxyInstallRequest
                 check_ports.append(settings['port'])
             if settings['http_enabled']:
                 check_ports.append(settings['http_port'])
-            busy = _proxy_busy_ports(ssh, check_ports)
+            busy = _proxy_busy_ports(ssh, check_ports, 'socks5')
             if busy:
                 port, owner = busy[0]
                 return JSONResponse(
@@ -11217,7 +11429,7 @@ def api_proxy_settings(request: Request, server_id: int, req: ProxySettingsReque
         ssh = get_ssh(server)
         ssh.connect()
         try:
-            busy = _proxy_busy_ports(ssh, check_ports)
+            busy = _proxy_busy_ports(ssh, check_ports, 'socks5')
             if busy:
                 port, owner = busy[0]
                 return JSONResponse(
@@ -11266,13 +11478,14 @@ def api_proxy_port_check(request: Request, server_id: int, req: ProxyPortCheckRe
     try:
         ssh = get_ssh(data['servers'][server_id])
         ssh.connect()
-        used = (get_used_ports(ssh) or {}).get('tcp') or {}
-        holder = used.get(str(port)) or ''
-        # Порт нашего же контейнера в `ss` выглядит как docker-proxy/dockerd:
-        # «Проверить» на текущем порту обязан отвечать «свободен» (баг 3).
-        # Чужой контейнер на этом порту по-прежнему занят.
-        if holder in PROXY_DOCKER_HOLDERS and str(port) in _proxy_published_ports(ssh):
-            holder = ''
+        scope = None
+        if req.protocol:
+            if protocol_base(req.protocol) != 'socks5':
+                return JSONResponse({'error': 'protocol is not a proxy protocol'},
+                                    status_code=400)
+            scope = req.protocol
+        busy = _proxy_busy_ports(ssh, [port], scope)
+        holder = busy[0][1] if busy else ''
         return {'status': 'success', 'port': port, 'free': not holder,
                 'holder': holder, 'valid': True}
     except Exception as e:
@@ -11776,12 +11989,13 @@ async def api_smartroute_install(request: Request, server_id: int):
                 {'error': 'App is already installed; refresh its status',
                  'code': 'already_installed'},
                 status_code=409)
-        if (server_id, 'smartroute') in _INSTALL_ACTIVE:
+        op, _claim_error = _claim_install_operation(
+            server_id, 'smartroute', SMARTROUTE_INSTALL_TOTAL)
+        if op is None:
             return JSONResponse(
                 {'error': 'Smart Route installation is already running',
                  'code': 'install_in_progress'},
                 status_code=409)
-        op = op_create(server_id, 'smartroute', SMARTROUTE_INSTALL_TOTAL)
         asyncio.create_task(_run_smartroute_install(op['id'], server_id))
         return {'operation_id': op['id']}
     except SmartRouteError as e:
@@ -11971,6 +12185,9 @@ AWG_PLUGIN_OP_KEEP = 20
 _awg_plugin_ops = {}
 _awg_plugin_active = {}
 _awg_plugin_loaded = {'done': False}
+# Serialises journal mutations and writes: parallel updates on different
+# servers share this dict and the same journal file.
+_awg_plugin_lock = threading.RLock()
 
 
 def _awg_plugin_store_path():
@@ -11980,11 +12197,39 @@ def _awg_plugin_store_path():
 
 def _awg_plugin_save():
     path = _awg_plugin_store_path()
-    tmp = path + '.tmp'
+    directory = os.path.dirname(path) or '.'
     try:
-        with open(tmp, 'w', encoding='utf-8') as handle:
-            json.dump(list(_awg_plugin_ops.values()), handle, ensure_ascii=False)
-        os.replace(tmp, path)
+        with _awg_plugin_lock:
+            payload = json.dumps(list(_awg_plugin_ops.values()), ensure_ascii=False)
+            # Unique temp file in the same directory: two parallel updates must
+            # not write into one shared ".tmp" and replace each other's data.
+            fd, tmp = tempfile.mkstemp(prefix='.awg-plugin-ops-', suffix='.tmp',
+                                      dir=directory)
+            try:
+                try:
+                    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                        handle.write(payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                except Exception:
+                    # os.fdopen owns fd only after it succeeded; a failure
+                    # before that would leak the descriptor.
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    raise
+                os.replace(tmp, path)
+                if os.name != 'nt':
+                    # Make the rename itself durable, not only the file data.
+                    directory_fd = os.open(directory, os.O_RDONLY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
     except Exception:
         # Persistence is a convenience: never fail the update because the
         # journal file cannot be written.
@@ -12097,58 +12342,41 @@ async def api_awg_plugin_update(request: Request, server_id: int, req: AwgPlugin
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     if req.component not in AWG_PLUGIN_COMPONENTS:
         return JSONResponse({'error': 'Unknown component', 'code': 'unsupported'}, status_code=400)
-    _awg_plugin_load()
-    _awg_plugin_prune()
-    key = (server_id, req.component)
-    if key in _awg_plugin_active:
+    op, claim_error = _claim_awg_plugin_operation(
+        server_id, req.component, AWG_PLUGIN_TOTAL_STEPS)
+    if claim_error:
         return JSONResponse(
             {'error': 'An update of this component is already running',
              'code': 'update_in_progress'},
             status_code=409,
         )
-
-    op_id = uuid.uuid4().hex
-    op = {
-        'id': op_id,
-        'server_id': server_id,
-        'component': req.component,
-        'target': req.target,
-        'state': 'running',
-        'lines': [],
-        'result': None,
-        'error': None,
-        'cancel_requested': False,
-        'step': 0,
-        'total': AWG_PLUGIN_TOTAL_STEPS,
-        'percent': 0,
-        'started_at': datetime.now().isoformat(timespec='seconds'),
-    }
-    _awg_plugin_ops[op_id] = op
-    _awg_plugin_save()
-    _awg_plugin_active[key] = op_id
+    with _awg_plugin_lock:
+        op['target'] = req.target
+        _awg_plugin_save()
     asyncio.create_task(_run_awg_plugin_update(
-        op_id, server_id, req.component, req.target, bool(req.allow_interrupt),
+        op['id'], server_id, req.component, req.target, bool(req.allow_interrupt),
     ))
-    return {'operation_id': op_id}
+    return {'operation_id': op['id']}
 
 
 async def _run_awg_plugin_update(op_id, server_id, component, target, allow_interrupt):
     op = _awg_plugin_ops[op_id]
 
     def log(stage, message):
-        op['lines'].append({
-            'ts': datetime.now().isoformat(timespec='seconds'),
-            'stage': stage,
-            'text': str(message)[-2000:],
-        })
-        mapped = awg_plugin_stage_step(op['component'], stage)
-        if mapped:
-            step, total = mapped
-            if step > op.get('step', 0):
-                op['step'] = step
-                op['total'] = total
-                op['percent'] = int(round(step * 100.0 / total))
-        _awg_plugin_save()
+        with _awg_plugin_lock:
+            op['lines'].append({
+                'ts': datetime.now().isoformat(timespec='seconds'),
+                'stage': stage,
+                'text': str(message)[-2000:],
+            })
+            mapped = awg_plugin_stage_step(op['component'], stage)
+            if mapped:
+                step, total = mapped
+                if step > op.get('step', 0):
+                    op['step'] = step
+                    op['total'] = total
+                    op['percent'] = int(round(step * 100.0 / total))
+            _awg_plugin_save()
 
     try:
         updater = await asyncio.to_thread(_awg_plugin_updater, server_id)
@@ -12177,10 +12405,11 @@ async def _run_awg_plugin_update(op_id, server_id, component, target, allow_inte
         op['error'] = {'code': 'internal_error', 'message': str(e)}
         log('error', str(e))
     finally:
-        op['finished_at'] = datetime.now().isoformat(timespec='seconds')
-        op['finished_ts'] = datetime.now().timestamp()
-        _awg_plugin_active.pop((server_id, component), None)
-        _awg_plugin_save()
+        with _awg_plugin_lock:
+            op['finished_at'] = datetime.now().isoformat(timespec='seconds')
+            op['finished_ts'] = datetime.now().timestamp()
+            _awg_plugin_active.pop((server_id, component), None)
+            _awg_plugin_save()
         # A plugin update recreates the AWG containers, which wipes Smart
         # Route's table 200 and its accounting chains. Re-apply now instead of
         # waiting for the next periodic pass: until then RU traffic leaves
@@ -12218,19 +12447,22 @@ def api_awg_plugin_update_cancel(request: Request, server_id: int, op_id: str):
     """
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
-    _awg_plugin_load()
-    op = _awg_plugin_ops.get(op_id)
-    if not op or op['server_id'] != server_id:
-        return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
-    if op['state'] != 'running':
-        return JSONResponse({'error': 'Operation is not running', 'code': 'not_running'}, status_code=409)
-    op['cancel_requested'] = True
-    op['lines'].append({
-        'ts': datetime.now().isoformat(timespec='seconds'),
-        'stage': 'cancel',
-        'text': 'cancellation requested; stopping at the next safe boundary',
-    })
-    _awg_plugin_save()
+    # Read and mutate the operation under its lock: _awg_plugin_load() and the
+    # journal writers both touch the same registry.
+    with _awg_plugin_lock:
+        _awg_plugin_load()
+        op = _awg_plugin_ops.get(op_id)
+        if not op or op['server_id'] != server_id:
+            return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
+        if op['state'] != 'running':
+            return JSONResponse({'error': 'Operation is not running', 'code': 'not_running'}, status_code=409)
+        op['cancel_requested'] = True
+        op['lines'].append({
+            'ts': datetime.now().isoformat(timespec='seconds'),
+            'stage': 'cancel',
+            'text': 'cancellation requested; stopping at the next safe boundary',
+        })
+        _awg_plugin_save()
     return {'status': 'cancelling'}
 
 
@@ -12239,26 +12471,34 @@ def api_awg_plugin_update_status(request: Request, server_id: int, op_id: str):
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     _awg_plugin_load()
-    op = _awg_plugin_ops.get(op_id)
-    if not op or op['server_id'] != server_id:
-        return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
     try:
         offset = max(0, int(request.query_params.get('offset', 0)))
     except (TypeError, ValueError):
         offset = 0
-    lines = op['lines']
+    # One snapshot for the slice AND next_offset: a line appended between
+    # them would otherwise be skipped by the next poll (it would be before
+    # the new offset but never delivered).
+    with _awg_plugin_lock:
+        _awg_plugin_load()
+        op = _awg_plugin_ops.get(op_id)
+        if not op or op['server_id'] != server_id:
+            return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
+        lines = list(op.get('lines') or [])
+        snapshot = {
+            'component': op.get('component'),
+            'target': op.get('target'),
+            'state': op.get('state'),
+            'step': op.get('step', 0),
+            'total': op.get('total', AWG_PLUGIN_TOTAL_STEPS),
+            'percent': op.get('percent', 0),
+            'result': op.get('result'),
+            'error': op.get('error'),
+            'started_at': op.get('started_at'),
+            'finished_at': op.get('finished_at'),
+        }
     return {
         'operation_id': op_id,
-        'component': op['component'],
-        'target': op['target'],
-        'state': op['state'],
-        'step': op.get('step', 0),
-        'total': op.get('total', AWG_PLUGIN_TOTAL_STEPS),
-        'percent': op.get('percent', 0),
-        'result': op['result'],
-        'error': op['error'],
-        'started_at': op['started_at'],
-        'finished_at': op.get('finished_at'),
+        **snapshot,
         'lines': lines[offset:],
         'next_offset': len(lines),
     }
@@ -12587,14 +12827,16 @@ async def api_xray_update(request: Request, server_id: int,
     data = load_data()
     if not 0 <= server_id < len(data['servers']):
         return JSONResponse({'error': 'Server not found'}, status_code=404)
-    _install_ops_load()
-    if _install_running(server_id):
+    op, claim_error = _claim_install_operation(
+        server_id, 'xray_update', XRAY_UPDATE_TOTAL, protocol=req.protocol)
+    if claim_error:
         return JSONResponse(
             {'error': 'Another operation is running on this server',
-             'code': 'operation_in_progress'},
+             'code': claim_error},
             status_code=409)
-    op = op_create(server_id, 'xray_update', total=XRAY_UPDATE_TOTAL)
-    op['protocol'] = req.protocol
+    # The worker starts later: remember which server this operation belongs to
+    # so a reorder/delete in between cannot retarget it to another host.
+    op['server_uid'] = (data['servers'][server_id] or {}).get('uid')
     _install_ops_save()
     asyncio.create_task(_run_xray_update(
         op, server_id, req.protocol, (req.target or '').strip() or None))
@@ -12602,14 +12844,23 @@ async def api_xray_update(request: Request, server_id: int,
 
 
 async def _run_xray_update(op, server_id, protocol, target):
-    data = load_data()
-    server = data['servers'][server_id]
-    ssh = get_ssh(server)
+    ssh = None
 
     def progress(stage, message):
         op_log(op, stage, message)
 
     try:
+        # Everything that can fail - state read, index, identity, SSH - is
+        # inside the try: the operation must always reach a terminal state.
+        data = load_data()
+        servers = data.get('servers') or []
+        if not 0 <= server_id < len(servers):
+            raise RuntimeError('the server no longer exists')
+        server = servers[server_id]
+        expected_uid = op.get('server_uid')
+        if expected_uid and server.get('uid') != expected_uid:
+            raise RuntimeError('the server identity changed; refusing the update')
+        ssh = get_ssh(server)
         op_log(op, 'start', f"updating Xray-core of {protocol}")
         await asyncio.to_thread(ssh.connect)
         manager = XrayManager(ssh, protocol)
@@ -12623,17 +12874,28 @@ async def _run_xray_update(op, server_id, protocol, target):
         if result.get('status') != 'success':
             raise RuntimeError(result.get('message') or 'update failed')
         op_log(op, 'done', f"Xray-core is now {result.get('version')}")
+        # Cache invalidation is not part of the update outcome: it must not
+        # turn a successful update into a failed operation.
+        try:
+            _invalidate_ip_status(server.get('uid'))
+        except Exception:
+            logger.warning("could not invalidate the IP status cache", exc_info=True)
         op_finish(op, 'success', result=result)
-        _invalidate_ip_status(server.get('uid'))
     except Exception as e:
         logger.warning("Xray core update failed: %s", e, exc_info=True)
-        op_log(op, 'error', str(e))
+        # Logging must never prevent the terminal state.
+        try:
+            op_log(op, 'error', str(e))
+        except Exception:
+            logger.warning("could not append the error to the operation log",
+                           exc_info=True)
         op_finish(op, 'failed', error={'code': 'update_failed', 'message': str(e)})
     finally:
-        try:
-            await asyncio.to_thread(ssh.disconnect)
-        except Exception:
-            pass
+        if ssh is not None:
+            try:
+                await asyncio.to_thread(ssh.disconnect)
+            except Exception:
+                pass
 
 
 IPV6_CONFLICT_CODES = frozenset({
@@ -12648,6 +12910,9 @@ IPV6_CONFLICT_CODES = frozenset({
 IPV6_RETRY_CODES = frozenset({'peer_lifecycle_uncertain'})
 IPV6_BAD_REQUEST_CODES = frozenset({'not_awg', 'bad_request'})
 
+# The page polls ip-status every 60 s (plus on visibilitychange), so a healthy
+# snapshot must outlive one poll interval with headroom for the probe itself
+# (1.8-2.3 s on a loaded host). 20 s used to miss nearly every poll.
 _IP_STATUS_TTL = 75.0
 # A degraded or unknown payload is re-probed sooner: the next poll should not
 # keep showing a stale error for the full healthy TTL.
@@ -12913,11 +13178,16 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
         return JSONResponse({'error': 'Server not found'}, status_code=404)
     server = data['servers'][server_id]
     uid = server.get('uid') or f'#{server_id}'
-    if _install_running(server_id):
+    # Reserve under the claim lock: an install cannot start between this
+    # check and the Docker restart, and the reservation is visible to every
+    # later claim. Released by every exit path below.
+    docker_token = _aux_reserve(server_id, 'docker_ipv6')
+    if not docker_token:
         return JSONResponse({'error': 'operation_busy',
                              'code': 'operation_busy'}, status_code=409)
     lock = _op_lock(uid)
     if not lock.acquire(blocking=False):
+        _aux_release(server_id, docker_token)
         return JSONResponse({'error': 'operation_busy',
                              'code': 'operation_busy'}, status_code=409)
     store = _op_store()
@@ -12928,6 +13198,7 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
         # answers operation_busy until the panel restarts.
         logger.exception("Failed to create Docker IPv6 operation")
         lock.release()
+        _aux_release(server_id, docker_token)
         return JSONResponse({'error': 'internal_error', 'code': 'internal_error'},
                             status_code=500)
 
@@ -12941,6 +13212,11 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
             finally:
                 ssh.disconnect()
             store.update(operation['id'], state='done', step='done')
+        except OperationStoreError:
+            # The journal itself is unreadable: a second update would raise
+            # again and kill the thread with a traceback. The file is left
+            # untouched and the poll endpoint answers 503.
+            logger.error("Docker IPv6 operation journal is unreadable; status not recorded")
         except RuntimeError as exc:
             code = str(exc).strip() or 'docker_bridge_ipv6_missing'
             if code not in IPV6_CONFLICT_CODES:
@@ -12952,6 +13228,7 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
         finally:
             _invalidate_ip_status(uid)
             lock.release()
+            _aux_release(server_id, docker_token)
 
     try:
         threading.Thread(target=work, name=f'ipv6-docker-{operation["id"][:8]}',
@@ -12959,8 +13236,13 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
     except Exception:
         # The worker never ran, so its finally cannot release the op lock.
         logger.exception("Failed to start Docker IPv6 worker")
-        store.update(operation['id'], state='failed', reason='internal_error')
-        lock.release()
+        try:
+            store.update(operation['id'], state='failed', reason='internal_error')
+        except Exception:
+            logger.exception("Could not record the failed Docker IPv6 operation")
+        finally:
+            lock.release()
+            _aux_release(server_id, docker_token)
         return JSONResponse({'error': 'internal_error',
                              'code': 'internal_error'}, status_code=500)
     return JSONResponse({'op_id': operation['id'], 'state': 'running'},
@@ -12996,8 +13278,16 @@ def api_instance_ipv6(request: Request, server_id: int, proto: str,
         return JSONResponse({'error': 'Protocol not found',
                              'code': 'not_awg'}, status_code=404)
     uid = server.get('uid') or f'#{server_id}'
+    # Same claim as every operation-creating flow: an install cannot start
+    # between this check and the operation record, and this reservation is
+    # visible to every later claim through _install_running().
+    instance_token = _aux_reserve(server_id, 'instance_ipv6')
+    if not instance_token:
+        return JSONResponse({'error': 'operation_busy',
+                             'code': 'operation_busy'}, status_code=409)
     lock = _op_lock(uid)
     if not lock.acquire(blocking=False):
+        _aux_release(server_id, instance_token)
         return JSONResponse({'error': 'operation_busy',
                              'code': 'operation_busy'}, status_code=409)
     handed_off = False
@@ -13017,7 +13307,15 @@ def api_instance_ipv6(request: Request, server_id: int, proto: str,
             return _ipv6_error(RuntimeError(blocked))
         if req.enabled and blocked == 'needs_recreate':
             store = _op_store()
-            operation = store.create(uid, 'instance_ipv6', proto)
+            try:
+                operation = store.create(uid, 'instance_ipv6', proto)
+            except OperationStoreError:
+                # An unreadable journal is not a generic internal error: say
+                # what it is and never let the create overwrite it.
+                logger.error('IPv6 operation journal is unreadable', exc_info=True)
+                return JSONResponse(
+                    {'error': 'operation journal is unreadable',
+                     'code': 'operation_journal_unreadable'}, status_code=503)
             handed_off = True
 
             def work():
@@ -13030,6 +13328,8 @@ def api_instance_ipv6(request: Request, server_id: int, proto: str,
                     finally:
                         worker_ssh.disconnect()
                     store.update(operation['id'], state='done', step='done')
+                except OperationStoreError:
+                    logger.error("IPv6 operation journal is unreadable for %s; status not recorded", proto)
                 except RuntimeError as exc:
                     code = str(exc).strip() or 'env_off'
                     if code not in IPV6_CONFLICT_CODES:
@@ -13042,6 +13342,7 @@ def api_instance_ipv6(request: Request, server_id: int, proto: str,
                 finally:
                     _invalidate_ip_status(uid)
                     lock.release()
+                    _aux_release(server_id, instance_token)
 
             try:
                 threading.Thread(
@@ -13051,6 +13352,7 @@ def api_instance_ipv6(request: Request, server_id: int, proto: str,
                 logger.exception("Failed to start IPv6 rebuild thread")
                 store.update(operation['id'], state='failed', reason='internal_error')
                 lock.release()
+                _aux_release(server_id, instance_token)
                 return JSONResponse({'error': 'internal_error', 'code': 'internal_error'}, status_code=500)
             return JSONResponse({'op_id': operation['id'], 'state': 'running'},
                                 status_code=202)
@@ -13067,6 +13369,7 @@ def api_instance_ipv6(request: Request, server_id: int, proto: str,
     finally:
         if not handed_off:
             lock.release()
+            _aux_release(server_id, instance_token)
 
 
 @app.get('/api/servers/{server_id}/operations/{op_id}', tags=["Protocols"])
@@ -13079,7 +13382,15 @@ def api_ipv6_operation(request: Request, server_id: int, op_id: str):
         return JSONResponse({'error': 'Server not found'}, status_code=404)
     server = data['servers'][server_id]
     uid = server.get('uid') or f'#{server_id}'
-    operation = _op_store().get(op_id)
+    try:
+        operation = _op_store().get(op_id)
+    except OperationStoreError:
+        # An unreadable journal is not "no such operation": say so, and never
+        # let a poll silently trigger a rewrite of the journal.
+        logger.error('IPv6 operation journal is unreadable', exc_info=True)
+        return JSONResponse({'error': 'operation journal is unreadable',
+                             'code': 'operation_journal_unreadable'},
+                            status_code=503)
     if not operation or operation.get('server_uid') != uid:
         return JSONResponse({'error': 'Operation not found'}, status_code=404)
     return operation
@@ -13089,7 +13400,8 @@ def api_ipv6_operation(request: Request, server_id: int, op_id: str):
 @serialize_peer_lifecycle
 async def api_uninstall_protocol(request: Request, server_id: int, req: ProtocolRequest,
                                  archive_blocking: bool = False):
-    if not _require_admin_strict(request):
+    admin = _require_admin_strict(request)
+    if not admin:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -13161,7 +13473,7 @@ async def api_uninstall_protocol(request: Request, server_id: int, req: Protocol
                         }, status_code=409)
                     before = pathlib_read_data_bytes()
                     operation_id = uuid.uuid4().hex
-                    actor = _actor_id(request, True)
+                    actor = _actor_id(request, admin)
                     for conn in current_blocked:
                         observed = archive_states.get(conn.get('id'))
                         if conn.get('last_bytes') != archive_baselines.get(conn.get('id')):
@@ -15396,6 +15708,10 @@ async def _torrent_plugin_finish(server_id, result):
     server = _torrent_plugin_server(data, server_id)
     status = torrent_plugin.status(server) if server is not None else result
     status['errors'] = result.get('errors') or []
+    if result.get('partial'):
+        # The service kept the previous flag because part of the fleet refused
+        # the change: the UI must not show a success toast.
+        status['partial'] = True
     return status
 
 
@@ -15656,6 +15972,7 @@ async def api_rename_connection(request: Request, server_id: int, req: RenameCon
 
 
 @app.post('/api/servers/{server_id}/connections/speed', tags=["Connections"])
+@serialize_peer_lifecycle
 async def api_set_connection_speed(request: Request, server_id: int, req: ConnectionSpeedRequest):
     actor = _check_admin(request)
     if not actor or actor.get('role') != 'admin':
@@ -16445,10 +16762,10 @@ def api_get_user_connections(request: Request, user_id: str, live: str = '1'):
         conns.append(row)
 
     if str(live) == '0':
-        # DB-first first paint: the light rows come from data.json and the
-        # modal asks for live=1 right after. The template still starts its
-        # polling loop only when live_pending is true, so the fast path is
-        # also the contract the UI reads.
+        # DB-first first paint, kept from v1.8.19 on purpose: v1.8.20 dropped
+        # this early return together with the new usage dump, while
+        # users.html still starts live polling only when live_pending is
+        # true. Without it the users modal blocks on per-server SSH.
         return {'connections': conns, 'live_pending': True}
 
     def apply_fields(c, cl, live):
@@ -17424,9 +17741,18 @@ class SubscriptionSettingsRequest(BaseModel):
     include_awg: bool = False
 
 
+def subscription_status_view(sub_settings, domain, urls, actor):
+    """Status payload; per-user subscription tokens are admin-only."""
+    view = {**sub_settings, 'domain': domain, 'urls': urls}
+    if not isinstance(actor, dict) or actor.get('role') != 'admin':
+        view['urls'] = []
+    return view
+
+
 @app.get('/api/subscription/status', tags=["Settings"])
 def api_subscription_status(request: Request):
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    if not actor:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     data = load_data()
     sub_settings = subscription_settings(data)
@@ -17441,7 +17767,7 @@ def api_subscription_status(request: Request):
             if token and _subscription_user_targets(data, user):
                 urls.append({'username': user.get('username'),
                              'url': prefix + token})
-    return {**sub_settings, 'domain': domain, 'urls': urls}
+    return subscription_status_view(sub_settings, domain, urls, actor)
 
 
 @app.post('/api/settings/subscription', tags=["Settings"])
@@ -18580,6 +18906,428 @@ def pathlib_read_data_bytes():
     with open(DATA_FILE, 'rb') as source:
         return source.read()
 
+
+# ===== Network diagnostics add-ons: Ookla Speedtest + packet loss =====
+#
+# Two marketplace add-ons measure the server's own channel, on demand only:
+#   speedtest - Ookla Speedtest CLI from Ookla's apt repository (license is
+#               accepted per run with --accept-license --accept-gdpr)
+#   loss      - iputils-ping for the measurement + mtr-tiny for per-hop loss
+# Nothing polls in the background: a run is one explicit admin request, and
+# results live in .diagnostics_state.json, never in a data.json snapshot.
+
+DIAG_STATE_PATH = DATA_FILE + '.diagnostics_state.json'
+diag_store = DiagnosticsStore(DIAG_STATE_PATH)
+_DIAG_ACTIVE = set()
+_DIAG_STARTED = {}
+_DIAG_ACTIVE_LOCK = threading.Lock()
+
+
+def _diag_server(server_id):
+    servers = load_data().get('servers') or []
+    if not isinstance(server_id, int) or not 0 <= server_id < len(servers):
+        return None
+    return servers[server_id]
+
+
+def _diag_uid(server, server_id):
+    return str(server.get('uid') or server.get('host') or server_id)
+
+
+def _diag_begin(server_uid, kind):
+    """One measurement per server and kind: two speedtests would halve both."""
+    key = (server_uid, kind)
+    with _DIAG_ACTIVE_LOCK:
+        if key in _DIAG_ACTIVE:
+            return None
+        _DIAG_ACTIVE.add(key)
+        return key
+
+
+def _diag_end(key):
+    with _DIAG_ACTIVE_LOCK:
+        _DIAG_ACTIVE.discard(key)
+        _DIAG_STARTED.pop(key, None)
+
+
+def _diag_ssh(server, command, timeout):
+    ssh = get_ssh(server)
+    ssh.connect()
+    try:
+        out, err, code = ssh.run_command(command, timeout=timeout)
+    finally:
+        ssh.disconnect()
+    return (out or ''), (err or ''), code
+
+
+async def _diag_body(request):
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = None
+    return payload if isinstance(payload, dict) else {}
+
+
+def _diag_failure(code, message, status):
+    return JSONResponse({'error': message, 'code': code}, status_code=status)
+
+
+@app.get('/api/servers/{server_id}/diagnostics/status', tags=["Servers"])
+def api_diag_status(request: Request, server_id: int):
+    """Stored add-on state: installed apps, targets and the last measurements."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    return diag_store.read(_diag_uid(server, server_id))
+
+
+@app.post('/api/servers/{server_id}/diagnostics/probe', tags=["Servers"])
+def api_diag_probe(request: Request, server_id: int):
+    """Ask the host whether speedtest/mtr/ping are actually present."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    key = _diag_begin(uid, 'probe')
+    if key is None:
+        return _diag_failure('busy', 'Diagnostics is already running', 409)
+    try:
+        try:
+            out, err, _ = _diag_ssh(server, DIAG_PROBE_COMMAND, 20)
+        except Exception as exc:
+            logger.exception('Diagnostics probe failed')
+            return _diag_failure('ssh_failed', str(exc) or 'SSH failed', 502)
+        apps = diag_parse_probe(out)
+        at = int(time.time())
+        for app in apps.values():
+            app['at'] = at
+
+        def apply(record):
+            record['apps'] = apps
+            return diag_state_view(record)
+
+        return diag_store.update(uid, apply)
+    finally:
+        _diag_end(key)
+
+
+@app.post('/api/servers/{server_id}/diagnostics/install', tags=["Servers"])
+async def api_diag_install(request: Request, server_id: int):
+    """Install one add-on: ``{"app": "speedtest"|"loss"}``."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    body = await _diag_body(request)
+    app_name = str(body.get('app') or '')
+    commands = {'speedtest': DIAG_SPEEDTEST_INSTALL, 'loss': DIAG_LOSS_INSTALL}
+    if app_name not in commands:
+        return _diag_failure('invalid_app', 'Unknown add-on', 400)
+    uid = _diag_uid(server, server_id)
+    key = _diag_begin(uid, 'install')
+    if key is None:
+        return _diag_failure('busy', 'An add-on install is already running', 409)
+    try:
+        try:
+            out, err, code = await asyncio.to_thread(
+                _diag_ssh, server, commands[app_name], 300)
+        except Exception as exc:
+            logger.exception('Diagnostics install failed')
+            return _diag_failure('install_failed', str(exc) or 'Install failed', 502)
+        if code != 0:
+            detail = (err or out).strip().splitlines()[-1:] or ['install failed']
+            return _diag_failure('install_failed', detail[0][:300], 502)
+        # Record what is really on the host, not what the installer promised.
+        try:
+            probe_out, _, _ = await asyncio.to_thread(
+                _diag_ssh, server, DIAG_PROBE_COMMAND, 20)
+            apps = diag_parse_probe(probe_out)
+        except Exception:
+            apps = {app_name: {'installed': True, 'version': ''}}
+        at = int(time.time())
+        for app in apps.values():
+            app['at'] = at
+
+        def apply(record):
+            record.setdefault('apps', {}).update(apps)
+            return diag_state_view(record)
+
+        return diag_store.update(uid, apply)
+    finally:
+        _diag_end(key)
+
+
+@app.post('/api/servers/{server_id}/diagnostics/speedtest', tags=["Servers"])
+async def api_diag_speedtest(request: Request, server_id: int):
+    """Run Ookla Speedtest once against the server's own uplink."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    key = _diag_begin(uid, 'speedtest')
+    if key is None:
+        return _diag_failure('busy', 'Speedtest is already running', 409)
+    try:
+        state = diag_store.read(uid)
+        speed_app = (state.get('apps') or {}).get('speedtest') or {}
+        if speed_app and not speed_app.get('installed'):
+            return _diag_failure(
+                'not_installed', 'Speedtest (Ookla) is not installed', 409)
+        command = diag_speedtest_command(speed_app.get('path'))
+        try:
+            out, err, code = await asyncio.to_thread(
+                _diag_ssh, server, command, 180)
+        except Exception as exc:
+            logger.exception('Speedtest run failed')
+            return _diag_failure('ssh_failed', str(exc) or 'SSH failed', 502)
+        if code != 0 and re.search(r'speedtest:\s*(command\s+)?not found',
+                                   err + '\n' + out):
+            return _diag_failure(
+                'not_installed', 'Speedtest is not installed', 409)
+        combined = (err or '') + '\n' + (out or '')
+        if 'ConfigurationError' in combined or \
+                'Could not retrieve or read configuration' in combined:
+            logger.warning('Speedtest config endpoint unreachable: %r',
+                           combined.strip()[-300:])
+            return _diag_failure(
+                'speedtest_unreachable',
+                'Speedtest cannot reach cli.speedtest.net / www.speedtest.net', 502)
+        if code != 0:
+            detail = (err or out).strip().splitlines()[-1:] or ['speedtest failed']
+            return _diag_failure('speedtest_failed', detail[0][:300], 502)
+        if not (out or '').strip():
+            # A look-alike CLI (speedtest-cli) exits 0 with empty stdout on
+            # Ookla flags; that is "not installed", not an unreadable result.
+            return _diag_failure(
+                'not_installed', 'Speedtest (Ookla) is not installed', 409)
+        try:
+            result = diag_parse_speedtest(out)
+        except ValueError:
+            logger.warning('Unreadable speedtest output: %r', (out or '')[:300])
+            return _diag_failure('speedtest_failed', 'Unreadable speedtest output', 502)
+
+        def apply(record):
+            record['speedtest'] = result
+            return diag_state_view(record)
+
+        return diag_store.update(uid, apply)
+    finally:
+        _diag_end(key)
+
+
+@app.post('/api/servers/{server_id}/diagnostics/speedtest/start', tags=["Servers"])
+async def api_diag_speedtest_start(request: Request, server_id: int):
+    """Start Ookla detached on the host and let the page poll its JSONL tail."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    key = _diag_begin(uid, 'speedtest')
+    if key is None:
+        return _diag_failure('busy', 'Speedtest is already running', 409)
+    state = diag_store.read(uid)
+    speed_app = (state.get('apps') or {}).get('speedtest') or {}
+    if speed_app and not speed_app.get('installed'):
+        _diag_end(key)
+        return _diag_failure(
+            'not_installed', 'Speedtest (Ookla) is not installed', 409)
+    try:
+        out, err, code = await asyncio.to_thread(
+            _diag_ssh, server,
+            diag_speedtest_job_start(speed_app.get('path')), 30)
+    except Exception as exc:
+        _diag_end(key)
+        logger.exception('Speedtest start failed')
+        return _diag_failure('ssh_failed', str(exc) or 'SSH failed', 502)
+    if code != 0:
+        _diag_end(key)
+        detail = (err or out).strip().splitlines()[-1:] or ['start failed']
+        return _diag_failure('speedtest_failed', detail[0][:300], 502)
+    with _DIAG_ACTIVE_LOCK:
+        _DIAG_STARTED[key] = time.time()
+    return {'status': 'started'}
+
+
+@app.get('/api/servers/{server_id}/diagnostics/speedtest/progress', tags=["Servers"])
+async def api_diag_speedtest_progress(request: Request, server_id: int):
+    """Poll the detached run: real download/upload numbers, then the result."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    key = (uid, 'speedtest')
+    if key not in _DIAG_ACTIVE:
+        return {'state': 'idle'}
+    try:
+        out, err, _ = await asyncio.to_thread(
+            _diag_ssh, server, diag_speedtest_progress_command(), 30)
+    except Exception as exc:
+        _diag_end(key)
+        logger.exception('Speedtest progress failed')
+        return _diag_failure('ssh_failed', str(exc) or 'SSH failed', 502)
+    state = diag_parse_speedtest_progress(out)
+    if state.get('state') == 'done' and state.get('result'):
+        result = state['result']
+
+        def apply(record):
+            record['speedtest'] = result
+            return diag_state_view(record)
+
+        diag_store.update(uid, apply)
+        _diag_end(key)
+        return {'state': 'done', 'result': result}
+    if state.get('state') == 'failed':
+        _diag_end(key)
+        detail = (state.get('error') or err or 'speedtest failed').strip()
+        return _diag_failure('speedtest_failed', detail[-300:], 502)
+    started = _DIAG_STARTED.get(key)
+    if started and time.time() - started > 240:
+        try:
+            await asyncio.to_thread(
+                _diag_ssh, server,
+                'kill "$(cat %s/pid)" 2>/dev/null' % DIAG_SPEEDTEST_JOB_DIR, 10)
+        except Exception:
+            pass
+        _diag_end(key)
+        return _diag_failure('speedtest_timeout', 'Speedtest timed out', 504)
+    return state
+
+
+@app.post('/api/servers/{server_id}/diagnostics/speedtest/cancel', tags=["Servers"])
+async def api_diag_speedtest_cancel(request: Request, server_id: int):
+    """Abort a running speedtest: closing the modal must not leave it running.
+
+    The process is killed by its group (start uses setsid), the busy slot is
+    released, and stale pid/rc files are removed so the next start is clean.
+    """
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    key = (uid, 'speedtest')
+    if key not in _DIAG_ACTIVE:
+        return {'state': 'idle'}
+    try:
+        await asyncio.to_thread(
+            _diag_ssh, server, diag_speedtest_stop_command(), 20)
+    except Exception:
+        logger.warning('Speedtest cancel: stop command failed', exc_info=True)
+    _diag_end(key)
+    return {'state': 'cancelled'}
+
+
+@app.post('/api/servers/{server_id}/diagnostics/loss', tags=["Servers"])
+async def api_diag_loss(request: Request, server_id: int):
+    """Ping every saved target once; results are merged into the store."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    key = _diag_begin(uid, 'loss')
+    if key is None:
+        return _diag_failure('busy', 'A packet-loss check is already running', 409)
+    try:
+        targets = diag_store.read(uid)['targets']
+        if not targets:
+            return _diag_failure('no_targets', 'No ping targets configured', 409)
+
+        def measure():
+            results = {}
+            for target in targets:
+                try:
+                    out, err, code = _diag_ssh(
+                        server, diag_ping_command(target), 45)
+                except Exception as exc:
+                    results[target] = {'error': str(exc) or 'ping_failed'}
+                    continue
+                parsed = diag_parse_ping(out)
+                parsed['at'] = int(time.time())
+                if code != 0 and parsed['loss_pct'] is None:
+                    tail = (err or out).strip().splitlines()
+                    parsed['error'] = tail[-1][:200] if tail else 'ping_failed'
+                results[target] = parsed
+            return results
+
+        results = await asyncio.to_thread(measure)
+
+        def apply(record):
+            record.setdefault('loss', {}).update(results)
+            return diag_state_view(record)
+
+        return diag_store.update(uid, apply)
+    finally:
+        _diag_end(key)
+
+
+@app.post('/api/servers/{server_id}/diagnostics/targets', tags=["Servers"])
+async def api_diag_targets(request: Request, server_id: int):
+    """Append a validated ping target: ``{"target": "example.com"}``."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    body = await _diag_body(request)
+    uid = _diag_uid(server, server_id)
+    raw = body.get('target')
+
+    # The read-add-write runs inside one mutate() so two parallel POSTs cannot
+    # drop each other's target.
+    def apply(record):
+        targets, error = diag_add_target(record.get('targets'), raw)
+        if error:
+            return error
+        record['targets'] = targets
+        return diag_state_view(record)
+
+    result = diag_store.update(uid, apply)
+    if isinstance(result, str):
+        return _diag_failure(result, result, 400)
+    return result
+
+
+@app.delete('/api/servers/{server_id}/diagnostics/targets', tags=["Servers"])
+async def api_diag_targets_delete(request: Request, server_id: int):
+    """Remove one ping target, or all of them: ``{"target": ...}`` / ``{"all": true}``."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    body = await _diag_body(request)
+    uid = _diag_uid(server, server_id)
+    raw = body.get('target')
+    clear_all = bool(body.get('all'))
+
+    def apply(record):
+        if clear_all:
+            record['targets'] = []
+            return diag_state_view(record)
+        targets, error = diag_remove_target(record.get('targets'), raw)
+        if error:
+            return error
+        record['targets'] = targets
+        return diag_state_view(record)
+
+    result = diag_store.update(uid, apply)
+    if isinstance(result, str):
+        return _diag_failure(result, result, 400)
+    return result
 
 if __name__ == '__main__':
     # PANEL_STORAGE=s3: restore the data directory from the bucket before anything

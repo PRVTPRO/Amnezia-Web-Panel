@@ -15,7 +15,7 @@ import os
 import tempfile
 import unittest
 
-from ipv6_operations import MAX_OPERATIONS, OperationStore
+from ipv6_operations import MAX_OPERATIONS, OperationStore, OperationStoreError
 
 
 class StoreTestCase(unittest.TestCase):
@@ -236,20 +236,37 @@ class PruneTests(StoreTestCase):
 
 
 class FileHandlingTests(StoreTestCase):
-    def test_corrupt_file_is_treated_as_empty(self):
+    def test_corrupt_file_is_refused_not_overwritten(self):
+        # A corrupt journal is evidence, not an empty store: rewriting {}
+        # would silently lose every recorded operation.
         self.write_raw('{ this is not valid json ')
-
         store = self.store()
-        self.assertIsNone(store.get('anything'))
-        created = store.create('srv-1', 'enable')
-        self.assertEqual(store.get(created['id'])['state'], 'running')
+        with self.assertRaises(OperationStoreError):
+            store.get('anything')
+        with self.assertRaises(OperationStoreError):
+            store.create('srv-1', 'enable')
+        with self.assertRaises(OperationStoreError):
+            store.mark_interrupted()
+        with open(self.path, encoding='utf-8') as handle:
+            self.assertEqual(handle.read(), '{ this is not valid json ')
 
-    def test_non_object_json_is_treated_as_empty(self):
+    def test_non_object_json_is_refused_not_overwritten(self):
         self.write_raw('["not", "a", "mapping"]')
+        with self.assertRaises(OperationStoreError):
+            self.store().create('srv-1', 'enable')
+        with open(self.path, encoding='utf-8') as handle:
+            self.assertEqual(handle.read(), '["not", "a", "mapping"]')
 
-        created = self.store().create('srv-1', 'enable')
-
-        self.assertEqual(self.store().get(created['id']), created)
+    def test_unreadable_file_is_refused(self):
+        store = self.store()
+        created = store.create('srv-1', 'enable')
+        # Make the journal unreadable at the OS level (POSIX permissions).
+        os.chmod(self.path, 0)
+        self.addCleanup(os.chmod, self.path, 0o600)
+        if os.access(self.path, os.R_OK):
+            self.skipTest('running with privileges that ignore file modes')
+        with self.assertRaises(OperationStoreError):
+            store.update(created['id'], state='done')
 
     def test_missing_file_is_treated_as_empty(self):
         store = self.store()

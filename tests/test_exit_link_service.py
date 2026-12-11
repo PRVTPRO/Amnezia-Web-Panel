@@ -846,5 +846,26 @@ class TransitMtuGateTests(unittest.TestCase):
             self.assertEqual(_transit_mtu_or_fail({}), 1400)
 
 
+class TransitMtuGateTests(unittest.TestCase):
+    """The link gate must fail instead of substituting a made-up ceiling."""
+
+    UNFEASIBLE = {'feasible': False, 'mtu': None, 'link': 1370,
+                  'link_known': True, 'overhead': 96, 'deficit': 6,
+                  'suggestions': ['lower padding']}
+
+    def test_unfeasible_formula_becomes_an_exit_link_error(self):
+        with mock.patch('exit_link_service.transit_mtu',
+                        return_value=self.UNFEASIBLE):
+            with self.assertRaises(ExitLinkError) as ctx:
+                _transit_mtu_or_fail({})
+        self.assertEqual(ctx.exception.code, 'exit_mtu_unfeasible')
+        self.assertIn('deficit=6', str(ctx.exception))
+
+    def test_feasible_formula_returns_the_mtu(self):
+        with mock.patch('exit_link_service.transit_mtu',
+                        return_value={'feasible': True, 'mtu': 1400}):
+            self.assertEqual(_transit_mtu_or_fail({}), 1400)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -81,10 +81,28 @@ class TelemtManager:
         out, _, _ = self.ssh.run_command(f"docker ps -a --filter name=^{self.container_name}$ --format '{{{{.Names}}}}'")
         return out.strip() == self.container_name
 
+    def _invalidate_snapshot(self):
+        fn = getattr(self.ssh, 'docker_ps_invalidate', None)
+        if fn:
+            try:
+                fn()
+            except Exception:
+                pass
+
     def get_server_status(self, protocol_type):
         exists = self.check_protocol_installed()
-        out, _, _ = self.ssh.run_command(f"docker inspect -f '{{{{.State.Running}}}}' {self.container_name} 2>/dev/null")
-        is_running = out.strip().lower() == 'true'
+        _st_fn = getattr(self.ssh, 'docker_container_state', None)
+        _st = None
+        if _st_fn:
+            try:
+                _st = _st_fn(self.container_name)
+            except Exception:
+                _st = None
+        if _st is not None:
+            is_running = _st[1]
+        else:
+            out, _, _ = self.ssh.run_command(f"docker inspect -f '{{{{.State.Running}}}}' {self.container_name} 2>/dev/null")
+            is_running = out.strip().lower() == 'true'
         
         status = {
             'container_exists': exists,
@@ -169,6 +187,17 @@ docker compose version
             raise RuntimeError(f"Failed to install docker compose plugin: {err or out}")
 
     def install_protocol(self, protocol_type='telemt', port='443', tls_emulation=True, tls_domain="",
+                         max_connections=0, public_host=None, public_port=None):
+        # Контейнер мог быть удалён/пересоздан в любом месте ниже, в том
+        # числе на failed-пути: снимок обязан перечитаться в finally.
+        try:
+            return self._install_protocol_impl(
+                protocol_type, port, tls_emulation, tls_domain,
+                max_connections, public_host, public_port)
+        finally:
+            self._invalidate_snapshot()
+
+    def _install_protocol_impl(self, protocol_type='telemt', port='443', tls_emulation=True, tls_domain="",
                          max_connections=0, public_host=None, public_port=None):
         from managers.port_validation import validate_port
         port = str(validate_port(port))
@@ -286,7 +315,10 @@ docker compose version
         self.ssh.upload_file_sudo(config_content.replace('\r\n', '\n'), f"{self._config_path()}")
         # Use SIGHUP (HUP) to reload MTProxy config without restarting the process/container.
         # This keeps the traffic statistics (octets) in memory.
-        self.ssh.run_sudo_command(f"docker kill -s HUP {self.container_name} || docker restart {self.container_name}")
+        try:
+            self.ssh.run_sudo_command(f"docker kill -s HUP {self.container_name} || docker restart {self.container_name}")
+        finally:
+            self._invalidate_snapshot()
 
     def _parse_telemt_params(self, config_text):
         params = {}
@@ -302,8 +334,11 @@ docker compose version
         return params
 
     def remove_container(self, protocol_type=None):
-        self.ssh.run_sudo_command(f"docker rm -f {self.container_name}")
-        self.ssh.run_sudo_command(f"rm -rf {self.remote_dir}")
+        try:
+            self.ssh.run_sudo_command(f"docker rm -f {self.container_name}")
+            self.ssh.run_sudo_command(f"rm -rf {self.remote_dir}")
+        finally:
+            self._invalidate_snapshot()
 
     def get_clients(self, protocol_type):
         api_data = {}
@@ -357,10 +392,13 @@ docker compose version
             
         if needs_update:
             # Re-read and update config strictly at the end
-            for c in clients:
-                if not c['enabled']:
-                     self.toggle_client(protocol_type, c['clientId'], False, restart=False)
-            self.ssh.run_sudo_command(f"docker restart {self.container_name}")
+            try:
+                for c in clients:
+                    if not c['enabled']:
+                         self.toggle_client(protocol_type, c['clientId'], False, restart=False)
+                self.ssh.run_sudo_command(f"docker restart {self.container_name}")
+            finally:
+                self._invalidate_snapshot()
 
         return clients
 
@@ -562,6 +600,13 @@ docker compose version
         self.ssh.upload_file_sudo('\n'.join(new_lines).replace('\r\n', '\n'), f"{self._config_path()}")
 
     def toggle_client(self, protocol_type, client_id, enable, restart=True):
+        try:
+            return self._toggle_client_impl(
+                protocol_type, client_id, enable, restart)
+        finally:
+            self._invalidate_snapshot()
+
+    def _toggle_client_impl(self, protocol_type, client_id, enable, restart=True):
         # API doesn't have a direct "toggle", so we either set a huge quota or remove/re-add
         # But for Telemt, commenting out in config is the persistent way.
         # We'll use HUP after toggling in config.
@@ -635,13 +680,16 @@ docker compose version
             if content.startswith(f'{client_id} =') or content.startswith(f'{client_id}='):
                 new_line = content.replace(client_id, new_username, 1)
                 lines[i] = f'# {new_line}' if commented else new_line
-        self.ssh.upload_file_sudo('\n'.join(lines).replace('\r\n', '\n'), f"{self._config_path()}")
+        try:
+            self.ssh.upload_file_sudo('\n'.join(lines).replace('\r\n', '\n'), f"{self._config_path()}")
 
-        # Sync the runtime: the API keys users by username, so swap the identity.
-        self._api_request("DELETE", f"/v1/users/{client_id}")
-        if enabled:
-            self._api_request("POST", "/v1/users", data={"username": new_username, "secret": secret})
-        self.ssh.run_sudo_command(f"docker kill -s HUP {self.container_name} || docker restart {self.container_name}")
+            # Sync the runtime: the API keys users by username, so swap the identity.
+            self._api_request("DELETE", f"/v1/users/{client_id}")
+            if enabled:
+                self._api_request("POST", "/v1/users", data={"username": new_username, "secret": secret})
+            self.ssh.run_sudo_command(f"docker kill -s HUP {self.container_name} || docker restart {self.container_name}")
+        finally:
+            self._invalidate_snapshot()
         return {'status': 'success', 'name': new_username, 'client_id': new_username}
 
     def _build_client_link(self, secret, host, port, config_text):

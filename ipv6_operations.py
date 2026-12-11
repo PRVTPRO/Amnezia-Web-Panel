@@ -14,18 +14,31 @@ import uuid
 MAX_OPERATIONS = 100
 
 
+class OperationStoreError(RuntimeError):
+    """The operation journal exists but cannot be read; it must not be overwritten."""
+
+
 class OperationStore:
     def __init__(self, path):
         self.path = path
         self._lock = threading.Lock()
 
     def _read(self):
+        # Only a missing file is an empty store. An unreadable or corrupt one
+        # raises: create/update/mark_interrupted would otherwise write the
+        # empty dict back and lose every recorded operation.
         try:
             with open(self.path, encoding='utf-8') as handle:
                 data = json.load(handle)
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return {}
+        except (OSError, ValueError) as exc:
+            raise OperationStoreError(
+                f'operation journal is unreadable: {self.path}') from exc
+        if not isinstance(data, dict):
+            raise OperationStoreError(
+                f'operation journal is not a JSON object: {self.path}')
+        return data
 
     def _write(self, data):
         tmp = self.path + '.tmp'

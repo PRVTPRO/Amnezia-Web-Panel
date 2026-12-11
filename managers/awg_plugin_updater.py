@@ -34,6 +34,7 @@ import re
 import shlex
 import time
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 
 MODULE_REPO = 'https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git'
@@ -201,6 +202,31 @@ def _iteration(text):
     return re.findall(r'(\d+\.\d+\.\d{8})', text or '')
 
 
+def _group_marker():
+    return '@@AWGP_' + uuid.uuid4().hex + '@@'
+
+
+def _parse_grouped(out, marker):
+    """Разбор группового вывода: секция — до терминатора ``<marker>!ИМЯ rc``.
+
+    Секция без терминатора не появляется в словаре, поэтому усечённая группа
+    не может притвориться пустым успешным ответом.
+    """
+    sections, codes, buffer = {}, {}, []
+    for line in (out or '').splitlines():
+        if line.startswith(marker + '!'):
+            name, _, raw_code = line[len(marker) + 1:].partition(' ')
+            name = name.strip()
+            if name:
+                sections[name] = '\n'.join(buffer)
+                codes[name] = (int(raw_code)
+                               if raw_code.strip().lstrip('-').isdigit() else 1)
+            buffer = []
+        elif not line.startswith(marker):
+            buffer.append(line)
+    return sections, codes
+
+
 class AwgPluginUpdater:
     """Version discovery and fail-safe updates for one server."""
 
@@ -236,6 +262,42 @@ class AwgPluginUpdater:
 
     def installed_versions(self, containers=None):
         """Versions actually present on the managed server."""
+        return {
+            KERNEL_MODULE: self._installed_kernel_version(),
+            USERSPACE: self._userspace_version(containers),
+        }
+
+    def _installed_kernel_version(self):
+        """Kernel version одним групповым вызовом (группа c).
+
+        Повреждённая группа (нет терминатора/секции) уходит в legacy-путь:
+        modinfo, applied.json и /sys/srcversion поштучно, как раньше.
+        """
+        marker = _group_marker()
+        command = (
+            'p="%s"; ' % marker
+            + "modinfo -F version amneziawg 2>/dev/null || "
+              "cat /sys/module/amneziawg/version 2>/dev/null || true; "
+              'echo "$p!KERNEL $?"; '
+            + 'cat %s/applied.json 2>/dev/null || true; echo "$p!APPLIED $?"; '
+              % KERNEL_BACKUP_DIR
+            + 'cat /sys/module/amneziawg/srcversion 2>/dev/null || true; '
+              'echo "$p!SYSRC $?"; echo "$p!END 0"'
+        )
+        out, _, _ = self._exec(command)
+        sections, _codes = _parse_grouped(out, marker)
+        if not {'KERNEL', 'APPLIED', 'SYSRC', 'END'} <= set(sections):
+            return self._installed_kernel_version_legacy()
+        kernel = _VERSION_RE.search(sections['KERNEL'].strip())
+        kernel_version = kernel.group(1) if kernel else None
+        recorded = self._recorded_from(sections['APPLIED'],
+                                       sections['SYSRC'])
+        # A module built from a tag whose sources still carry the old
+        # WIREGUARD_VERSION would under-report itself; the record is
+        # trusted only while its code hash matches the loaded module.
+        return recorded or kernel_version
+
+    def _installed_kernel_version_legacy(self):
         out, _, _ = self._exec(
             "modinfo -F version amneziawg 2>/dev/null || "
             "cat /sys/module/amneziawg/version 2>/dev/null || true"
@@ -244,14 +306,27 @@ class AwgPluginUpdater:
         kernel_version = kernel.group(1) if kernel else None
         recorded = self._recorded_version()
         if recorded:
-            # A module built from a tag whose sources still carry the old
-            # WIREGUARD_VERSION would under-report itself; the record is
-            # trusted only while its code hash matches the loaded module.
             kernel_version = recorded
-        return {
-            KERNEL_MODULE: kernel_version,
-            USERSPACE: self._userspace_version(containers),
-        }
+        return kernel_version
+
+    @staticmethod
+    def _recorded_from(applied_text, sys_src):
+        text = (applied_text or '').strip()
+        if not text:
+            return None
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        version = payload.get('version')
+        srcversion = payload.get('srcversion')
+        if not version or not srcversion:
+            return None
+        if (sys_src or '').strip() != srcversion:
+            return None
+        return version
 
     def _recorded_version(self):
         out, _, _ = self._exec(
@@ -264,16 +339,14 @@ class AwgPluginUpdater:
             payload = json.loads(text)
         except ValueError:
             return None
-        version = payload.get('version')
-        srcversion = payload.get('srcversion')
-        if not version or not srcversion:
+        if not isinstance(payload, dict):
+            return None
+        if not payload.get('version') or not payload.get('srcversion'):
             return None
         sys_src, _, _ = self._exec(
             'cat /sys/module/amneziawg/srcversion 2>/dev/null || true'
         )
-        if (sys_src or '').strip() != srcversion:
-            return None
-        return version
+        return self._recorded_from(text, sys_src)
 
     def _record_applied(self, version, srcversion, log):
         if not srcversion:
@@ -292,7 +365,57 @@ class AwgPluginUpdater:
         (``amnezia-awg3``), so matching the base repository name never works.
         The generated Dockerfile is the reliable marker, and it also excludes
         the legacy ``amnezia-wg`` containers.
+
+        Группа (a): docker ps и все Dockerfile — одним вызовом. Потерянный
+        маркер/терминатор означает повреждённую группу и уходит в legacy
+        поштучный путь, а не в «контейнеров нет».
         """
+        marker = _group_marker()
+        # rc проб не маскируем `|| true`: сбой docker ps или нечитаемый
+        # Dockerfile — повреждённая группа (legacy), а не «контейнеров нет».
+        # rc=127 у DF — файла нет как такового: это честный не-go контейнер.
+        command = (
+            'p="%s"; ' % marker
+            + "OUT=$(docker ps -a --format '{{.Names}}\t{{.Image}}' "
+              "2>/dev/null); RC=$?; "
+              'printf \'%s\\n\' "$OUT"; echo "$p!PS $RC"; '
+              'printf \'%s\\n\' "$OUT" | while IFS="$(printf \'\\t\')" '
+              'read -r name image; do '
+              'case "$name" in amnezia-awg*) '
+              'if [ -f "/opt/amnezia/$name/Dockerfile" ]; then '
+              'head -1 "/opt/amnezia/$name/Dockerfile" 2>/dev/null; '
+              'echo "$p!DF_${name} $?"; '
+              'else echo "$p!DF_${name} 127"; fi;; esac; done; '
+              'echo "$p!END 0"'
+        )
+        out, _, _ = self._exec(command)
+        sections, codes = _parse_grouped(out, marker)
+        if 'PS' not in sections or 'END' not in sections \
+                or codes.get('PS') != 0:
+            return self._go_containers_legacy()
+        containers = []
+        for line in (sections['PS'] or '').splitlines():
+            if '\t' not in line:
+                continue
+            name, image = line.split('\t', 1)
+            name = name.strip()
+            if not name.startswith('amnezia-awg'):
+                continue
+            dockerfile = sections.get('DF_' + name)
+            if dockerfile is None:
+                return self._go_containers_legacy()
+            df_code = codes.get('DF_' + name)
+            if df_code == 127:
+                continue
+            if df_code != 0:
+                return self._go_containers_legacy()
+            if 'amneziavpn/amneziawg-go' not in dockerfile:
+                continue
+            containers.append((name, image.strip()))
+        return containers
+
+    def _go_containers_legacy(self):
+        """Старый поштучный путь: docker ps + head по контейнеру."""
         out, _, _ = self._exec(
             "docker ps -a --format '{{.Names}}\t{{.Image}}' 2>/dev/null || true"
         )
@@ -331,7 +454,65 @@ class AwgPluginUpdater:
         return found.group(1) if found else None
 
     def _userspace_version(self, containers=None):
+        """Группа (b): binary и label по всем контейнерам одним вызовом.
+
+        Порядок binary -> OCI label -> image tag воспроизводится симуляцией
+        старого цикла по собранным ответам в том же порядке и с тем же
+        общим набором ``versions``: наивная группировка «все exec, потом все
+        inspect» без симуляции меняет результат.
+        """
         containers = containers if containers is not None else self._go_containers()
+        marker = _group_marker()
+        # Inspect в shell выполняется только пока found=0 (ни бинарь этого
+        # контейнера, ни предыдущий ответ ещё не дали версию) — та же
+        # семантика общего набора, но без лишних inspect-вызовов.
+        parts = ['p="%s"' % marker, 'found=0']
+        for name, _image in containers:
+            quoted = shlex.quote(name)
+            parts.append(
+                'out=$(docker exec ' + quoted + ' sh -c '
+                '"amneziawg-go --version 2>/dev/null || wg --version 2>/dev/null" '
+                '2>/dev/null || true); printf \'%s\\n\' "$out"; '
+                'echo "$p!BIN_' + name + ' $?"; '
+                "if printf '%s' \"$out\" | grep -Eq "
+                "'[0-9]+\\.[0-9]+\\.[0-9]{8}'; then found=1; fi; "
+                'if [ "$found" = 0 ]; then '
+                'lout=$(docker inspect --format '
+                '\'{{index .Config.Labels "org.opencontainers.image.version"}}\' '
+                + quoted + ' 2>/dev/null || true); '
+                'printf \'%s\\n\' "$lout"; echo "$p!LBL_' + name + ' $?"; '
+                "if printf '%s' \"$lout\" | grep -Eq "
+                "'[0-9]+\\.[0-9]+\\.[0-9]{8}'; then found=1; fi; "
+                'else echo "$p!LBL_' + name + ' 0"; fi')
+        parts.append('echo "$p!END 0"')
+        command = '; '.join(parts)
+        out, _, _ = self._exec(
+            command, timeout=min(300, 60 + 30 * len(containers)))
+        sections, _codes = _parse_grouped(out, marker)
+        damaged = 'END' not in sections or any(
+            ('BIN_' + name) not in sections or ('LBL_' + name) not in sections
+            for name, _image in containers)
+        if damaged:
+            return self._userspace_version_legacy(containers)
+        versions = set()
+        for name, image in containers:
+            # The userspace daemon has its own version line (0.0.YYYYMMDD),
+            # unrelated to the git tags of the repository, so the binary is
+            # the only honest source.
+            for found in _iteration(sections.get('BIN_' + name) or ''):
+                versions.add(found)
+            if not versions:
+                for found in _iteration(sections.get('LBL_' + name) or ''):
+                    versions.add(found)
+            if not versions:
+                tag = image.split(':', 1)[-1]
+                for found in _iteration(tag):
+                    versions.add(found)
+        if not versions:
+            return None
+        return sorted(versions, key=version_tuple)[-1]
+
+    def _userspace_version_legacy(self, containers):
         versions = set()
         for name, image in containers:
             # The userspace daemon has its own version line (0.0.YYYYMMDD),

@@ -82,10 +82,23 @@ class NginxManager:
         return 'Up' in out
 
     def check_certbot_running(self):
+        _st_fn = getattr(self.ssh, 'docker_container_state', None)
+        if _st_fn:
+            _st = _st_fn(self.CERTBOT_CONTAINER_NAME)
+            if _st is not None:
+                return _st[1]
         out, _, _ = self.ssh.run_sudo_command(
             f"docker ps --filter name=^{self.CERTBOT_CONTAINER_NAME}$ --format '{{{{.Status}}}}'"
         )
         return 'Up' in out
+
+    def _invalidate_snapshot(self):
+        fn = getattr(self.ssh, 'docker_ps_invalidate', None)
+        if fn:
+            try:
+                fn()
+            except Exception:
+                pass
 
     def get_server_status(self, protocol_type='nginx'):
         exists = self.check_protocol_installed(protocol_type)
@@ -378,7 +391,10 @@ server {{
             f"-v {self.LETSENCRYPT_DIR}:/etc/letsencrypt:ro "
             f"{self.IMAGE_NAME}"
         )
-        return self.ssh.run_sudo_command(run_cmd, timeout=60)
+        try:
+            return self.ssh.run_sudo_command(run_cmd, timeout=60)
+        finally:
+            self._invalidate_snapshot()
 
     def _run_certbot_renewer(self, domain, email):
         loop_script = f"""
@@ -392,17 +408,20 @@ while :; do
   sleep 12h & wait $!
 done
 """
-        self.ssh.run_sudo_command(f"docker rm -fv {self.CERTBOT_CONTAINER_NAME} || true")
-        run_cmd = (
-            f"docker run -d --restart always "
-            f"--name {self.CERTBOT_CONTAINER_NAME} "
-            f"--pid=container:{self.CONTAINER_NAME} "
-            f"-v {self.CERTBOT_WWW_DIR}:/var/www/certbot "
-            f"-v {self.LETSENCRYPT_DIR}:/etc/letsencrypt "
-            f"--entrypoint /bin/sh "
-            f"{self.CERTBOT_IMAGE} -c {_q(loop_script)}"
-        )
-        return self.ssh.run_sudo_command(run_cmd, timeout=60)
+        try:
+            self.ssh.run_sudo_command(f"docker rm -fv {self.CERTBOT_CONTAINER_NAME} || true")
+            run_cmd = (
+                f"docker run -d --restart always "
+                f"--name {self.CERTBOT_CONTAINER_NAME} "
+                f"--pid=container:{self.CONTAINER_NAME} "
+                f"-v {self.CERTBOT_WWW_DIR}:/var/www/certbot "
+                f"-v {self.LETSENCRYPT_DIR}:/etc/letsencrypt "
+                f"--entrypoint /bin/sh "
+                f"{self.CERTBOT_IMAGE} -c {_q(loop_script)}"
+            )
+            return self.ssh.run_sudo_command(run_cmd, timeout=60)
+        finally:
+            self._invalidate_snapshot()
 
     def _wait_for_certificate(self, domain):
         wait_script = f"""
@@ -422,6 +441,15 @@ exit 1
         return self.ssh.run_sudo_command(f"sh -c {_q(wait_script)}", timeout=330)
 
     def install_protocol(self, protocol_type='nginx', port=None, email=None, domain=None):
+        # Запуск/стоп контейнеров ниже (включая failed-ветки с stop/rm)
+        # обязан сбросить снимок в finally: иначе статус после установки
+        # отдаёт старое состояние (например certbot_running=False).
+        try:
+            return self._install_protocol_impl(protocol_type, port, email, domain)
+        finally:
+            self._invalidate_snapshot()
+
+    def _install_protocol_impl(self, protocol_type='nginx', port=None, email=None, domain=None):
         from managers.port_validation import validate_port
         port = validate_port(self.DEFAULT_PORT if port is None else port)
         if not self.check_docker_installed():
@@ -497,9 +525,12 @@ exit 1
         }
 
     def remove_container(self, protocol_type='nginx'):
-        self.ssh.run_sudo_command(f"docker stop {self.CERTBOT_CONTAINER_NAME} || true")
-        self.ssh.run_sudo_command(f"docker rm -fv {self.CERTBOT_CONTAINER_NAME} || true")
-        self.ssh.run_sudo_command(f"docker stop {self.CONTAINER_NAME} || true")
-        self.ssh.run_sudo_command(f"docker rm -fv {self.CONTAINER_NAME} || true")
-        self.ssh.run_sudo_command(f"rm -rf {self.BASE_DIR}")
-        return True
+        try:
+            self.ssh.run_sudo_command(f"docker stop {self.CERTBOT_CONTAINER_NAME} || true")
+            self.ssh.run_sudo_command(f"docker rm -fv {self.CERTBOT_CONTAINER_NAME} || true")
+            self.ssh.run_sudo_command(f"docker stop {self.CONTAINER_NAME} || true")
+            self.ssh.run_sudo_command(f"docker rm -fv {self.CONTAINER_NAME} || true")
+            self.ssh.run_sudo_command(f"rm -rf {self.BASE_DIR}")
+            return True
+        finally:
+            self._invalidate_snapshot()

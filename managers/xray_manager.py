@@ -324,10 +324,23 @@ class XrayManager:
         return 'active' in out2 or 'running' in out2.lower()
 
     def check_container_running(self):
+        _st_fn = getattr(self.ssh, 'docker_container_state', None)
+        if _st_fn:
+            _st = _st_fn(self.container_name)
+            if _st is not None:
+                return _st[1]
         out, _, _ = self.ssh.run_sudo_command(
             f"docker ps --filter name=^{self.container_name}$ --format '{{{{.Status}}}}'"
         )
         return 'Up' in out
+
+    def _invalidate_snapshot(self):
+        fn = getattr(self.ssh, 'docker_ps_invalidate', None)
+        if fn:
+            try:
+                fn()
+            except Exception:
+                pass
 
     def check_protocol_installed(self):
         _st_fn = getattr(self.ssh, 'docker_container_state', None)
@@ -362,9 +375,90 @@ class XrayManager:
         return match.group(1) if match else None
 
     def get_node_arch(self):
-        """Machine architecture of the node, for the release archive name."""
+        """Machine architecture of the node, for the release archive name.
+
+        Returns the raw ``uname -m`` value (``''`` when the probe failed):
+        the caller decides whether it is a supported one. Defaulting an
+        unknown machine to x86_64 here would install a wrong binary and
+        still report success.
+        """
         out, _, _ = self.ssh.run_command("uname -m")
-        return (out or '').strip() or 'x86_64'
+        return (out or '').strip()
+
+    def _release_arch(self):
+        """(machine, asset suffix) for this node, or an explicit refusal.
+
+        Every path that builds the Xray image goes through here, so an
+        unknown architecture can never silently get the x86_64 archive.
+        """
+        machine = self.get_node_arch()
+        arch = XRAY_ARCH_ZIPS.get(machine)
+        if not arch:
+            raise RuntimeError(
+                'srv_xray_arch_unsupported: %r (supported: %s)'
+                % (machine or 'unknown', ', '.join(sorted(XRAY_ARCH_ZIPS))))
+        return machine, arch
+
+    def _wait_for_core(self, target_version=None, timeout_sec=30):
+        """One bounded remote poll for a freshly started core.
+
+        The first check runs immediately (no fixed panel-side sleep), then
+        the remote loop sleeps 1s between checks, bounded by ``timeout_sec``.
+        Ready only when the container reports running and — if a target is
+        given — the exact target version; a growing restart counter fails
+        fast as a crash-loop. Returns ``(ready, version, verdict)``.
+        This does not replace ``_restart_core`` and its stability checks.
+
+        If the very first RestartCount read fails (rc0=-1), growth cannot be
+        judged against it: the first readable sample becomes the baseline
+        and that same iteration may not report READY (one confirming poll
+        must follow). Independently, State.Status of restarting/dead/
+        removing is a crash-loop signal even when RestartCount stays
+        unreadable — same crash states ``_restart_core`` treats as fatal.
+        """
+        target = (target_version or '').lstrip('v')
+        # Version token is embedded unquoted (charset-checked) so the value
+        # stays readable in the sent command; anything odd becomes empty.
+        if not re.fullmatch(r'[0-9][0-9A-Za-z.\-]*', target or ''):
+            target = ''
+        script = (
+            f'name={shlex.quote(self.container_name)}; '
+            f'target={target}; '
+            'rc0=$(docker inspect -f \'{{.RestartCount}}\' "$name" 2>/dev/null); '
+            'case "$rc0" in \'\'|*[!0-9]*) rc0=-1;; esac; '
+            'last_state=\'\'; last_ver=\'\'; i=0; '
+            f'while [ $i -lt {int(timeout_sec)} ]; do '
+            'last_state=$(docker inspect -f \'{{.State.Running}}\' "$name" 2>/dev/null); '
+            'st=$(docker inspect -f \'{{.State.Status}}\' "$name" 2>/dev/null); '
+            'case "$st" in restarting|dead|removing) '
+            'echo "TIMEOUT crash-loop state=$st"; exit 1;; esac; '
+            'rc=$(docker inspect -f \'{{.RestartCount}}\' "$name" 2>/dev/null); '
+            'case "$rc" in \'\'|*[!0-9]*) rc=-1;; esac; '
+            'adopt=0; '
+            'if [ "$rc0" -lt 0 ] && [ "$rc" -ge 0 ]; then rc0=$rc; adopt=1; fi; '
+            'if [ "$rc0" -ge 0 ] && [ "$rc" -gt "$rc0" ]; then '
+            'echo "TIMEOUT crash-loop restarts $rc0->$rc"; exit 1; fi; '
+            'if [ "$last_state" = "true" ] && [ "$adopt" = 0 ] && [ "$rc0" -ge 0 ]; then '
+            'last_ver=$(docker exec "$name" /usr/bin/xray version 2>/dev/null '
+            '| sed -n \'s/^Xray \\(v*[0-9][^ ]*\\).*/\\1/p\' | head -n 1); '
+            'last_ver=${last_ver#v}; '
+            'if [ -z "$target" ] || [ "$last_ver" = "$target" ]; then '
+            'echo "READY $last_ver"; exit 0; fi; fi; '
+            'i=$((i+1)); '
+            f'if [ $i -lt {int(timeout_sec)} ]; then sleep 1; fi; '
+            'done; '
+            'echo "TIMEOUT state=$last_state version=$last_ver"; exit 1'
+        )
+        out, err, code = self.ssh.run_sudo_command(
+            f'bash -c {shlex.quote(script)}', timeout=int(timeout_sec) + 30)
+        verdict = ''
+        for line in (out or '').splitlines():
+            if line.startswith('READY'):
+                parts = line.split()
+                return True, (parts[1] if len(parts) > 1 else ''), line.strip()
+            if line.startswith('TIMEOUT'):
+                verdict = line.strip()
+        return False, None, verdict or (err or f'exit code {code}').strip()
 
     def update_core(self, target_release, progress=None, ingress_ip=None):
         """Rebuild the image with ``target_release`` and recreate the container.
@@ -392,8 +486,8 @@ class XrayManager:
             return {'status': 'success', 'updated': False,
                     'version': current, 'log': [f"core is already {current}"]}
 
-        arch = XRAY_ARCH_ZIPS.get(self.get_node_arch(), '64')
-        report('arch', f"node architecture: {self.get_node_arch()} (asset: {arch})")
+        machine, arch = self._release_arch()
+        report('arch', f"node architecture: {machine} (asset: {arch})")
 
         # Keep the running image until the new one is proven working.
         self.ssh.run_sudo_command(
@@ -429,35 +523,36 @@ class XrayManager:
         run_cmd = self._container_run_cmd(port, ingress_ip)
 
         report('swap', f"recreating {self.container_name} (a few seconds of downtime)")
-        self.ssh.run_sudo_command(f"docker stop {self.container_name}")
-        self.ssh.run_sudo_command(f"docker rm -fv {self.container_name}")
-        _, err, code = self.ssh.run_sudo_command(run_cmd)
-        if code != 0:
-            raise RuntimeError(f"Failed to run the new container: {err}")
-
-        def running_target_version():
-            self.ssh.run_sudo_command("sleep 3")
-            if not self.check_container_running():
-                return None
-            return self.get_core_version()
-
-        report('check', 'waiting for the core to start')
-        version_now = running_target_version()
-        if (version_now or '').lstrip('v') != target_release.lstrip('v'):
-            report('error', f"the new core did not start (got {version_now or 'nothing'}); rolling back")
+        # С момента stop снимок больше не описывает контейнер: любая ветка
+        # ниже (failed run, rollback, успех, исключение poll) обязана
+        # инвалидировать его в finally.
+        try:
+            self.ssh.run_sudo_command(f"docker stop {self.container_name}")
             self.ssh.run_sudo_command(f"docker rm -fv {self.container_name}")
-            self.ssh.run_sudo_command(
-                f"docker tag {self.image_name}:previous {self.image_name}")
             _, err, code = self.ssh.run_sudo_command(run_cmd)
             if code != 0:
-                raise RuntimeError(f"rollback failed: {err}")
-            return {
-                'status': 'error',
-                'message': (f"Xray-core {target_release} did not start; "
-                            f"the previous core ({current or 'unknown'}) is running again"),
-                'version': current,
-                'updated': False,
-            }
+                raise RuntimeError(f"Failed to run the new container: {err}")
+
+            report('check', 'waiting for the core to start')
+            ready, version_now, verdict = self._wait_for_core(
+                target_release.lstrip('v'))
+            if not ready or (version_now or '').lstrip('v') != target_release.lstrip('v'):
+                report('error', f"the new core did not start ({verdict or version_now or 'nothing'}); rolling back")
+                self.ssh.run_sudo_command(f"docker rm -fv {self.container_name}")
+                self.ssh.run_sudo_command(
+                    f"docker tag {self.image_name}:previous {self.image_name}")
+                _, err, code = self.ssh.run_sudo_command(run_cmd)
+                if code != 0:
+                    raise RuntimeError(f"rollback failed: {err}")
+                return {
+                    'status': 'error',
+                    'message': (f"Xray-core {target_release} did not start; "
+                                f"the previous core ({current or 'unknown'}) is running again"),
+                    'version': current,
+                    'updated': False,
+                }
+        finally:
+            self._invalidate_snapshot()
 
         # Success: retire the backup tag (the old image becomes dangling).
         self.ssh.run_sudo_command(f"docker rmi {self.image_name}:previous")
@@ -556,28 +651,44 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             raise RuntimeError("Xray port is unknown; cannot recreate the container")
         from managers.port_validation import validate_port
         port = validate_port(port)
-        self.ssh.run_sudo_command(f"docker stop {self.container_name}")
-        self.ssh.run_sudo_command(f"docker rm -fv {self.container_name}")
-        _, err, code = self.ssh.run_sudo_command(
-            self._container_run_cmd(port, ingress_ip))
-        if code != 0 and ingress_ip:
-            _, plain_err, plain_code = self.ssh.run_sudo_command(
-                self._container_run_cmd(port))
-            if plain_code != 0:
+        try:
+            self.ssh.run_sudo_command(f"docker stop {self.container_name}")
+            self.ssh.run_sudo_command(f"docker rm -fv {self.container_name}")
+            _, err, code = self.ssh.run_sudo_command(
+                self._container_run_cmd(port, ingress_ip))
+            if code != 0 and ingress_ip:
+                _, plain_err, plain_code = self.ssh.run_sudo_command(
+                    self._container_run_cmd(port))
+                if plain_code != 0:
+                    raise RuntimeError(f"Failed to run the container: {err}")
+                raise RuntimeError(
+                    f"Failed to publish the ports on {ingress_ip} ({err}) - "
+                    "the container was restored without the binding")
+            if code != 0:
                 raise RuntimeError(f"Failed to run the container: {err}")
-            raise RuntimeError(
-                f"Failed to publish the ports on {ingress_ip} ({err}) - "
-                "the container was restored without the binding")
-        if code != 0:
-            raise RuntimeError(f"Failed to run the container: {err}")
-        self.ssh.run_sudo_command(
-            f"docker network connect amnezia-dns-net {self.container_name} || true")
-        self.ssh.run_sudo_command("sleep 3")
-        if not self.check_container_running():
-            raise RuntimeError("the container did not start after the recreation")
-        return {'port': int(port)}
+            self.ssh.run_sudo_command(
+                f"docker network connect amnezia-dns-net {self.container_name} || true")
+            ready, _version, verdict = self._wait_for_core()
+            if not ready:
+                raise RuntimeError(
+                    "the container did not start after the recreation"
+                    + (f" ({verdict})" if verdict else ""))
+            return {'port': int(port)}
+        finally:
+            self._invalidate_snapshot()
 
     def install_protocol(self, port=443, site_name='yahoo.com', transport='tcp',
+                         ingress_ip=None):
+        # Контейнер создаётся/пересоздаётся в любом месте ниже, в том числе
+        # на failed-путях после stop/rm: снимок обязан перечитаться в finally,
+        # иначе следующий статус видит старое состояние.
+        try:
+            return self._install_protocol_impl(
+                port, site_name, transport, ingress_ip)
+        finally:
+            self._invalidate_snapshot()
+
+    def _install_protocol_impl(self, port=443, site_name='yahoo.com', transport='tcp',
                          ingress_ip=None):
         """Full installation of Xray.
 
@@ -588,6 +699,9 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             raise ValueError(f"Unsupported Xray transport: {transport}")
         from managers.port_validation import validate_port
         port = validate_port(port)
+        # Resolve the architecture BEFORE touching the old container: an
+        # unknown machine must fail while the working install is still there.
+        _machine, arch = self._release_arch()
         results = []
 
         if not self.check_docker_installed():
@@ -602,7 +716,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         results.append("Building Docker image...")
         config_dir = self._config_dir()
         dockerfile_folder = f"/opt/amnezia/{self.container_name}"
-        dockerfile_content = self._dockerfile_content()
+        dockerfile_content = self._dockerfile_content(arch=arch)
         self.ssh.run_sudo_command(f"mkdir -p {dockerfile_folder}")
         self.ssh.upload_file_sudo(dockerfile_content, f"{dockerfile_folder}/Dockerfile")
         
@@ -759,30 +873,33 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         return {'status': 'success', 'protocol': self.protocol, 'port': port, 'log': results}
 
     def remove_container(self):
-        commands = (
-            (f"docker stop {self.container_name}", 'no such container'),
-            (f"docker rm -fv {self.container_name}", 'no such container'),
-        )
-        for command, absent_marker in commands:
-            out, err, code = self.ssh.run_sudo_command(command)
-            detail = (err or out or '').strip()
-            if code != 0 and absent_marker not in detail.lower():
-                raise RuntimeError(f"Xray uninstall failed: {detail or f'exit code {code}'}")
-        # Images are named per instance (amnezia-xray, amnezia-xray-2, ...), so
-        # the image belongs to this instance and must go with it. Re-tagged or
-        # shared images are still safe: never remove one another container uses.
-        if not self._image_in_use():
-            out, err, code = self.ssh.run_sudo_command(f"docker rmi {self.image_name}")
-            detail = (err or out or '').strip().lower()
-            if (code != 0 and 'no such image' not in detail
-                    and 'image is being used' not in detail):
-                raise RuntimeError(
-                    f"Xray uninstall failed: {detail or f'exit code {code}'}")
-        # The build context carries a single generated Dockerfile; the next
-        # install recreates it from scratch (--no-cache --pull). Drop it so an
-        # uninstalled instance leaves no /opt/amnezia/<container> directory.
-        self.ssh.run_sudo_command(f"rm -rf /opt/amnezia/{self.container_name}")
-        return True
+        try:
+            commands = (
+                (f"docker stop {self.container_name}", 'no such container'),
+                (f"docker rm -fv {self.container_name}", 'no such container'),
+            )
+            for command, absent_marker in commands:
+                out, err, code = self.ssh.run_sudo_command(command)
+                detail = (err or out or '').strip()
+                if code != 0 and absent_marker not in detail.lower():
+                    raise RuntimeError(f"Xray uninstall failed: {detail or f'exit code {code}'}")
+            # Images are named per instance (amnezia-xray, amnezia-xray-2, ...), so
+            # the image belongs to this instance and must go with it. Re-tagged or
+            # shared images are still safe: never remove one another container uses.
+            if not self._image_in_use():
+                out, err, code = self.ssh.run_sudo_command(f"docker rmi {self.image_name}")
+                detail = (err or out or '').strip().lower()
+                if (code != 0 and 'no such image' not in detail
+                        and 'image is being used' not in detail):
+                    raise RuntimeError(
+                        f"Xray uninstall failed: {detail or f'exit code {code}'}")
+            # The build context carries a single generated Dockerfile; the next
+            # install recreates it from scratch (--no-cache --pull). Drop it so an
+            # uninstalled instance leaves no /opt/amnezia/<container> directory.
+            self.ssh.run_sudo_command(f"rm -rf /opt/amnezia/{self.container_name}")
+            return True
+        finally:
+            self._invalidate_snapshot()
 
     def _image_in_use(self):
         """True when some container on the host still runs/uses our image."""
@@ -1014,6 +1131,10 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         except XrayControlError as exc:
             raise XrayStartError(
                 'Xray could not be confirmed running (' + str(exc) + ')') from exc
+        finally:
+            # stop/start меняет видимое состояние: успешный и failed restart
+            # одинаково обязаны сбросить снимок (логику проверок не трогаем).
+            self._invalidate_snapshot()
 
     def _restore_config(self, text, sidecar=KEEP):
         """Put back a configuration that was running a moment ago - it needs
