@@ -82,6 +82,15 @@ class FakeSSH:
     def run_sudo_command(self, command, **kwargs):
         cmd = command.strip()
         self.commands.append(cmd)
+        if 'READY' in cmd and 'sleep 1' in cmd and 'docker inspect' in cmd:
+            # T011: удалённый poll возвращает READY только когда контейнер
+            # запущен с целевой версией из самой команды опроса.
+            match = re.search(r'target=([0-9A-Za-z.\-]*)', cmd)
+            target = match.group(1) if match else ''
+            if self.container_running and (
+                    not target or self.container_version == target):
+                return f'READY {self.container_version}\n', '', 0
+            return 'TIMEOUT state=false\n', '', 1
         if cmd.startswith('sleep'):
             return '', '', 0
         if 'xray run -test' in cmd:
@@ -220,12 +229,24 @@ class UpdateCoreTests(unittest.TestCase):
         self.assertIn('--build-arg XRAY_ARCH=arm64-v8a',
                       self.docker_cmd('docker build')[0])
 
-    def test_unknown_arch_falls_back_to_x64(self):
+    def test_unknown_arch_is_an_explicit_error(self):
+        # Never default to the x86_64 asset: on an unknown machine that
+        # binary cannot run, yet the container would look "installed".
         self.ssh.arch = 'riscv64'
-        self.update('v26.11.7')
-        dockerfiles = [content for content, path in self.ssh.uploads
-                       if path.endswith('/Dockerfile')]
-        self.assertIn('ARG XRAY_ARCH="64"', dockerfiles[0])
+        with self.assertRaises(RuntimeError) as caught:
+            self.update('v26.11.7')
+        self.assertIn('srv_xray_arch_unsupported', str(caught.exception))
+        self.assertIn('riscv64', str(caught.exception))
+        self.assertEqual(self.docker_cmd('docker build'), [])
+
+    def test_install_refuses_an_unknown_arch_before_building(self):
+        # The install path builds the same image and must use the same map,
+        # not the default '64' archive.
+        self.ssh.arch = 'riscv64'
+        with self.assertRaises(RuntimeError) as caught:
+            self.mgr.install_protocol()
+        self.assertIn('srv_xray_arch_unsupported', str(caught.exception))
+        self.assertEqual(self.docker_cmd('docker build'), [])
 
 
 class ArchMapTests(unittest.TestCase):

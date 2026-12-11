@@ -195,7 +195,10 @@ class RootSessionUsesNoSudoTests(unittest.TestCase):
         self.assertEqual(ssh.methods_for('for m in apt-get'), ['command'])
         self.assertEqual(ssh.methods_for('mokutil'), ['command'])
         self.assertEqual(ssh.methods_for('/proc/modules'), ['command'])
-        self.assertEqual(ssh.methods_for('modinfo -F version'), ['command'])
+        # T010: modinfo теперь внутри групповой kernel-пробы (и legacy-fallback
+        # при повреждённой группе) — привилегия прежняя, число вызовов выросло
+        # только в fallback-пути этого скриптового фейка.
+        self.assertEqual(set(ssh.methods_for('modinfo -F version')), {'command'})
 
 
 class NonRootProbesAreElevatedTests(unittest.TestCase):
@@ -223,7 +226,9 @@ class NonRootProbesAreElevatedTests(unittest.TestCase):
         versions = updater.installed_versions()
 
         self.assertEqual(versions[KERNEL_MODULE], OLD)
-        self.assertEqual(ssh.methods_for('modinfo -F version'), ['sudo_command'])
+        # T010: групповая проба (и возможный legacy-fallback) — только sudo.
+        self.assertEqual(set(ssh.methods_for('modinfo -F version')),
+                         {'sudo_command'})
         self.assertNotIn('command', ssh.methods())
 
 

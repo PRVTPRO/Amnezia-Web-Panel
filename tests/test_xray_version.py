@@ -30,6 +30,8 @@ class FakeSSH:
 
     def run_command(self, command, **kwargs):
         self.commands.append(command)
+        if 'uname -m' in command:
+            return ("x86_64\n", "", 0)
         return ("", "", 0)
 
 

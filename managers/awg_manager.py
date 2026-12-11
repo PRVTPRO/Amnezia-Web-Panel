@@ -2459,6 +2459,21 @@ docker --version
         fn = getattr(self.ssh, 'docker_container_state', None)
         return fn(container_name) if fn else None
 
+    def _running_direct(self, container_name):
+        """Direct docker ps probe used only when the snapshot is unavailable.
+
+        The snapshot and this probe answer different questions: the snapshot
+        is a cached fleet view, this is a fresh single-container check. Only a
+        successful query mentioning the exact container counts as running;
+        any failure keeps the previous degraded behaviour (skip it).
+        """
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+', container_name or ''):
+            return False
+        out, _err, code = self.ssh.run_sudo_command(
+            "docker ps --filter name=^%s$ --format '{{.Names}}'"
+            % container_name, timeout=30)
+        return code == 0 and container_name in (out or '').split()
+
     # ----- batched status prefetch: one SSH command for every AWG container -----
 
     def prefetch_awg_state(self, protocol_types, exit_protocols=None):
@@ -2479,12 +2494,12 @@ docker --version
         for proto in protocol_types:
             cname = self._container_name(proto)
             state = self._snapshot_state(cname)
-            if state is None:
-                try:
-                    state = self.ssh.docker_container_state(cname)
-                except Exception:
-                    state = None
-            if state and state[1]:
+            # A missing snapshot is not a stopped container: probe that one
+            # container directly instead of silently skipping it. A second
+            # docker_container_state() call would only repeat the failed
+            # snapshot, so the probe is a plain docker ps.
+            running = state[1] if state is not None else self._running_direct(cname)
+            if running:
                 containers.append(cname)
         if not containers:
             with _awg_batch_lock_of(self.ssh):
@@ -2818,12 +2833,12 @@ docker --version
         for proto in protocol_types:
             cname = self._container_name(proto)
             state = self._snapshot_state(cname)
-            if state is None:
-                try:
-                    state = self.ssh.docker_container_state(cname)
-                except Exception:
-                    state = None
-            if state and state[1]:
+            # A missing snapshot is not a stopped container: probe that one
+            # container directly instead of silently skipping it. A second
+            # docker_container_state() call would only repeat the failed
+            # snapshot, so the probe is a plain docker ps.
+            running = state[1] if state is not None else self._running_direct(cname)
+            if running:
                 containers.append(cname)
         if not containers:
             with _awg_batch_lock_of(self.ssh):
@@ -4565,26 +4580,28 @@ x_warp_up() {
     def remove_container(self, protocol_type):
         """Remove AWG container (mirrors remove_container.sh)."""
         container_name = self._container_name(protocol_type)
-        self.ssh.run_sudo_command(f"docker stop {container_name}")
-        out, err, code = self.ssh.run_sudo_command(f"docker rm -fv {container_name}")
-        detail = ((err or out) or '').strip()
-        container_gone = code == 0 or 'no such container' in detail.lower()
-        self.ssh.run_sudo_command(f"docker rmi {container_name}")
-        # The build context holds a single generated Dockerfile and is recreated
-        # by the next install (build uses --no-cache --pull), so a removed
-        # instance must not leave /opt/amnezia/<container> behind. Peer state
-        # lives elsewhere (/opt/amnezia/awg inside the container, rollbacks in
-        # /opt/amnezia/backups) and is untouched. Only drop the directory once
-        # the container is really gone, so a failed removal stays retryable.
-        if container_gone:
-            self.ssh.run_sudo_command(f"rm -rf /opt/amnezia/{container_name}")
-        else:
-            logger.warning(
-                "remove_container: %s still present (%s); keeping /opt/amnezia/%s",
-                container_name, detail or f'exit code {code}', container_name)
-        if hasattr(self.ssh, 'docker_ps_invalidate'):
-            self.ssh.docker_ps_invalidate()
-        return True
+        try:
+            self.ssh.run_sudo_command(f"docker stop {container_name}")
+            out, err, code = self.ssh.run_sudo_command(f"docker rm -fv {container_name}")
+            detail = ((err or out) or '').strip()
+            container_gone = code == 0 or 'no such container' in detail.lower()
+            self.ssh.run_sudo_command(f"docker rmi {container_name}")
+            # The build context holds a single generated Dockerfile and is recreated
+            # by the next install (build uses --no-cache --pull), so a removed
+            # instance must not leave /opt/amnezia/<container> behind. Peer state
+            # lives elsewhere (/opt/amnezia/awg inside the container, rollbacks in
+            # /opt/amnezia/backups) and is untouched. Only drop the directory once
+            # the container is really gone, so a failed removal stays retryable.
+            if container_gone:
+                self.ssh.run_sudo_command(f"rm -rf /opt/amnezia/{container_name}")
+            else:
+                logger.warning(
+                    "remove_container: %s still present (%s); keeping /opt/amnezia/%s",
+                    container_name, detail or f'exit code {code}', container_name)
+            return True
+        finally:
+            if hasattr(self.ssh, 'docker_ps_invalidate'):
+                self.ssh.docker_ps_invalidate()
 
     def _backup_container_state(self, container_name, results=None):
         """Snapshot the container's /opt/amnezia/awg to a timestamped host dir.
@@ -6244,11 +6261,17 @@ PersistentKeepalive = 25
         dns1 = AWG_DEFAULTS['dns1']
         dns2 = AWG_DEFAULTS['dns2']
         try:
-            out, _, _ = self.ssh.run_sudo_command(
-                "docker ps -a --filter name=^amnezia-dns$ --format '{{.Names}}'"
-            )
-            if 'amnezia-dns' in out:
-                dns1 = '172.29.172.254'
+            state_fn = getattr(self.ssh, 'docker_container_state', None)
+            state = state_fn('amnezia-dns') if state_fn else None
+            if state is not None:
+                if state[0]:
+                    dns1 = '172.29.172.254'
+            else:
+                out, _, _ = self.ssh.run_sudo_command(
+                    "docker ps -a --filter name=^amnezia-dns$ --format '{{.Names}}'"
+                )
+                if 'amnezia-dns' in out:
+                    dns1 = '172.29.172.254'
         except Exception:
             pass
         return f"{dns1}, {dns2}"

@@ -490,6 +490,45 @@ class WarpApiTests(unittest.TestCase):
         self.assertIn('startsh', stages)
         self.assertIn('done', stages)
 
+    def test_install_without_protocol_targets_every_instance(self):
+        self.write_data(protocols={
+            'awg': {'installed': True, 'base_protocol': 'awg', 'port': '55424'},
+            'awg2': {'installed': True, 'base_protocol': 'awg2', 'port': '55425'},
+        }, warp={'tos_ack': {'version': panel.WARP_TOS_VERSION, 'ts': 1}})
+        seen = []
+
+        async def fake_install(server_id, uid, protocol=None, job_id=None,
+                               progress=None):
+            seen.append(protocol)
+
+        with mock.patch.object(panel.warp_runtime, 'install', fake_install):
+            response = self.post('install', {'server_uid': 'srv-uid',
+                                             'accept_tos': True})
+            self.assertIn(response.status_code, (200, 202), response.text)
+            self.wait_for_install(response.json()['operation_id'])
+
+        self.assertEqual(seen, [None])
+
+    def test_install_with_explicit_protocol_targets_one_instance(self):
+        self.write_data(protocols={
+            'awg': {'installed': True, 'base_protocol': 'awg', 'port': '55424'},
+            'awg2': {'installed': True, 'base_protocol': 'awg2', 'port': '55425'},
+        }, warp={'tos_ack': {'version': panel.WARP_TOS_VERSION, 'ts': 1}})
+        seen = []
+
+        async def fake_install(server_id, uid, protocol=None, job_id=None,
+                               progress=None):
+            seen.append(protocol)
+
+        with mock.patch.object(panel.warp_runtime, 'install', fake_install):
+            response = self.post('install', {'server_uid': 'srv-uid',
+                                             'accept_tos': True,
+                                             'protocol': 'awg2'})
+            self.assertIn(response.status_code, (200, 202), response.text)
+            self.wait_for_install(response.json()['operation_id'])
+
+        self.assertEqual(seen, ['awg2'])
+
     def test_install_is_409_when_an_install_is_already_active(self):
         self.write_data(warp={'tos_ack': {'version': panel.WARP_TOS_VERSION,
                                           'ts': 1}})

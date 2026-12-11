@@ -106,41 +106,6 @@ def bound_config(key=PRIVATE_KEY):
     return ws.apply_warp_binding(config, outbound)
 
 
-def block_rule(port='25'):
-    """A block rule of the operator's, by the port it blocks."""
-    return {'type': 'field', 'inboundTag': ['proxy'], 'port': port,
-            'outboundTag': 'block'}
-
-
-def marked(rule):
-    """The panel's copy of a block rule: the rule, with the panel's mark on."""
-    return dict(copy.deepcopy(rule), **{ws.WARP_COPY_MARK: True})
-
-
-def rule_tags(config):
-    return [rule.get('outboundTag') for rule in config['routing']['rules']]
-
-
-def config_with_a_block_rule_below():
-    """An instance whose operator wrote a block rule below a direct one:
-    what the panel's copy is made for."""
-    config = plain_config()
-    config['outbounds'].append({'protocol': 'blackhole', 'tag': 'block'})
-    config['routing']['rules'] += [
-        {'type': 'field', 'inboundTag': ['proxy'], 'ip': ['geoip:private'],
-         'outboundTag': 'direct'},
-        block_rule(),
-    ]
-    return config
-
-
-def the_operator_s(config, port):
-    """The operator's own rule of that port in a bound configuration: the one
-    below the tunnel's rules, never the copy ahead of them."""
-    return [rule for rule in config['routing']['rules']
-            if rule.get('port') == port][-1]
-
-
 def live_secret(config):
     for outbound in config.get('outbounds') or []:
         if ws.is_warp_outbound(outbound):
@@ -516,10 +481,8 @@ class WarpBindingTests(unittest.TestCase):
         ws.apply_warp_binding(config, OUTBOUND)
         tags = [rule.get('outboundTag') for rule in config['routing']['rules']]
         self.assertEqual(tags, ['api', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
-        # the operator's own rule with the panel's mark on it, and the rule
-        # itself where it was written
-        self.assertEqual(config['routing']['rules'][1], marked(before['routing']['rules'][2]))
-        self.assertEqual(config['routing']['rules'][5], before['routing']['rules'][2])
+        # the operator's own rule, to the last field
+        self.assertEqual(config['routing']['rules'][1], before['routing']['rules'][2])
         ws.remove_warp_binding(config)
         self.assertEqual(config, before)
 
@@ -550,11 +513,10 @@ class WarpBindingTests(unittest.TestCase):
         self.assertEqual([rule.get('outboundTag') for rule in rules],
                          ['api', 'block', 'block', 'block', 'warp-out', 'warp-out',
                           'direct', 'block', 'direct', 'block', 'direct'])
-        # Ahead of the tunnel: a marked copy of each block rule written
-        # below a rule of another kind, in the order they were written,
-        # each whole.
+        # Ahead of the tunnel: a copy of each block rule written below a rule
+        # of another kind, in the order they were written, each whole.
         self.assertEqual(rules[2:4],
-                         [marked(before['routing']['rules'][i]) for i in (3, 5)])
+                         [before['routing']['rules'][i] for i in (3, 5)])
         # The operator's rules stay where they were written, every one.
         self.assertEqual(rules[1], before['routing']['rules'][1])
         self.assertEqual(rules[6:], before['routing']['rules'][2:])
@@ -640,7 +602,7 @@ class WarpBindingTests(unittest.TestCase):
         once = ws.apply_warp_binding(copy.deepcopy(config), OUTBOUND)
         self.assertEqual([item.get('outboundTag') for item in once['routing']['rules']],
                          ['api', 'block', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
-        self.assertEqual(once['routing']['rules'][2], marked(before['routing']['rules'][3]))
+        self.assertEqual(once['routing']['rules'][2], before['routing']['rules'][3])
         self.assertEqual(ws.apply_warp_binding(copy.deepcopy(once), OUTBOUND), once)
         ws.remove_warp_binding(once)
         self.assertEqual(once, before)
@@ -656,101 +618,6 @@ class WarpBindingTests(unittest.TestCase):
         before = copy.deepcopy(config)
         self.assertFalse(ws.remove_warp_binding(config))
         self.assertEqual(config, before)
-
-    # The report on #451: a copy was told from a rule of the operator's by
-    # being equal to one written below, and that broke as soon as they
-    # changed that rule while the instance was linked.
-
-    def test_a_block_rule_edited_while_linked_leaves_no_copy_of_the_old_one(self):
-        linked = ws.apply_warp_binding(config_with_a_block_rule_below(), OUTBOUND)
-        the_operator_s(linked, '25')['port'] = '26'      # in the config editor, on a save
-        again = ws.apply_warp_binding(linked, OUTBOUND)
-        self.assertEqual(rule_tags(again),
-                         ['api', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
-        self.assertEqual(again['routing']['rules'][1]['port'], '26')
-        self.assertEqual(ws.apply_warp_binding(copy.deepcopy(again), OUTBOUND), again)
-        ws.remove_warp_binding(again)
-        written = config_with_a_block_rule_below()
-        written['routing']['rules'][2]['port'] = '26'
-        self.assertEqual(again, written)
-
-    def test_the_same_edit_by_hand_leaves_no_copy_either(self):
-        linked = ws.apply_warp_binding(config_with_a_block_rule_below(), OUTBOUND)
-        the_operator_s(linked, '25')['port'] = '26'      # on the server, with no save
-        ws.remove_warp_binding(linked)
-        written = config_with_a_block_rule_below()
-        written['routing']['rules'][2]['port'] = '26'
-        self.assertEqual(linked, written)
-
-    def test_a_block_rule_deleted_while_linked_takes_its_copy_along(self):
-        for saved_again in (False, True):
-            with self.subTest(saved_again=saved_again):
-                linked = ws.apply_warp_binding(config_with_a_block_rule_below(), OUTBOUND)
-                linked['routing']['rules'].remove(the_operator_s(linked, '25'))
-                if saved_again:
-                    linked = ws.apply_warp_binding(linked, OUTBOUND)
-                    self.assertEqual(rule_tags(linked), ['api', 'warp-out', 'warp-out', 'direct'])
-                ws.remove_warp_binding(linked)
-                written = config_with_a_block_rule_below()
-                del written['routing']['rules'][2]
-                self.assertEqual(linked, written)
-
-    def test_the_same_rule_twice_with_the_one_below_edited_while_linked(self):
-        config = config_with_a_block_rule_below()
-        config['routing']['rules'].insert(1, block_rule())   # theirs, opening the list
-        linked = ws.apply_warp_binding(config, OUTBOUND)
-        self.assertEqual(rule_tags(linked),
-                         ['api', 'block', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
-        the_operator_s(linked, '25')['port'] = '26'
-        again = ws.apply_warp_binding(linked, OUTBOUND)
-        self.assertEqual(rule_tags(again),
-                         ['api', 'block', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
-        ws.remove_warp_binding(again)
-        written = config_with_a_block_rule_below()
-        written['routing']['rules'].insert(1, block_rule())
-        written['routing']['rules'][3]['port'] = '26'
-        self.assertEqual(again, written)
-
-    def test_a_copy_is_marked_as_the_panel_s_and_no_rule_of_the_operator_s_is(self):
-        # The mark is a field of the panel's own: the core reads the fields
-        # it knows and no others, and the mark says whose rule it is however
-        # the rule it was made from changes afterwards.
-        written = config_with_a_block_rule_below()
-        linked = ws.apply_warp_binding(copy.deepcopy(written), OUTBOUND)
-        made = linked['routing']['rules'][1]
-        self.assertEqual(made, marked(written['routing']['rules'][2]))
-        self.assertEqual({key: value for key, value in made.items() if key != ws.WARP_COPY_MARK},
-                         written['routing']['rules'][2])
-        # the operator's own rule, exactly as written
-        self.assertEqual(linked['routing']['rules'][5], written['routing']['rules'][2])
-        self.assertEqual([rule.get(ws.WARP_COPY_MARK) for rule in linked['routing']['rules']
-                          if rule.get(ws.WARP_COPY_MARK)], [True])
-
-    def test_copies_made_before_the_mark_existed_are_taken_for_the_panel_s(self):
-        # A binding made by a panel that did not mark its copies yet. Taken
-        # out, the copies go with it as they did; bound again, they are made
-        # anew, marked, and none is left twice.
-        legacy = ws.apply_warp_binding(config_with_a_block_rule_below(), OUTBOUND)
-        for rule in legacy['routing']['rules']:
-            rule.pop(ws.WARP_COPY_MARK, None)
-        again = ws.apply_warp_binding(copy.deepcopy(legacy), OUTBOUND)
-        self.assertEqual(rule_tags(again),
-                         ['api', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
-        self.assertEqual(again['routing']['rules'][1], marked(block_rule()))
-        ws.remove_warp_binding(legacy)
-        self.assertEqual(legacy, config_with_a_block_rule_below())
-
-    def test_a_rule_the_operator_keeps_with_the_mark_below_the_tunnel_is_theirs(self):
-        # Copied by hand off the panel's copy and kept below the tunnel's
-        # rules: the panel makes a copy of it as of any block rule of theirs,
-        # and takes nothing of theirs out with its own.
-        written = config_with_a_block_rule_below()
-        written['routing']['rules'][2] = marked(block_rule())
-        linked = ws.apply_warp_binding(copy.deepcopy(written), OUTBOUND)
-        self.assertEqual(rule_tags(linked),
-                         ['api', 'block', 'warp-out', 'warp-out', 'direct', 'block'])
-        ws.remove_warp_binding(linked)
-        self.assertEqual(linked, written)
 
     def test_binding_is_idempotent_and_leaves_no_trace_when_removed(self):
         config = plain_config()

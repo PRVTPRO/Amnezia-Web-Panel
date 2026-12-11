@@ -727,7 +727,9 @@ class InstallTests(unittest.TestCase):
         manager.check_docker_installed = lambda: True
         manager.check_protocol_installed = lambda: False
         manager._config_dir = lambda: '/opt/amnezia/xray'
-        manager.ssh.run_command = lambda *args, **kwargs: ('', '', 0)
+        manager.ssh.run_command = lambda *args, **kwargs: (
+            ('x86_64\n', '', 0) if args and 'uname' in str(args[0])
+            else ('', '', 0))
         manager.ssh.upload_file_sudo = lambda content, path, mode=None: uploads.append((path, mode))
         manager.ssh.run_sudo_command = lambda command, **kwargs: (
             commands.append(command), verdict if 'xray run -test' in command else ('', '', 0))[1]
