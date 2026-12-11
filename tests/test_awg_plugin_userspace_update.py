@@ -186,21 +186,25 @@ class VersionSourceTests(unittest.TestCase):
                 AwgPluginUpdater(ssh).installed_versions()[USERSPACE], US_BINARY,
             )
             self.assertTrue(ssh.find('amneziawg-go --version'))
-            self.assertFalse(
-                [c for c in ssh.commands if 'Config.Labels' in c],
-                'OCI label was queried even though the running binary answered',
-            )
+            # T010: binary и label собираются одним групповым вызовом, но
+            # симуляция старого порядка обязана оставить победу за binary.
+            self.assertEqual(
+                AwgPluginUpdater(ssh).installed_versions()[USERSPACE],
+                US_BINARY)
 
         with self.subTest('label used when the binary is silent'):
             ssh = FakeSSH(handler_for(exec_output='', label_output=GO_NEW))
             self.assertEqual(
                 AwgPluginUpdater(ssh).installed_versions()[USERSPACE], GO_NEW,
             )
+            # T010: в групповой команде binary-проба предшествует label-пробе;
+            # label используется только когда binary молчит (исход выше).
+            grouped = [c for c in ssh.commands
+                       if 'amneziawg-go --version' in c and 'Config.Labels' in c]
+            self.assertTrue(grouped)
             self.assertLess(
-                _index(ssh.commands, 'amneziawg-go --version'),
-                _index(ssh.commands, 'Config.Labels'),
-                'the label must only be asked after the binary stayed silent',
-            )
+                grouped[0].index('amneziawg-go --version'),
+                grouped[0].index('Config.Labels'))
 
         with self.subTest('image tag used when both are silent'):
             ssh = FakeSSH(handler_for(
@@ -247,12 +251,12 @@ class CleanupTests(unittest.TestCase):
         # Nothing destructive remains after the cleanup.  Re-reading the
         # installed version is allowed: it only runs read-only probes
         # (docker ps/inspect/exec and the Dockerfile head that detects the
-        # amneziawg-go containers).
+        # amneziawg-go containers), now batched into marked group commands.
         for command in ssh.commands[cleanup + 1:]:
             self.assertTrue(
                 command.startswith((
                     'docker ps', 'docker inspect', 'docker exec',
-                    'head -1 /opt/amnezia/',
+                    'head -1 /opt/amnezia/', 'p="@@AWGP_',
                 )),
                 'unexpected command after cleanup: %r' % command,
             )
