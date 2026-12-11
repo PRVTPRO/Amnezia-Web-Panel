@@ -13050,9 +13050,13 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
     except Exception:
         # The worker never ran, so its finally cannot release the op lock.
         logger.exception("Failed to start Docker IPv6 worker")
-        store.update(operation['id'], state='failed', reason='internal_error')
-        lock.release()
-        _aux_release(server_id, docker_token)
+        try:
+            store.update(operation['id'], state='failed', reason='internal_error')
+        except Exception:
+            logger.exception("Could not record the failed Docker IPv6 operation")
+        finally:
+            lock.release()
+            _aux_release(server_id, docker_token)
         return JSONResponse({'error': 'internal_error',
                              'code': 'internal_error'}, status_code=500)
     return JSONResponse({'op_id': operation['id'], 'state': 'running'},
