@@ -726,6 +726,14 @@ class TorrentPlugin:
         applied, errors = self._apply(server, wanted, guard_for)
         for proto, mode in applied.items():
             server['protocols'][proto]['torrent_guard'] = mode
+        if errors and not enabled:
+            # Claiming "off" while blocking rules may remain is the dangerous
+            # direction: keep the flag on and report the errors.
+            result = self.status(server)
+            result['errors'] = errors
+            result['changes'] = dict(applied)
+            result['partial'] = True
+            return result
         record['enabled'] = bool(enabled)
         if enabled:
             record['suspended_modes'] = {}
