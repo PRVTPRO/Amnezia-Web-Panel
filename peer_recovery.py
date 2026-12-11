@@ -419,7 +419,18 @@ class RecoveryStore:
         return None
 
     def commit(self, operation_id, actor, kind, intent, before, after):
-        """Called under DATA_LOCK + STATE_FILE_LOCK online, or PanelLease offline."""
+        """Atomically check before-hash, replace data and bump generation.
+
+        STATE_FILE_LOCK is taken here (RLock: callers that already hold
+        it online re-enter harmlessly; offline PanelLease callers get the
+        same exclusion against in-process writers). This makes the
+        check+replace+bump sequence atomic w.r.t. save_data even for
+        callers that only hold DATA_LOCK (review MEDIUM).
+        """
+        with STATE_FILE_LOCK:
+            return self._commit(operation_id, actor, kind, intent, before, after)
+
+    def _commit(self, operation_id, actor, kind, intent, before, after):
         replay = self.replay(operation_id, actor, kind, intent)
         if replay:
             return replay

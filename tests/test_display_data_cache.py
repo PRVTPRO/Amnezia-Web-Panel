@@ -529,6 +529,134 @@ class DisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.title(final), last_title['t'])
 
 
+    def test_commit_holds_state_file_lock_across_data_replace(self):
+        # Review MEDIUM: RecoveryStore.commit must hold STATE_FILE_LOCK
+        # across check+replace+bump itself, so a save_data writer cannot
+        # interleave between the before-hash check and the replacement
+        # when the caller did not take the lock.
+        self.prime_with_generation()
+        op_id = uuid.uuid4().hex
+        commit_doc = panel.load_data()
+        commit_doc['settings']['appearance']['title'] = 'CCCC'
+        before = Path(panel.DATA_FILE).read_bytes()
+        entered = threading.Event()
+        release = threading.Event()
+        original_atomic = peer_recovery.atomic_bytes
+
+        def pausing_atomic_bytes(path, raw):
+            if str(path) == str(panel.DATA_FILE) and not entered.is_set():
+                entered.set()
+                release.wait(timeout=10)
+            return original_atomic(path, raw)
+
+        commit_errors = []
+
+        def run_commit():
+            try:
+                panel.commit_finalize(
+                    panel.DATA_FILE, op_id, 'admin', 'test_kind',
+                    panel.recovery_digest({'title': 'CCCC'}),
+                    before, commit_doc)
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                commit_errors.append(exc)
+
+        writer_done = threading.Event()
+        writer_errors = []
+
+        def run_writer():
+            try:
+                doc = panel.load_data()
+                doc['settings']['appearance']['title'] = 'BBBB'
+                doc[peer_recovery.GENERATION] = op_id
+                panel.save_data(doc)
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                writer_errors.append(exc)
+            finally:
+                writer_done.set()
+
+        with mock.patch.object(peer_recovery, 'atomic_bytes', pausing_atomic_bytes):
+            commit_thread = threading.Thread(target=run_commit)
+            commit_thread.start()
+            self.assertTrue(entered.wait(timeout=10))
+            writer_thread = threading.Thread(target=run_writer)
+            writer_thread.start()
+            self.assertFalse(
+                writer_done.wait(timeout=1.0),
+                'save_data writer interleaved inside commit replace window')
+            release.set()
+            commit_thread.join(timeout=30)
+            writer_thread.join(timeout=30)
+        self.assertFalse(commit_thread.is_alive())
+        self.assertFalse(writer_thread.is_alive())
+        self.assertEqual(commit_errors, [])
+        self.assertEqual(writer_errors, [])
+        self.assertEqual(self.title(panel.load_data()), 'BBBB')
+        self.assertEqual(self.title(panel.load_display_data_cached()), 'BBBB')
+
+
+    def test_commit_holds_state_file_lock_across_data_replace(self):
+        # Review MEDIUM: RecoveryStore.commit must hold STATE_FILE_LOCK
+        # across the before-check, data replace and generation bump, so a
+        # concurrent save_data writer cannot interleave in that window.
+        self.prime_with_generation()
+        op_id = uuid.uuid4().hex
+        commit_doc = panel.load_data()
+        commit_doc['settings']['appearance']['title'] = 'CCCC'
+        before = Path(panel.DATA_FILE).read_bytes()
+        writer_doc = panel.load_data()
+        writer_doc['settings']['appearance']['title'] = 'BBBB'
+        writer_doc[peer_recovery.GENERATION] = op_id
+        entered = threading.Event()
+        release = threading.Event()
+        original_atomic_bytes = peer_recovery.atomic_bytes
+
+        def pausing_atomic_bytes(path, data):
+            if str(path) == str(panel.DATA_FILE) and not entered.is_set():
+                entered.set()
+                release.wait(timeout=10)
+            return original_atomic_bytes(path, data)
+
+        store = peer_recovery.RecoveryStore(panel.DATA_FILE)
+        commit_errors = []
+
+        def run_commit():
+            try:
+                result = store.commit(
+                    op_id, 'admin', 'test_kind',
+                    panel.recovery_digest({'title': 'CCCC'}), before, commit_doc)
+                self.assertEqual(result['status'], 'success')
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                commit_errors.append(exc)
+
+        writer_errors = []
+        writer_done = threading.Event()
+
+        def run_writer():
+            try:
+                panel.save_data(writer_doc)
+            except Exception as exc:  # noqa: BLE001
+                writer_errors.append(exc)
+            finally:
+                writer_done.set()
+
+        with mock.patch.object(peer_recovery, 'atomic_bytes', pausing_atomic_bytes):
+            commit_thread = threading.Thread(target=run_commit)
+            commit_thread.start()
+            self.assertTrue(entered.wait(timeout=5))
+            writer_thread = threading.Thread(target=run_writer)
+            writer_thread.start()
+            blocked = not writer_done.wait(timeout=1.0)
+            release.set()
+            commit_thread.join(timeout=10)
+            writer_thread.join(timeout=10)
+        self.assertTrue(
+            blocked,
+            'save_data completed while commit held no STATE_FILE_LOCK')
+        self.assertEqual(commit_errors, [])
+        self.assertEqual(writer_errors, [])
+        self.assertEqual(self.title(panel.load_data()), 'BBBB')
+
+
 if __name__ == '__main__':
     unittest.main()
 
