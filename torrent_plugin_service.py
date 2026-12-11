@@ -583,6 +583,10 @@ class TorrentPlugin:
         # только ttl_map/prune, где пустой mapping означал бы потерю журнала.
         if _state is None:
             _state = self._snapshot()
+        # Битый стор: prune глобально остановлен (ttl_map бросает, журнал не
+        # чистится — это правильно), но молчание в UI недопустимо: явный
+        # признак + degraded-состояние ниже.
+        prune_suspended = bool(self._load_error)
         record = self.record(server, _state=_state) or {}
         installed = bool(record.get('installed'))
         settings = merge_settings(record.get('settings') or {}, {})
@@ -616,8 +620,11 @@ class TorrentPlugin:
             state = 'unknown'
         else:
             state = 'off'
+        if prune_suspended:
+            state = 'degraded'
         return {
             'id': PLUGIN_ID,
+            'prune_suspended': prune_suspended,
             'installed': installed,
             'enabled': enabled,
             'supported': bool(protocols),

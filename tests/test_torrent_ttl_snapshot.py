@@ -92,6 +92,25 @@ class TtlSnapshotTests(unittest.TestCase):
         saved = torrent_events.load(self.plugin.events_file)
         self.assertIn('srv-a', saved['servers'])
 
+    def test_broken_store_status_signals_prune_suspended(self):
+        with open(self.plugin.state_file, 'w', encoding='utf-8') as fh:
+            fh.write('{broken json')
+        out = self.plugin.status(srv('srv-a'))
+        self.assertTrue(out['prune_suspended'])
+        self.assertEqual(out['state'], 'degraded')
+        self.assertFalse(out['installed'])
+
+    def test_healthy_status_prune_not_suspended(self):
+        self._write_state()
+        out = self.plugin.status(srv('srv-a'))
+        self.assertFalse(out['prune_suspended'])
+        self.assertEqual(out['state'], 'on')
+
+    def test_missing_store_status_not_suspended(self):
+        out = self.plugin.status(srv('srv-a'))
+        self.assertFalse(out['prune_suspended'])
+        self.assertEqual(out['state'], 'not_installed')
+
     def test_missing_store_is_empty_mapping_not_error(self):
         wrapper, calls = self._counting_load()
         with mock.patch.object(self.plugin, 'load', wrapper):
