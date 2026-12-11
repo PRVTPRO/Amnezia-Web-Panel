@@ -38,6 +38,10 @@ class ProxyPortOwnershipTests(unittest.TestCase):
                 ssh, panel._proxy_owned_containers('socks5__2')),
             {'1082', '8312'})
 
+    def test_foreign_protocol_keeps_the_conservative_default(self):
+        self.assertEqual(panel._proxy_owned_containers('xray'),
+                         {'amnezia-socks5proxy', 'amnezia-httpproxy'})
+
     def test_another_own_instance_port_is_busy(self):
         ssh = FakeSSH()
         used = {'tcp': {'1081': 'docker-proxy', '1082': 'docker-proxy'}}

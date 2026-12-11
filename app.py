@@ -10964,6 +10964,10 @@ def _proxy_owned_containers(protocol):
     instance being edited may be exempt from its own busy-port check.
     """
     protocol = protocol or 'socks5'
+    if protocol_base(protocol) != 'socks5':
+        # Only proxy instances own proxy containers; anything else keeps the
+        # conservative fleet-wide behaviour instead of matching a foreign set.
+        protocol = 'socks5'
     index = protocol_instance(protocol)
     return {protocol_container_name(protocol),
             'amnezia-httpproxy' if index <= 1 else f'amnezia-httpproxy-{index}'}
@@ -11159,7 +11163,7 @@ def api_proxy_install(request: Request, server_id: int, req: ProxyInstallRequest
                 check_ports.append(settings['port'])
             if settings['http_enabled']:
                 check_ports.append(settings['http_port'])
-            busy = _proxy_busy_ports(ssh, check_ports)
+            busy = _proxy_busy_ports(ssh, check_ports, 'socks5')
             if busy:
                 port, owner = busy[0]
                 return JSONResponse(
@@ -11240,7 +11244,7 @@ def api_proxy_settings(request: Request, server_id: int, req: ProxySettingsReque
         ssh = get_ssh(server)
         ssh.connect()
         try:
-            busy = _proxy_busy_ports(ssh, check_ports)
+            busy = _proxy_busy_ports(ssh, check_ports, 'socks5')
             if busy:
                 port, owner = busy[0]
                 return JSONResponse(
@@ -11289,7 +11293,13 @@ def api_proxy_port_check(request: Request, server_id: int, req: ProxyPortCheckRe
     try:
         ssh = get_ssh(data['servers'][server_id])
         ssh.connect()
-        busy = _proxy_busy_ports(ssh, [port], req.protocol)
+        scope = None
+        if req.protocol:
+            if protocol_base(req.protocol) != 'socks5':
+                return JSONResponse({'error': 'protocol is not a proxy protocol'},
+                                    status_code=400)
+            scope = req.protocol
+        busy = _proxy_busy_ports(ssh, [port], scope)
         holder = busy[0][1] if busy else ''
         return {'status': 'success', 'port': port, 'free': not holder,
                 'holder': holder, 'valid': True}
