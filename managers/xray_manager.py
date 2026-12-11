@@ -372,6 +372,34 @@ class XrayManager:
         out, _, _ = self.ssh.run_command("uname -m")
         return (out or '').strip()
 
+    def release_arch(self):
+        """(machine, archive suffix) for this node, or an explicit error.
+
+        One probe, one mapping: both the install and the update path use it,
+        so an unknown architecture can never fall back to the x86_64 asset.
+        """
+        machine = self.get_node_arch()
+        arch = XRAY_ARCH_ZIPS.get(machine)
+        if not arch:
+            raise RuntimeError(
+                'srv_xray_arch_unsupported: %r (supported: %s)'
+                % (machine or 'unknown', ', '.join(sorted(XRAY_ARCH_ZIPS))))
+        return machine, arch
+
+    def _release_arch(self):
+        """(machine, asset suffix) for this node, or an explicit refusal.
+
+        Every path that builds the Xray image goes through here, so an
+        unknown architecture can never silently get the x86_64 archive.
+        """
+        machine = self.get_node_arch()
+        arch = XRAY_ARCH_ZIPS.get(machine)
+        if not arch:
+            raise RuntimeError(
+                'srv_xray_arch_unsupported: %r (supported: %s)'
+                % (machine or 'unknown', ', '.join(sorted(XRAY_ARCH_ZIPS))))
+        return machine, arch
+
     def update_core(self, target_release, progress=None, ingress_ip=None):
         """Rebuild the image with ``target_release`` and recreate the container.
 
@@ -398,14 +426,7 @@ class XrayManager:
             return {'status': 'success', 'updated': False,
                     'version': current, 'log': [f"core is already {current}"]}
 
-        machine = self.get_node_arch()
-        arch = XRAY_ARCH_ZIPS.get(machine)
-        if not arch:
-            # Never default to an x86_64 asset: on an unknown machine that
-            # binary cannot run, and the container would be "installed".
-            raise RuntimeError(
-                'srv_xray_arch_unsupported: %r (supported: %s)'
-                % (machine or 'unknown', ', '.join(sorted(XRAY_ARCH_ZIPS))))
+        machine, arch = self._release_arch()
         report('arch', f"node architecture: {machine} (asset: {arch})")
 
         # Keep the running image until the new one is proven working.
@@ -615,7 +636,10 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         results.append("Building Docker image...")
         config_dir = self._config_dir()
         dockerfile_folder = f"/opt/amnezia/{self.container_name}"
-        dockerfile_content = self._dockerfile_content()
+        # The install path must refuse an unknown architecture exactly like
+        # the update path: the default archive is x86_64 and would "succeed".
+        _machine, arch = self._release_arch()
+        dockerfile_content = self._dockerfile_content(arch=arch)
         self.ssh.run_sudo_command(f"mkdir -p {dockerfile_folder}")
         self.ssh.upload_file_sudo(dockerfile_content, f"{dockerfile_folder}/Dockerfile")
         
