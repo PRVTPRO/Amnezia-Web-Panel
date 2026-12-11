@@ -48,6 +48,57 @@ class XrayUpdateWorkerTests(unittest.IsolatedAsyncioTestCase):
             get_ssh_error=RuntimeError('unreachable'))
         self.assertEqual(finished[0][0], 'failed')
 
+    async def test_success_disconnects_and_finishes(self):
+        ssh = mock.Mock()
+        manager = mock.Mock()
+        manager.update_core.return_value = {'status': 'success', 'version': 'v1'}
+        finished = []
+        with mock.patch.object(panel, 'load_data',
+                               return_value={'servers': [{'uid': 'u1'}]}), \
+                mock.patch.object(panel, 'op_log'), \
+                mock.patch.object(panel, 'op_finish',
+                                  side_effect=lambda operation, status, **kw:
+                                  finished.append((status, kw))), \
+                mock.patch.object(panel, 'get_ssh', return_value=ssh), \
+                mock.patch.object(panel, 'XrayManager', return_value=manager), \
+                mock.patch.object(panel, '_xray_latest_release', return_value='v1'), \
+                mock.patch.object(panel, '_invalidate_ip_status') as invalidate:
+            await panel._run_xray_update({'id': 'op1', 'server_uid': 'u1'},
+                                         0, 'xray', None)
+        self.assertEqual(finished[0][0], 'success')
+        ssh.disconnect.assert_called_once()
+        invalidate.assert_called_once_with('u1')
+
+    async def test_failed_cache_invalidation_does_not_fail_the_update(self):
+        ssh = mock.Mock()
+        manager = mock.Mock()
+        manager.update_core.return_value = {'status': 'success', 'version': 'v1'}
+        finished = []
+        with mock.patch.object(panel, 'load_data',
+                               return_value={'servers': [{'uid': 'u1'}]}), \
+                mock.patch.object(panel, 'op_log'), \
+                mock.patch.object(panel, 'op_finish',
+                                  side_effect=lambda operation, status, **kw:
+                                  finished.append((status, kw))), \
+                mock.patch.object(panel, 'get_ssh', return_value=ssh), \
+                mock.patch.object(panel, 'XrayManager', return_value=manager), \
+                mock.patch.object(panel, '_xray_latest_release', return_value='v1'), \
+                mock.patch.object(panel, '_invalidate_ip_status',
+                                  side_effect=RuntimeError('cache')):
+            await panel._run_xray_update({'id': 'op1', 'server_uid': 'u1'},
+                                         0, 'xray', None)
+        self.assertEqual(finished[0][0], 'success')
+
+    async def test_error_logging_failure_still_finishes_the_operation(self):
+        finished = []
+        with mock.patch.object(panel, 'load_data', return_value={'servers': []}), \
+                mock.patch.object(panel, 'op_log', side_effect=RuntimeError('log')), \
+                mock.patch.object(panel, 'op_finish',
+                                  side_effect=lambda operation, status, **kw:
+                                  finished.append((status, kw))):
+            await panel._run_xray_update({'id': 'op1'}, 0, 'xray', None)
+        self.assertEqual(finished[0][0], 'failed')
+
 
 if __name__ == '__main__':
     unittest.main()

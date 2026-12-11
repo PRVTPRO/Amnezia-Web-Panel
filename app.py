@@ -12635,11 +12635,21 @@ async def _run_xray_update(op, server_id, protocol, target):
         if result.get('status') != 'success':
             raise RuntimeError(result.get('message') or 'update failed')
         op_log(op, 'done', f"Xray-core is now {result.get('version')}")
+        # Cache invalidation is not part of the update outcome: it must not
+        # turn a successful update into a failed operation.
+        try:
+            _invalidate_ip_status(server.get('uid'))
+        except Exception:
+            logger.warning("could not invalidate the IP status cache", exc_info=True)
         op_finish(op, 'success', result=result)
-        _invalidate_ip_status(server.get('uid'))
     except Exception as e:
         logger.warning("Xray core update failed: %s", e, exc_info=True)
-        op_log(op, 'error', str(e))
+        # Logging must never prevent the terminal state.
+        try:
+            op_log(op, 'error', str(e))
+        except Exception:
+            logger.warning("could not append the error to the operation log",
+                           exc_info=True)
         op_finish(op, 'failed', error={'code': 'update_failed', 'message': str(e)})
     finally:
         if ssh is not None:
