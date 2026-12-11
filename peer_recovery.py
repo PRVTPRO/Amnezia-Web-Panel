@@ -24,6 +24,81 @@ GENERATION = '_recovery_generation'
 DISASTER_HOLD = '_disaster_recovery_hold'
 MAX_BACKUP_BYTES = 32 * 1024 * 1024
 
+# --- T016 display cache registry (opt-in display reads only) ---
+# Keyed by (absolute path, generation, mtime_ns, size). The generation is a
+# per-path in-process counter bumped by every in-process writer after its
+# atomic replace; it is NOT the on-disk _recovery_generation marker above.
+# All registry/cache access is serialized by STATE_FILE_LOCK. Cached reads
+# are forbidden for security/decision paths: mtime+size cannot prove
+# immutability against same-tick or utime-restored external writes.
+_DISPLAY_GENERATIONS = {}
+_DISPLAY_CACHE = {}
+
+
+def _display_key(path):
+    return os.path.abspath(str(path))
+
+
+def display_generation(path):
+    """Current in-process display generation for one absolute data path."""
+    with STATE_FILE_LOCK:
+        return _DISPLAY_GENERATIONS.get(_display_key(path), 0)
+
+
+def bump_display_generation(path):
+    """Invalidate the display cache for one path after a successful write.
+
+    Called by save_data() right after atomic_json and centrally by
+    RecoveryStore.commit() right after the data replacement, before the
+    audit write. Returns the new generation for that path.
+    """
+    key = _display_key(path)
+    with STATE_FILE_LOCK:
+        generation = _DISPLAY_GENERATIONS.get(key, 0) + 1
+        _DISPLAY_GENERATIONS[key] = generation
+        _DISPLAY_CACHE.pop(key, None)
+        return generation
+
+
+def display_cache_get(path):
+    """Deepcopy of the cached document, or None on any miss.
+
+    A miss covers: no entry, generation mismatch, stat failure, or an
+    mtime_ns/size mismatch. Callers must then do a fresh read; a read
+    error is never masked by a stale entry.
+    """
+    key = _display_key(path)
+    with STATE_FILE_LOCK:
+        entry = _DISPLAY_CACHE.get(key)
+        if entry is None:
+            return None
+        generation, mtime_ns, size, document = entry
+        if generation != _DISPLAY_GENERATIONS.get(key, 0):
+            return None
+        try:
+            st = os.stat(key)
+        except OSError:
+            return None
+        if st.st_mtime_ns != mtime_ns or st.st_size != size:
+            return None
+        return copy.deepcopy(document)
+
+
+def display_cache_put(path, document, mtime_ns, size):
+    """Store a deepcopy under the current generation if the file still
+    carries exactly the caller's stat. Returns True when stored."""
+    key = _display_key(path)
+    with STATE_FILE_LOCK:
+        try:
+            st = os.stat(key)
+        except OSError:
+            return False
+        if st.st_mtime_ns != mtime_ns or st.st_size != size:
+            return False
+        generation = _DISPLAY_GENERATIONS.get(key, 0)
+        _DISPLAY_CACHE[key] = (generation, mtime_ns, size, copy.deepcopy(document))
+        return True
+
 
 class RecoveryError(RuntimeError):
     pass
@@ -364,6 +439,10 @@ class RecoveryStore:
         if not hashlib.sha256(current).digest() == hashlib.sha256(before).digest():
             raise RecoveryError('recovery_state_changed')
         atomic_bytes(self.data_file, output)
+        # T016 central invalidation: bump right after the data replacement,
+        # before the audit write, so no display cache can serve the
+        # pre-commit document after the new one is durable.
+        bump_display_generation(self.data_file)
         record['phase'] = 'committed'
         record['audit'].append({'event': 'committed', 'at': int(time.time())})
         atomic_json(path, record)  # Failure is NOT success; retry recovers by hash.

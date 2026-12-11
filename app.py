@@ -756,7 +756,8 @@ import peer_lifecycle_lock
 from peer_accounting import guard_user_deletions, ownership_rows
 from peer_recovery import (RecoveryStore, RecoveryError, PanelLease, STATE_FILE_LOCK,
                            GENERATION, digest as recovery_digest, orphan_scope, validate_backup,
-                           migrate_recovery_snapshots)
+                           migrate_recovery_snapshots, bump_display_generation,
+                           display_cache_get, display_cache_put)
 from peer_recovery import verify_awg_peer_absent, check_create_journal, require_repair_target, DISASTER_HOLD
 from peer_finalization import (
     FinalizationError,
@@ -997,7 +998,8 @@ def load_data():
 
 def save_data(data):
     # Keep this writer self-contained for isolated handler/AST tests as well.
-    from peer_recovery import STATE_FILE_LOCK, GENERATION, RecoveryError, atomic_json
+    from peer_recovery import (STATE_FILE_LOCK, GENERATION, RecoveryError, atomic_json,
+                               bump_display_generation)
     with STATE_FILE_LOCK:
         if os.path.exists(DATA_FILE):
             with open(DATA_FILE, 'r', encoding='utf-8') as source:
@@ -1010,6 +1012,9 @@ def save_data(data):
         from credential_store import CredentialStore, default_key_path
         CredentialStore(default_key_path(DATA_FILE)).seal_document(data)
         atomic_json(DATA_FILE, data)
+        # T016: invalidate display cache after the successful replace,
+        # still inside STATE_FILE_LOCK (before returning to callers).
+        bump_display_generation(DATA_FILE)
 
 
 async def save_data_async(data):
@@ -3858,6 +3863,40 @@ def public_servers(servers):
     return out
 
 
+def load_display_data_cached():
+    """Opt-in display-only read (T016): generation+mtime cached load_data.
+
+    ONLY for approved display consumers (currently the /users snapshot in
+    users_display_snapshot_middleware). load_data() keeps its semantics
+    for every other caller: auth, ownership, decision and commit paths
+    must never use this cache (design §5). Read errors propagate and are
+    never masked by a stale entry; a missing file returns load_data()'s
+    defaults and is never cached.
+
+    Guarantee boundary: (mtime_ns, size) equality only proves the
+    OBSERVABLE metadata did not change. A same-tick, same-size external
+    rewrite (e.g. with mtime restored via utime) is undetectable here;
+    in-process writers are covered by the generation bump instead.
+    """
+    path = os.path.abspath(DATA_FILE)
+    cached = display_cache_get(path)
+    if cached is not None:
+        return cached
+    try:
+        before = os.stat(path)
+    except OSError:
+        return load_data()
+    data = load_data()
+    try:
+        after = os.stat(path)
+    except OSError:
+        return data
+    if (after.st_mtime_ns, after.st_size) != (before.st_mtime_ns, before.st_size):
+        return data
+    display_cache_put(path, data, after.st_mtime_ns, after.st_size)
+    return data
+
+
 def _request_display_data(request):
     """T015 pilot: the one display snapshot of this request, if attached.
 
@@ -5749,7 +5788,8 @@ async def users_display_snapshot_middleware(request, call_next):
     if request.method != 'GET' or request.url.path != '/users':
         return await call_next(request)
     try:
-        request.state.display_data_snapshot = load_data()
+        # The single approved T016 consumer: display-only /users snapshot.
+        request.state.display_data_snapshot = load_display_data_cached()
     except Exception:
         # Fall back to the pre-pilot behaviour: handler/auth loads surface
         # the same error they would have raised without the snapshot.
