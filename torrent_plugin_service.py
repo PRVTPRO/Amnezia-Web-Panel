@@ -718,9 +718,14 @@ class TorrentPlugin:
                 or (settings['default_mode'] if proto in allowed else 'off'))
                 for proto in protocols}
         else:
-            suspended = {proto: self.mode_of(server, proto)
-                         for proto in protocols
-                         if self.mode_of(server, proto) != 'off'}
+            # Merge with what an earlier partial disable saved: a retry only
+            # sees the instances that are still on, and replacing the dict
+            # would lose the modes of the ones already turned off (they would
+            # come back as 'on' on the next enable instead of count/on).
+            suspended = dict(record.get('suspended_modes') or {})
+            suspended.update({proto: self.mode_of(server, proto)
+                              for proto in protocols
+                              if self.mode_of(server, proto) != 'off'})
             record['suspended_modes'] = suspended
             wanted = {proto: 'off' for proto in protocols}
         applied, errors = self._apply(server, wanted, guard_for)

@@ -63,5 +63,36 @@ class SetEnabledCommitTests(unittest.TestCase):
         service._save_record.assert_called_once()
 
 
+class SuspendedModesRetryTests(unittest.TestCase):
+    """A retry after a partial disable must not lose earlier suspended modes.
+
+    First disable: awg turns off (mode was count), awg2 fails -> both saved.
+    Second, successful disable only sees awg2 still on; replacing the dict
+    would forget awg=count and a later enable would bring awg back as 'on'.
+    """
+
+    def test_retry_keeps_modes_suspended_by_the_earlier_attempt(self):
+        record = {'installed': True, 'enabled': True,
+                  'suspended_modes': {'awg': 'count', 'awg2': 'on'}}
+        modes = {'awg': 'off', 'awg2': 'on'}
+        service = TorrentPlugin.__new__(TorrentPlugin)
+        service.record = lambda server: record
+        service.settings = lambda server: {
+            'include_wireguard': True, 'default_mode': 'on',
+            'clear_marks_on_disable': False}
+        service.capable = lambda server, include=False: ['awg', 'awg2']
+        service.mode_of = lambda server, proto: modes.get(proto, 'off')
+        service._apply = lambda server, wanted, guard: (
+            {proto: 'off' for proto in wanted}, [])
+        service.status = lambda server: {'status': 'ok'}
+        service._save_record = mock.Mock()
+        server = {'protocols': {'awg': {}, 'awg2': {}}}
+
+        service.set_enabled(server, None, False)
+
+        self.assertFalse(record['enabled'])
+        self.assertEqual(record['suspended_modes'], {'awg': 'count', 'awg2': 'on'})
+
+
 if __name__ == '__main__':
     unittest.main()
