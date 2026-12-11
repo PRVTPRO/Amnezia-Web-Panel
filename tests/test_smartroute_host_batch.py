@@ -1,0 +1,176 @@
+"""T009: host_status — один SSH-вызов, секции с маркерами, усечение = unknown."""
+import json
+import re
+import shlex
+import subprocess
+import unittest
+from datetime import datetime, timezone
+
+from managers.smartroute_manager import SmartRouteManager
+
+STATUS_JSON = ('{"prefixes_v4": 8000, "prefixes_v6": 300, '
+               '"base_prefixes_v4": 8000, "updated_at": "2026-10-14T10:00:00", '
+               '"error": null}')
+SOURCE_JSON = json.dumps({
+    'version': 1, 'fetched_at': '2026-11-29T23:00:00Z',
+    'sources': {'a': {'status': 'ok'}, 'b': {'status': 'lkg'},
+                'c': {'status': 'error'}}})
+
+
+class BatchSSH:
+    """Фейк хоста: на compound-команду отвечает размеченными секциями."""
+
+    def __init__(self):
+        self.calls = []
+        self.uploads = []
+        self.sections = {
+            'STATUS': (STATUS_JSON, 0),
+            'NEXT': ('2026-10-14 11:00:00', 0),
+            'INSTANCES': ('amnezia-awg3\namnezia-awg2', 0),
+            'STAMP': ('1760000000\n1760003600', 0),
+            'COUNTS': ('8000\n7000\n12\n100', 0),
+            'SOURCE': (SOURCE_JSON, 0),
+            'INSTALLED': ('yes', 0),
+        }
+        self.omit = set()
+
+    def _reply(self, cmd):
+        match = re.search(r'p="(@@[^"]+@@)"', cmd)
+        if not match:
+            return '', '', 0
+        marker = match.group(1)
+        out = []
+        for name, (text, rc) in self.sections.items():
+            if name in self.omit:
+                continue
+            if text:
+                out.append(text)
+            out.append(f'{marker}!{name} {rc}')
+        return '\n'.join(out) + '\n', '', 0
+
+    def run_sudo_command(self, cmd, timeout=60):
+        self.calls.append(('sudo', cmd))
+        return self._reply(cmd)
+
+    def run_command(self, cmd, timeout=60):
+        self.calls.append(('run', cmd))
+        return self._reply(cmd)
+
+    def upload_file(self, content, path):
+        self.uploads.append((path, content))
+
+
+class HostStatusBatchTests(unittest.TestCase):
+    def test_one_ssh_call_and_golden_response(self):
+        ssh = BatchSSH()
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(len(ssh.calls), 1, ssh.calls)
+        self.assertEqual(ssh.uploads, [])
+        self.assertEqual(status['prefixes_v4'], 8000)
+        self.assertEqual(status['base_prefixes_v4'], 8000)
+        self.assertEqual(status['merged_v4'], 7000)
+        self.assertEqual(status['forced_exit_v4'], 12)
+        self.assertEqual(status['asn_prefixes_v4'], 100)
+        self.assertFalse(status['counts_error'])
+        self.assertTrue(status['base_ready'])
+        self.assertEqual(status['next_run'], '2026-10-14 11:00:00')
+        self.assertEqual(status['next_update'], status['next_run'])
+        self.assertEqual(status['instances'], ['amnezia-awg2', 'amnezia-awg3'])
+        self.assertTrue(status['installed'])
+        self.assertEqual(status['timer_age_sec'], 3600)
+        self.assertEqual(status['last_trigger'], datetime.fromtimestamp(
+            1760000000, timezone.utc).isoformat(timespec='seconds'))
+        self.assertTrue(status['timer_armed'])
+        self.assertFalse(status['timer_stale'])
+        self.assertEqual(status['aggregator'], {
+            'available': True, 'version': 1,
+            'fetched_at': '2026-11-29T23:00:00Z', 'sources': 3,
+            'ok': 1, 'lkg': 1, 'failed': 1})
+        self.assertEqual(status['degraded_reasons'], [
+            '1 source(s) served from LKG', '1 source(s) have no data'])
+        self.assertEqual(status['status']['degraded_reasons'],
+                         status['degraded_reasons'])
+
+    def test_sent_command_is_valid_bash(self):
+        ssh = BatchSSH()
+        SmartRouteManager(ssh).host_status()
+        cmd = ssh.calls[0][1]
+        parts = shlex.split(cmd)
+        self.assertEqual(parts[:2], ['bash', '-c'], cmd)
+        proc = subprocess.run(['bash', '-n'], input=parts[2], text=True,
+                              capture_output=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_missing_counts_section_is_unknown_not_zero(self):
+        ssh = BatchSSH()
+        ssh.omit = {'COUNTS'}
+        status = SmartRouteManager(ssh).host_status()
+        self.assertIsNone(status['base_prefixes_v4'])
+        self.assertIsNone(status['merged_v4'])
+        self.assertIsNone(status['forced_exit_v4'])
+        self.assertIsNone(status['asn_prefixes_v4'])
+        self.assertTrue(status['counts_error'])
+        self.assertIn('prefix list counts are unavailable',
+                      status['degraded_reasons'])
+
+    def test_real_zero_counts_are_zero_not_error(self):
+        ssh = BatchSSH()
+        ssh.sections['COUNTS'] = ('0\n0\n0\n0', 0)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(status['base_prefixes_v4'], 0)
+        self.assertFalse(status['counts_error'])
+        self.assertFalse(status['base_ready'])
+        self.assertIn('base RU list is not ready', status['degraded_reasons'])
+        self.assertNotIn('prefix list counts are unavailable',
+                         status['degraded_reasons'])
+
+    def test_missing_source_section_is_unavailable_with_degraded(self):
+        ssh = BatchSSH()
+        ssh.omit = {'SOURCE'}
+        status = SmartRouteManager(ssh).host_status()
+        self.assertFalse(status['aggregator']['available'])
+        self.assertIn('unavailable', status['aggregator'].get('error', ''))
+        self.assertTrue(any('source status' in r
+                            for r in status['degraded_reasons']))
+
+    def test_invalid_status_json_in_present_section(self):
+        ssh = BatchSSH()
+        ssh.sections['STATUS'] = ('not-json', 0)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(status['error'], 'status file is not valid JSON')
+        self.assertIn('status file is not valid JSON',
+                      status['degraded_reasons'])
+
+    def test_no_terminators_at_all_means_everything_unknown(self):
+        ssh = BatchSSH()
+        ssh.omit = set(ssh.sections)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertIsNone(status['base_prefixes_v4'])
+        self.assertTrue(status['counts_error'])
+        self.assertIsNone(status['instances'])
+        self.assertFalse(status['installed'])
+        self.assertIsNone(status['timer_age_sec'])
+        self.assertEqual(status['last_trigger'], '')
+        self.assertFalse(status['aggregator']['available'])
+        self.assertTrue(status['degraded_reasons'])
+
+    def test_ts_zero_means_never_fired_not_unknown(self):
+        ssh = BatchSSH()
+        ssh.sections['STAMP'] = ('0\n1760003600', 0)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(status['last_trigger'], '')
+        self.assertIsNone(status['timer_age_sec'])
+        self.assertFalse(any('timer stamp' in r
+                             for r in status['degraded_reasons']))
+
+    def test_stamp_without_host_clock_age_unknown_no_panel_clock(self):
+        ssh = BatchSSH()
+        ssh.sections['STAMP'] = ('1760000000', 0)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertIsNone(status['timer_age_sec'])
+        self.assertEqual(status['last_trigger'], datetime.fromtimestamp(
+            1760000000, timezone.utc).isoformat(timespec='seconds'))
+
+
+if __name__ == '__main__':
+    unittest.main()

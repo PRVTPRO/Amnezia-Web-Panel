@@ -21,6 +21,7 @@ import json
 import re
 import shlex
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -2904,6 +2905,52 @@ def render_container_script(template, *, config_path, subnet_default,
             .replace('__EXIT_IF__', SMARTR_EXIT_IF))
 
 
+def build_host_status_script(marker):
+    """Одна compound-команда host_status: 7 проб, терминатор и rc на секцию.
+
+    Секция — вывод пробы до строки ``<marker>!ИМЯ rc``. Усечённый вывод не
+    создаёт секцию: отсутствующая секция — unknown, а не пустой успех.
+    """
+    stamp_probe = (
+        'TS=$(stat -c %Y /var/lib/systemd/timers/stamp-smartroute.timer '
+        '2>/dev/null || true); '
+        'if [ -z "$TS" ]; then '
+        'RAW=$(systemctl show smartroute.timer -p LastTriggerUSec --value 2>/dev/null); '
+        'SET=${RAW#* }; SET=${SET% *}; '
+        'case "$SET" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*) '
+        'TS=$(date -d "$SET" +%s 2>/dev/null || true) ;; esac; fi; '
+        'echo "${TS:-0}"; date +%s')
+    return (
+        f'p="{marker}"; '
+        f'cat {SMARTR_STATUS} 2>/dev/null; echo "$p!STATUS $?"; '
+        "systemctl list-timers smartroute.timer --no-legend 2>/dev/null | "
+        "awk '{print $2, $3}'; echo \"$p!NEXT $?\"; "
+        f'ls {SMARTR_INSTANCES} 2>/dev/null; echo "$p!INSTANCES $?"; '
+        f'{stamp_probe}; echo "$p!STAMP $?"; '
+        f'for f in {SMARTR_V4} {SMARTR_MERGED} {SMARTR_FORCED} {SMARTR_ASN}; do '
+        'if [ -r "$f" ]; then wc -l < "$f" || echo ERROR; else echo ERROR; fi; '
+        'done; echo "$p!COUNTS $?"; '
+        f'cat {SMARTR_SOURCE_STATUS} 2>/dev/null; echo "$p!SOURCE $?"; '
+        f'test -f {SMARTR_BIN} && echo yes; echo "$p!INSTALLED $?"')
+
+
+def _parse_marked_sections(out, marker):
+    """Разбор размеченного вывода; секция без терминатора не появляется."""
+    sections, codes, buffer = {}, {}, []
+    for line in (out or '').splitlines():
+        if line.startswith(marker + '!'):
+            name, _, raw_code = line[len(marker) + 1:].partition(' ')
+            name = name.strip()
+            if name:
+                sections[name] = '\n'.join(buffer)
+                codes[name] = (int(raw_code)
+                               if raw_code.strip().lstrip('-').isdigit() else 1)
+            buffer = []
+        elif not line.startswith(marker):
+            buffer.append(line)
+    return sections, codes
+
+
 # ======================== Manager (SSH-bound) ========================
 
 class SmartRouteError(RuntimeError):
@@ -3059,28 +3106,47 @@ class SmartRouteManager:
         return code == 0 and out.strip() == 'yes'
 
     def host_status(self):
-        """status.json + timer state + markers. All reads are best-effort."""
-        out, _, code = self.ssh.run_sudo_command(f'cat {SMARTR_STATUS} 2>/dev/null')
-        status = {}
-        if code == 0 and out.strip():
+        """status.json + timer state + markers. All reads are best-effort.
+
+        Все семь проб идут ОДНИМ compound-вызовом через privilege dispatch
+        (``run_sudo_command`` + ``bash -c``): ``_run_script`` здесь не годится
+        (upload+run+delete = три SSH-действия). Секции отделены терминаторами
+        с per-call nonce; отсутствующая секция — unknown + degraded-причина,
+        а не выдуманный ноль.
+        """
+        marker = '@@SMARTR_' + uuid.uuid4().hex + '@@'
+        script = build_host_status_script(marker)
+        out, _err, _code = self.ssh.run_sudo_command(
+            f'bash -c {shlex.quote(script)}', timeout=60)
+        sections, codes = _parse_marked_sections(out, marker)
+        section_degraded = []
+        if 'STATUS' not in sections:
+            status = {'error': 'status file is unavailable'}
+        elif codes.get('STATUS') == 0 and sections['STATUS'].strip():
             try:
-                status = json.loads(out)
+                status = json.loads(sections['STATUS'])
             except ValueError:
                 status = {'error': 'status file is not valid JSON'}
             if not isinstance(status, dict):
                 status = {'error': 'status file is not a JSON object'}
-        out, _, code = self.ssh.run_command(
-            'systemctl list-timers smartroute.timer --no-legend 2>/dev/null | awk \'{print $2, $3}\'')
+        else:
+            status = {}
         next_run = ''
-        if code == 0 and out.strip():
+        if 'NEXT' in sections and codes.get('NEXT') == 0 \
+                and sections['NEXT'].strip():
             # `list-timers` prints WEEKDAY DATE TIME; awk keeps DATE TIME, and
             # the regex rejects anything that is not that exact shape (e.g. an
             # "n/a" placeholder) so the UI never shows a bare weekday.
-            candidate = out.strip().splitlines()[0].strip()
+            candidate = sections['NEXT'].strip().splitlines()[0].strip()
             if re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}', candidate):
                 next_run = candidate
-        out, _, code = self.ssh.run_command(f'ls {SMARTR_INSTANCES} 2>/dev/null')
-        instances = sorted(out.split()) if code == 0 and out.strip() else []
+        if 'INSTANCES' not in sections:
+            instances = None
+            section_degraded.append('smartroute instance markers are unavailable')
+        elif codes.get('INSTANCES') == 0 and sections['INSTANCES'].strip():
+            instances = sorted(sections['INSTANCES'].split())
+        else:
+            instances = []
         # Timer health. An "active" timer with no next elapse (host-a 2026-11-19)
         # or a last trigger hours old means nothing re-applies the list while
         # the card still shows green. The age is computed here so the UI never
@@ -3092,29 +3158,28 @@ class SmartRouteManager:
         # which is exactly the "last run" the UI needs; the parsed property is
         # only a fallback. Both numbers come from the host in one command, so a
         # skewed panel clock cannot invent a stale timer.
-        out, _, code = self.ssh.run_command(
-            'TS=$(stat -c %Y /var/lib/systemd/timers/stamp-smartroute.timer '
-            '2>/dev/null || true); '
-            'if [ -z "$TS" ]; then '
-            'RAW=$(systemctl show smartroute.timer -p LastTriggerUSec --value 2>/dev/null); '
-            'SET=${RAW#* }; SET=${SET% *}; '
-            'case "$SET" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*) '
-            'TS=$(date -d "$SET" +%s 2>/dev/null || true) ;; esac; fi; '
-            'echo "${TS:-0}"; date +%s')
+        # Секция STAMP несёт две строки: TS таймера и часы хоста. TS=0 при
+        # успешной пробе — «таймер не срабатывал»; отсутствующая строка TS —
+        # unknown, часы панели как замену не подставляем.
         last_trigger_ts = None
         host_now = None
-        if code == 0:
-            parts = [p.strip() for p in (out or '').splitlines() if p.strip()]
+        if 'STAMP' not in sections:
+            section_degraded.append('timer stamp is unavailable')
+        else:
+            parts = [p.strip() for p in sections['STAMP'].splitlines()
+                     if p.strip()]
             timestamps = []
             for part in parts:
                 try:
                     timestamps.append(int(part))
                 except ValueError:
                     timestamps.append(None)
-            if len(timestamps) >= 2:
-                last_trigger_ts, host_now = timestamps[0], timestamps[1]
-            elif timestamps:
+            if timestamps and timestamps[0] is not None:
                 last_trigger_ts = timestamps[0]
+            else:
+                section_degraded.append('timer stamp is unavailable')
+            if len(timestamps) >= 2:
+                host_now = timestamps[1]
         # 0 means "never triggered" (no stamp file and no property value): a
         # fresh install must not be painted as hours-old.
         if not last_trigger_ts:
@@ -3122,30 +3187,32 @@ class SmartRouteManager:
         timer_age_sec = None
         last_trigger = ''
         if last_trigger_ts:
-            # Age is measured against the host clock: a skewed panel must not
-            # invent a multi-hour delay out of a few minutes of drift.
-            reference = host_now or int(time.time())
-            timer_age_sec = max(0, reference - last_trigger_ts)
             last_trigger = datetime.fromtimestamp(
                 last_trigger_ts, timezone.utc).isoformat(timespec='seconds')
+            if host_now is not None:
+                # Age is measured against the host clock: a skewed panel must
+                # not invent a multi-hour delay out of a few minutes of drift.
+                timer_age_sec = max(0, host_now - last_trigger_ts)
         timer_armed = bool(next_run)
         timer_stale = bool(
             not timer_armed
             or (timer_age_sec is not None and timer_age_sec > SMARTR_TIMER_STALE_SEC))
         # Фактические файлы важнее status.json: панель могла только что
         # пересобрать merged/forced через --build-only.
-        out, _, code = self.ssh.run_sudo_command(
-            f'for f in {SMARTR_V4} {SMARTR_MERGED} {SMARTR_FORCED} {SMARTR_ASN}; do '
-            'if [ -r "$f" ]; then wc -l < "$f" || echo ERROR; else echo ERROR; fi; done')
-        raw_counts = (out or '').splitlines()
-        counts = []
-        for index in range(4):
-            value = raw_counts[index].strip() if index < len(raw_counts) else ''
-            try:
-                counts.append(int(value))
-            except ValueError:
-                counts.append(None)
-        counts_error = code != 0 or len(raw_counts) != 4 or any(n is None for n in counts)
+        if 'COUNTS' not in sections:
+            counts = [None, None, None, None]
+            counts_error = True
+        else:
+            raw_counts = sections['COUNTS'].splitlines()
+            counts = []
+            for index in range(4):
+                value = raw_counts[index].strip() if index < len(raw_counts) else ''
+                try:
+                    counts.append(int(value))
+                except ValueError:
+                    counts.append(None)
+            counts_error = (codes.get('COUNTS') != 0 or len(raw_counts) != 4
+                            or any(n is None for n in counts))
         base_count, merged_count, forced_count, asn_count = counts
         status['base_prefixes_v4'] = base_count
         status['merged_v4'] = merged_count
@@ -3156,11 +3223,14 @@ class SmartRouteManager:
         # Ночной агрегатор: provenance всех источников и warnings. Битый файл
         # не должен ронять status — он сам становится degraded-причиной.
         aggregator = {'available': False}
-        out, _, code = self.ssh.run_sudo_command(
-            f'cat {SMARTR_SOURCE_STATUS} 2>/dev/null')
-        if code == 0 and (out or '').strip():
+        if 'SOURCE' not in sections:
+            # Прерванное чтение нельзя выдавать за здоровый available=False.
+            aggregator = {'available': False,
+                          'error': 'source status is unavailable'}
+            section_degraded.append('source status is unavailable')
+        elif codes.get('SOURCE') == 0 and sections['SOURCE'].strip():
             try:
-                doc = json.loads(out)
+                doc = json.loads(sections['SOURCE'])
             except ValueError:
                 doc = None
             if isinstance(doc, dict) and isinstance(doc.get('sources'), dict):
@@ -3193,14 +3263,20 @@ class SmartRouteManager:
             degraded.append('prefix list counts are unavailable')
         elif not status['base_ready']:
             degraded.append('base RU list is not ready')
+        degraded.extend(section_degraded)
         if aggregator.get('lkg'):
             degraded.append(f"{aggregator['lkg']} source(s) served from LKG")
         if aggregator.get('failed'):
             degraded.append(f"{aggregator['failed']} source(s) have no data")
+        if 'INSTALLED' not in sections:
+            installed = False
+            degraded.append('smartroute installation state is unavailable')
+        else:
+            installed = 'yes' in sections['INSTALLED'].split()
         status['degraded_reasons'] = degraded
         return {
             **status,
-            'installed': self.is_installed(),
+            'installed': installed,
             'status': status,
             'next_run': next_run,
             'next_update': next_run,
