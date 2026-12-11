@@ -3858,8 +3858,19 @@ def public_servers(servers):
     return out
 
 
+def _request_display_data(request):
+    """T015 pilot: the one display snapshot of this request, if attached.
+
+    Decision/auth/commit paths must NOT use this: they keep calling
+    load_data() fresh under their locks. Falls back to a fresh load when
+    no snapshot is attached (non-pilot routes, direct handler calls).
+    """
+    snapshot = getattr(getattr(request, 'state', None), 'display_data_snapshot', None)
+    return snapshot if isinstance(snapshot, dict) else load_data()
+
+
 def tpl(request, template, **kwargs):
-    data = load_data()
+    data = _request_display_data(request)
     if 'servers' in kwargs:
         # Some templates serialize this list into browser-side JavaScript.
         kwargs['servers'] = [{k: v for k, v in server.items() if k != 'worker'}
@@ -3868,7 +3879,6 @@ def tpl(request, template, **kwargs):
     ctx = {
         'request': request,
         'static_v': static_version(),
-        'current_user': get_current_user(request),
         'protocol_display_name': protocol_display_name,
         'server_protocol_names': server_protocol_names,
         'server_protocol_labels': [server_protocol_names(s) for s in kwargs.get('servers', [])],
@@ -3897,6 +3907,11 @@ def tpl(request, template, **kwargs):
             and (data.get('settings', {}).get('telegram') or {}).get('token')
         ),
     }
+    # A caller that already resolved the actor fresh in this request may
+    # hand it over via kwargs; tpl then spends no second auth read. The
+    # actor is never cached across requests by this path.
+    if 'current_user' not in kwargs:
+        ctx['current_user'] = get_current_user(request)
     ctx.update(kwargs)
     return templates.TemplateResponse(template, ctx)
 
@@ -5723,6 +5738,35 @@ async def worker_page(request: Request, server_id: int):
                worker_port=(server.get('worker') or {}).get('port', worker_client.DEFAULT_PORT))
 
 
+@app.middleware("http")
+async def users_display_snapshot_middleware(request, call_next):
+    """T015 pilot: attach ONE display snapshot for GET /users only.
+
+    The snapshot lives on request.state, is never shared across requests,
+    and is destroyed when the response finishes. Auth, ownership and
+    commit paths ignore it and keep reading fresh state (design §2/§6).
+    """
+    if request.method != 'GET' or request.url.path != '/users':
+        return await call_next(request)
+    try:
+        request.state.display_data_snapshot = load_data()
+    except Exception:
+        # Fall back to the pre-pilot behaviour: handler/auth loads surface
+        # the same error they would have raised without the snapshot.
+        return await call_next(request)
+    try:
+        return await call_next(request)
+    finally:
+        state = getattr(request, 'state', None)
+        if state is not None:
+            try:
+                del state.display_data_snapshot
+            except Exception:
+                backing = getattr(state, '_state', None)
+                if isinstance(backing, dict):
+                    backing.pop('display_data_snapshot', None)
+
+
 @app.get('/users', response_class=HTMLResponse, tags=["System Templates"])
 def users_page(request: Request):
     user = get_current_user(request)
@@ -5730,8 +5774,9 @@ def users_page(request: Request):
         return RedirectResponse(url='/login', status_code=302)
     if user['role'] not in ('admin', 'support'):
         return RedirectResponse(url='/my', status_code=302)
-    data = load_data()
-    users_list = data.get('users', [])
+    data = _request_display_data(request)
+    # Enrich copies only: this snapshot may be shared with tpl() below.
+    users_list = [dict(u) for u in data.get('users', [])]
     # Count connections per user
     conns = data.get('user_connections', [])
     for u in users_list:
@@ -5739,8 +5784,10 @@ def users_page(request: Request):
     servers = data['servers']
     # Полный `servers` нужен циклам Jinja и хелперу подписей протоколов;
     # во встроенный JavaScript разрешён только `servers_public`.
+    # current_user is the actor resolved fresh just above: handing it to
+    # tpl saves its second auth read without caching auth anywhere.
     return tpl(request, 'users.html', users=users_list, servers=servers,
-               servers_public=public_servers(servers))
+               servers_public=public_servers(servers), current_user=user)
 
 
 @app.get('/my', response_class=HTMLResponse, tags=["System Templates"])
