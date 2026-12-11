@@ -132,27 +132,43 @@ class OperationClaimTests(unittest.TestCase):
         self.finish(op)
 
     def test_aux_reservation_is_mutually_exclusive_with_a_claim(self):
-        self.assertTrue(panel._aux_reserve(0, 'ipv4_egress'))
+        token = panel._aux_reserve(0, 'ipv4_egress')
+        self.assertTrue(token)
         claimed, refused = panel._claim_install_operation(0, 'rknblock', 9)
         self.assertIsNone(claimed)
         self.assertEqual(refused, 'operation_in_progress')
-        panel._aux_release(0, 'ipv4_egress')
+        panel._aux_release(0, token)
         claimed, refused = panel._claim_install_operation(0, 'rknblock', 9)
         self.assertIsNone(refused)
         self.finish(claimed)
 
     def test_claim_blocks_a_second_aux_reservation(self):
         op, _error = panel._claim_install_operation(0, 'warp', 7)
-        self.assertFalse(panel._aux_reserve(0, 'ingress_recreate'))
+        self.assertIsNone(panel._aux_reserve(0, 'ingress_recreate'))
         self.finish(op)
-        self.assertTrue(panel._aux_reserve(0, 'ingress_recreate'))
-        panel._aux_release(0, 'ingress_recreate')
+        token = panel._aux_reserve(0, 'ingress_recreate')
+        self.assertTrue(token)
+        panel._aux_release(0, token)
 
     def test_aux_reservation_is_visible_to_install_running(self):
-        self.assertTrue(panel._aux_reserve(0, 'docker_ipv6'))
+        token = panel._aux_reserve(0, 'docker_ipv6')
         self.assertTrue(panel._install_running(0))
-        panel._aux_release(0, 'docker_ipv6')
+        panel._aux_release(0, token)
         self.assertFalse(panel._install_running(0))
+
+    def test_failed_aux_reservation_cannot_release_the_holder(self):
+        token = panel._aux_reserve(0, 'ipv4_egress')
+        self.assertIsNone(panel._aux_reserve(0, 'ipv4_egress'))
+        panel._aux_release(0, None)  # a request that did not reserve
+        self.assertTrue(panel._install_running(0))
+        panel._aux_release(0, token)
+        self.assertFalse(panel._install_running(0))
+
+    def test_aux_release_requires_the_owner_token(self):
+        token = panel._aux_reserve(0, 'ipv4_egress')
+        panel._aux_release(0, 'another-requests-token')
+        self.assertTrue(panel._install_running(0))
+        panel._aux_release(0, token)
 
     def test_every_op_creating_flow_claims_the_same_lock(self):
         # RKN, WARP, WARP import and Smart Route used to call op_create
@@ -168,31 +184,33 @@ class OperationClaimTests(unittest.TestCase):
             self.finish(op)
 
     def test_aux_operation_blocks_a_claim(self):
-        self.assertTrue(panel._aux_reserve(0, 'ipv4_egress'))
+        token = panel._aux_reserve(0, 'ipv4_egress')
+        self.assertTrue(token)
         try:
             op, error = panel._claim_install_operation(0, 'protocol', 10)
             self.assertIsNone(op)
             self.assertEqual(error, 'operation_in_progress')
         finally:
-            panel._aux_release(0, 'ipv4_egress')
+            panel._aux_release(0, token)
         op, error = panel._claim_install_operation(0, 'protocol', 10)
         self.assertIsNone(error)
         self.finish(op)
 
     def test_claim_blocks_an_aux_operation(self):
         op, _error = panel._claim_install_operation(0, 'rknblock', 10)
-        self.assertFalse(panel._aux_reserve(0, 'ingress_recreate'))
+        self.assertIsNone(panel._aux_reserve(0, 'ingress_recreate'))
         self.finish(op)
-        self.assertTrue(panel._aux_reserve(0, 'ingress_recreate'))
-        panel._aux_release(0, 'ingress_recreate')
+        token = panel._aux_reserve(0, 'ingress_recreate')
+        self.assertTrue(token)
+        panel._aux_release(0, token)
 
     def test_aux_reservations_are_per_server(self):
-        self.assertTrue(panel._aux_reserve(0, 'ipv4_egress'))
-        try:
-            self.assertTrue(panel._aux_reserve(1, 'ipv4_egress'))
-            panel._aux_release(1, 'ipv4_egress')
-        finally:
-            panel._aux_release(0, 'ipv4_egress')
+        token = panel._aux_reserve(0, 'ipv4_egress')
+        self.assertTrue(token)
+        other = panel._aux_reserve(1, 'ipv4_egress')
+        self.assertTrue(other)
+        panel._aux_release(1, other)
+        panel._aux_release(0, token)
 
 
 if __name__ == '__main__':

@@ -9913,11 +9913,13 @@ async def api_ipv4_egress(request: Request, server_id: int,
                           req: Ipv4EgressRequest):
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    egress_token = None
     try:
         data = load_data()
         if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
-        if not _aux_reserve(server_id, 'ipv4_egress'):
+        egress_token = _aux_reserve(server_id, 'ipv4_egress')
+        if not egress_token:
             return JSONResponse(
                 {'error': 'Another operation is running on this server',
                  'code': 'operation_in_progress'}, status_code=409)
@@ -10005,7 +10007,7 @@ async def api_ipv4_egress(request: Request, server_id: int,
         logger.exception("Error applying the egress IP")
         return JSONResponse({'error': str(e)}, status_code=500)
     finally:
-        _aux_release(server_id, 'ipv4_egress')
+        _aux_release(server_id, egress_token)
 
 
 @app.post('/api/servers/{server_id}/ipv4/ingress', tags=["Servers"])
@@ -10050,11 +10052,13 @@ async def api_ipv4_ingress_recreate(request: Request, server_id: int):
     saved ingress address. Brief downtime."""
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    recreate_token = None
     try:
         data = load_data()
         if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
-        if not _aux_reserve(server_id, 'ingress_recreate'):
+        recreate_token = _aux_reserve(server_id, 'ingress_recreate')
+        if not recreate_token:
             return JSONResponse(
                 {'error': 'Another operation is running on this server',
                  'code': 'operation_in_progress'}, status_code=409)
@@ -10106,7 +10110,7 @@ async def api_ipv4_ingress_recreate(request: Request, server_id: int):
         logger.exception("Error recreating containers for the ingress IP")
         return JSONResponse({'error': str(e)}, status_code=500)
     finally:
-        _aux_release(server_id, 'ingress_recreate')
+        _aux_release(server_id, recreate_token)
 
 
 # ===== staged install operations (marketplace apps and protocols) =====
@@ -10172,12 +10176,6 @@ INSTALL_OP_TTL = 60 * 60
 INSTALL_OP_KEEP = 20
 _INSTALL_OPS = {}
 _INSTALL_ACTIVE = {}
-# Short operations that check _install_running but create no install op of
-# their own (IPv4 egress, ingress recreate, Docker IPv6 restart). Without a
-# registration the check and the start of an install could interleave; the
-# reservation below is taken under the same claim lock and is visible to
-# every later claim through _install_running().
-_AUX_OPS = {}
 _INSTALL_OPS_LOADED = {'done': False}
 _INSTALL_OPS_IO_LOCK = threading.Lock()
 _INSTALL_CLAIM_LOCK = threading.Lock()
@@ -10400,26 +10398,6 @@ def _install_running(server_id):
     return False
 
 
-def _aux_reserve(server_id, kind):
-    """Reserve a server for a short operation that creates no install op.
-
-    The check and the reservation run under the claim lock, so no install can
-    start between them; the reservation makes later claims see this operation
-    through _install_running(). Raises RuntimeError('operation_in_progress')
-    when the server is already held. The caller MUST release it in a finally.
-    """
-    with _INSTALL_CLAIM_LOCK:
-        if _install_running(server_id):
-            raise RuntimeError('operation_in_progress')
-        _AUX_OPS[server_id] = kind
-
-
-def _aux_release(server_id, kind):
-    with _INSTALL_CLAIM_LOCK:
-        if _AUX_OPS.get(server_id) == kind:
-            _AUX_OPS.pop(server_id, None)
-
-
 def _claim_install_operation(server_id, flow, total, protocol=None):
     """Атомарно занять install-операцию и сохранить её журнал."""
     with _INSTALL_CLAIM_LOCK:
@@ -10470,35 +10448,27 @@ _AUX_OPS = {}
 
 
 def _aux_reserve(server_id, kind):
-    """Atomically reserve a server for a short operation. False when busy."""
+    """Atomically reserve a server for a short operation.
+
+    Returns an owner token, or None when the server is busy. Only the token
+    can release the reservation, so a request that failed to reserve can never
+    drop the reservation held by another request of the same kind.
+    """
     with _INSTALL_CLAIM_LOCK:
         if _install_running(server_id):
-            return False
-        _AUX_OPS[server_id] = kind
-        return True
+            return None
+        token = uuid.uuid4().hex
+        _AUX_OPS[server_id] = {'kind': kind, 'token': token}
+        return token
 
 
-def _aux_release(server_id, kind):
+def _aux_release(server_id, token):
+    if not token:
+        return
     with _INSTALL_CLAIM_LOCK:
-        if _AUX_OPS.get(server_id) == kind:
+        entry = _AUX_OPS.get(server_id)
+        if entry and entry.get('token') == token:
             _AUX_OPS.pop(server_id, None)
-
-
-def _server_operation(kind):
-    """Reserve the server for the whole (async) endpoint call."""
-    def decorate(function):
-        @functools.wraps(function)
-        async def wrapped(request, server_id, *args, **kwargs):
-            if not _aux_reserve(server_id, kind):
-                return JSONResponse(
-                    {'error': 'Another operation is running on this server',
-                     'code': 'operation_in_progress'}, status_code=409)
-            try:
-                return await function(request, server_id, *args, **kwargs)
-            finally:
-                _aux_release(server_id, kind)
-        return wrapped
-    return decorate
 
 
 @app.get('/api/servers/{server_id}/install/progress', tags=["Protocols"])
@@ -13027,17 +12997,16 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
         return JSONResponse({'error': 'Server not found'}, status_code=404)
     server = data['servers'][server_id]
     uid = server.get('uid') or f'#{server_id}'
-    try:
-        # Reserve under the claim lock: an install cannot start between this
-        # check and the Docker restart, and the reservation is visible to
-        # every later claim. Released by every exit path below.
-        _aux_reserve(server_id, 'docker_ipv6')
-    except RuntimeError:
+    # Reserve under the claim lock: an install cannot start between this
+    # check and the Docker restart, and the reservation is visible to every
+    # later claim. Released by every exit path below.
+    docker_token = _aux_reserve(server_id, 'docker_ipv6')
+    if not docker_token:
         return JSONResponse({'error': 'operation_busy',
                              'code': 'operation_busy'}, status_code=409)
     lock = _op_lock(uid)
     if not lock.acquire(blocking=False):
-        _aux_release(server_id, 'docker_ipv6')
+        _aux_release(server_id, docker_token)
         return JSONResponse({'error': 'operation_busy',
                              'code': 'operation_busy'}, status_code=409)
     store = _op_store()
@@ -13048,7 +13017,7 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
         # answers operation_busy until the panel restarts.
         logger.exception("Failed to create Docker IPv6 operation")
         lock.release()
-        _aux_release(server_id, 'docker_ipv6')
+        _aux_release(server_id, docker_token)
         return JSONResponse({'error': 'internal_error', 'code': 'internal_error'},
                             status_code=500)
 
@@ -13073,7 +13042,7 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
         finally:
             _invalidate_ip_status(uid)
             lock.release()
-            _aux_release(server_id, 'docker_ipv6')
+            _aux_release(server_id, docker_token)
 
     try:
         threading.Thread(target=work, name=f'ipv6-docker-{operation["id"][:8]}',
@@ -13083,7 +13052,7 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
         logger.exception("Failed to start Docker IPv6 worker")
         store.update(operation['id'], state='failed', reason='internal_error')
         lock.release()
-        _aux_release(server_id, 'docker_ipv6')
+        _aux_release(server_id, docker_token)
         return JSONResponse({'error': 'internal_error',
                              'code': 'internal_error'}, status_code=500)
     return JSONResponse({'op_id': operation['id'], 'state': 'running'},
