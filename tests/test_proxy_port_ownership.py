@@ -52,5 +52,17 @@ class ProxyPortOwnershipTests(unittest.TestCase):
         self.assertEqual(busy, [('1081', 'docker-proxy')])
 
 
+class ProxyUiContractTests(unittest.TestCase):
+    def test_the_ui_sends_the_instance_protocol(self):
+        # Without protocol the modal falls back to the fleet-wide view and
+        # shows another own instance's port as free (Kimi review).
+        from pathlib import Path
+        template = (Path(__file__).resolve().parents[1]
+                    / 'templates' / 'server.html').read_text(encoding='utf-8')
+        self.assertIn(
+            "proxy/port-check', 'POST', { port: port, protocol: 'socks5' }",
+            template)
+
+
 if __name__ == '__main__':
     unittest.main()
