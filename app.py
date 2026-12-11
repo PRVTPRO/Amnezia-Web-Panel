@@ -13092,8 +13092,16 @@ def api_instance_ipv6(request: Request, server_id: int, proto: str,
         return JSONResponse({'error': 'Protocol not found',
                              'code': 'not_awg'}, status_code=404)
     uid = server.get('uid') or f'#{server_id}'
+    # Same claim as every operation-creating flow: an install cannot start
+    # between this check and the operation record, and this reservation is
+    # visible to every later claim through _install_running().
+    instance_token = _aux_reserve(server_id, 'instance_ipv6')
+    if not instance_token:
+        return JSONResponse({'error': 'operation_busy',
+                             'code': 'operation_busy'}, status_code=409)
     lock = _op_lock(uid)
     if not lock.acquire(blocking=False):
+        _aux_release(server_id, instance_token)
         return JSONResponse({'error': 'operation_busy',
                              'code': 'operation_busy'}, status_code=409)
     handed_off = False
@@ -13138,6 +13146,7 @@ def api_instance_ipv6(request: Request, server_id: int, proto: str,
                 finally:
                     _invalidate_ip_status(uid)
                     lock.release()
+                    _aux_release(server_id, instance_token)
 
             try:
                 threading.Thread(
@@ -13147,6 +13156,7 @@ def api_instance_ipv6(request: Request, server_id: int, proto: str,
                 logger.exception("Failed to start IPv6 rebuild thread")
                 store.update(operation['id'], state='failed', reason='internal_error')
                 lock.release()
+                _aux_release(server_id, instance_token)
                 return JSONResponse({'error': 'internal_error', 'code': 'internal_error'}, status_code=500)
             return JSONResponse({'op_id': operation['id'], 'state': 'running'},
                                 status_code=202)
@@ -13163,6 +13173,7 @@ def api_instance_ipv6(request: Request, server_id: int, proto: str,
     finally:
         if not handed_off:
             lock.release()
+            _aux_release(server_id, instance_token)
 
 
 @app.get('/api/servers/{server_id}/operations/{op_id}', tags=["Protocols"])
