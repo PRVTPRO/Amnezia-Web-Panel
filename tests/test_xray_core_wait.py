@@ -10,6 +10,7 @@ import re
 import shlex
 import subprocess
 import unittest
+from pathlib import Path
 
 from managers.xray_manager import XrayManager
 
@@ -195,6 +196,70 @@ class CoreWaitTests(unittest.TestCase):
         ssh, mgr = self._mgr('fast')
         mgr.install_protocol(port=443)
         self.assertEqual(ssh.uname_calls, 1)
+
+
+class CrashLoopFallbackTests(unittest.TestCase):
+    """rc0=-1 (первый inspect без RestartCount) не должен маскировать crash-loop."""
+
+    STUB = r"""#!/bin/bash
+case "$*" in
+  *RestartCount*)
+    n=$(cat "$STUB_DIR/rc_calls" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$STUB_DIR/rc_calls"
+    if [ "$n" -le "$(cat "$STUB_DIR/rc_fail_first")" ]; then exit 1; fi
+    v=$(head -n 1 "$STUB_DIR/rc_seq"); tail -n +2 "$STUB_DIR/rc_seq" > "$STUB_DIR/rc_seq.tmp" && mv "$STUB_DIR/rc_seq.tmp" "$STUB_DIR/rc_seq"
+    echo "${v:-3}" ;;
+  *State.Status*) cat "$STUB_DIR/status_val" ;;
+  *State.Running*) [ "$(cat "$STUB_DIR/status_val")" = "restarting" ] && echo false || echo true ;;
+  *exec*) echo "Xray 26.11.7 (Xray)" ;;
+esac
+"""
+
+    def _poll(self, *, rc_fail_first, rc_seq, status_val):
+        import os
+        import shlex as _shlex
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as td:
+            stub = os.path.join(td, 'docker')
+            with open(stub, 'w', encoding='utf-8', newline='\n') as fh:
+                fh.write(self.STUB)
+            os.chmod(stub, 0o755)
+            Path(td, 'rc_fail_first').write_text(str(rc_fail_first))
+            Path(td, 'rc_seq').write_text('\n'.join(str(v) for v in rc_seq) + '\n')
+            Path(td, 'status_val').write_text(status_val)
+
+            class ExecSSH:
+                def run_sudo_command(self, cmd, timeout=60):
+                    script = _shlex.split(cmd)[2]
+                    env = dict(os.environ)
+                    env['PATH'] = td + os.pathsep + env.get('PATH', '')
+                    env['STUB_DIR'] = td
+                    p = subprocess.run(['bash', '-c', script],
+                                       capture_output=True, text=True,
+                                       env=env, check=False)
+                    return p.stdout, p.stderr, p.returncode
+
+            mgr = XrayManager.__new__(XrayManager)
+            mgr.container_name = 'amnezia-xray'
+            mgr.ssh = ExecSSH()
+            return mgr._wait_for_core('26.11.7', timeout_sec=3)
+
+    def test_rising_restart_count_after_unreadable_baseline_is_crash(self):
+        ready, _ver, verdict = self._poll(
+            rc_fail_first=1, rc_seq=[3, 4, 5], status_val='running')
+        self.assertFalse(ready)
+        self.assertIn('crash', verdict)
+
+    def test_stable_restart_count_after_unreadable_baseline_readies(self):
+        ready, ver, _verdict = self._poll(
+            rc_fail_first=1, rc_seq=[3, 3, 3], status_val='running')
+        self.assertTrue(ready)
+        self.assertEqual(ver, '26.11.7')
+
+    def test_restarting_status_is_crash_even_without_restart_count(self):
+        ready, _ver, verdict = self._poll(
+            rc_fail_first=99, rc_seq=[3], status_val='restarting')
+        self.assertFalse(ready)
+        self.assertIn('crash', verdict)
 
 
 if __name__ == '__main__':

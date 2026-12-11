@@ -408,6 +408,13 @@ class XrayManager:
         given — the exact target version; a growing restart counter fails
         fast as a crash-loop. Returns ``(ready, version, verdict)``.
         This does not replace ``_restart_core`` and its stability checks.
+
+        If the very first RestartCount read fails (rc0=-1), growth cannot be
+        judged against it: the first readable sample becomes the baseline
+        and that same iteration may not report READY (one confirming poll
+        must follow). Independently, State.Status of restarting/dead/
+        removing is a crash-loop signal even when RestartCount stays
+        unreadable — same crash states ``_restart_core`` treats as fatal.
         """
         target = (target_version or '').lstrip('v')
         # Version token is embedded unquoted (charset-checked) so the value
@@ -422,11 +429,16 @@ class XrayManager:
             'last_state=\'\'; last_ver=\'\'; i=0; '
             f'while [ $i -lt {int(timeout_sec)} ]; do '
             'last_state=$(docker inspect -f \'{{.State.Running}}\' "$name" 2>/dev/null); '
+            'st=$(docker inspect -f \'{{.State.Status}}\' "$name" 2>/dev/null); '
+            'case "$st" in restarting|dead|removing) '
+            'echo "TIMEOUT crash-loop state=$st"; exit 1;; esac; '
             'rc=$(docker inspect -f \'{{.RestartCount}}\' "$name" 2>/dev/null); '
             'case "$rc" in \'\'|*[!0-9]*) rc=-1;; esac; '
+            'adopt=0; '
+            'if [ "$rc0" -lt 0 ] && [ "$rc" -ge 0 ]; then rc0=$rc; adopt=1; fi; '
             'if [ "$rc0" -ge 0 ] && [ "$rc" -gt "$rc0" ]; then '
             'echo "TIMEOUT crash-loop restarts $rc0->$rc"; exit 1; fi; '
-            'if [ "$last_state" = "true" ]; then '
+            'if [ "$last_state" = "true" ] && [ "$adopt" = 0 ] && [ "$rc0" -ge 0 ]; then '
             'last_ver=$(docker exec "$name" /usr/bin/xray version 2>/dev/null '
             '| sed -n \'s/^Xray \\(v*[0-9][^ ]*\\).*/\\1/p\' | head -n 1); '
             'last_ver=${last_ver#v}; '
