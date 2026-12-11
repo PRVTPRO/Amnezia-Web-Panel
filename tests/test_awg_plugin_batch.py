@@ -38,6 +38,9 @@ class BatchSSH:
         self.drop = set()
         self.timeouts = []
         self.inspect_ran = []
+        self.ps_rc = 0
+        self.df_rc = {}
+        self.section_rc = {}
 
     def _emit(self, marker, pairs):
         out = []
@@ -46,7 +49,8 @@ class BatchSSH:
                 continue
             if text:
                 out.append(text)
-            out.append('%s!%s 0' % (marker, name))
+            out.append('%s!%s %s' % (marker, name,
+                                     self.section_rc.get(name, 0)))
         return '\n'.join(out) + '\n'
 
     def _group_reply(self, cmd):
@@ -55,12 +59,16 @@ class BatchSSH:
             return None
         marker = match.group(1)
         if 'docker ps -a' in cmd and 'DF_' in cmd:
-            pairs = [('PS', self.ps_text)]
+            self.section_rc['PS'] = self.ps_rc
+            pairs = [('PS', self.ps_text if self.ps_rc == 0 else '')]
             for line in self.ps_text.splitlines():
                 name = line.split('\t')[0].strip()
                 if name.startswith('amnezia-awg'):
+                    rc = self.df_rc.get(name, 0)
+                    self.section_rc['DF_' + name] = rc
                     pairs.append(('DF_' + name,
-                                  self.dockerfiles.get(name, '')))
+                                  self.dockerfiles.get(name, '')
+                                  if rc == 0 else ''))
             pairs.append(('END', ''))
             return self._emit(marker, pairs), '', 0
         if 'BIN_' in cmd:
@@ -205,6 +213,28 @@ class BatchStatusTests(unittest.TestCase):
         ssh.sysrc_text = 'OTHER'
         kernel = AwgPluginUpdater(ssh).installed_versions([])[KERNEL_MODULE]
         self.assertEqual(kernel, OLD)
+
+    def test_ps_failure_falls_back_to_legacy_not_empty(self):
+        ssh = BatchSSH()
+        ssh.ps_rc = 1
+        containers = AwgPluginUpdater(ssh)._go_containers()
+        self.assertEqual([n for n, _ in containers],
+                         ['amnezia-awg2', 'amnezia-awg3', 'amnezia-awg4'])
+        self.assertGreater(len(ssh.commands), 1)
+
+    def test_df_rc1_falls_back_to_legacy(self):
+        ssh = BatchSSH()
+        ssh.df_rc = {'amnezia-awg3': 1}
+        containers = AwgPluginUpdater(ssh)._go_containers()
+        self.assertIn('amnezia-awg3', [n for n, _ in containers])
+        self.assertGreater(len(ssh.commands), 1)
+
+    def test_df_rc127_missing_dockerfile_excludes_without_legacy(self):
+        ssh = BatchSSH()
+        ssh.df_rc = {'amnezia-awg3': 127}
+        containers = AwgPluginUpdater(ssh)._go_containers()
+        self.assertNotIn('amnezia-awg3', [n for n, _ in containers])
+        self.assertEqual(len(ssh.commands), 1)
 
     def test_damaged_containers_group_falls_back_to_legacy(self):
         ssh = BatchSSH()

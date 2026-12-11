@@ -371,21 +371,27 @@ class AwgPluginUpdater:
         поштучный путь, а не в «контейнеров нет».
         """
         marker = _group_marker()
+        # rc проб не маскируем `|| true`: сбой docker ps или нечитаемый
+        # Dockerfile — повреждённая группа (legacy), а не «контейнеров нет».
+        # rc=127 у DF — файла нет как такового: это честный не-go контейнер.
         command = (
             'p="%s"; ' % marker
             + "OUT=$(docker ps -a --format '{{.Names}}\t{{.Image}}' "
-              "2>/dev/null || true); "
-              'printf \'%s\\n\' "$OUT"; echo "$p!PS $?"; '
+              "2>/dev/null); RC=$?; "
+              'printf \'%s\\n\' "$OUT"; echo "$p!PS $RC"; '
               'printf \'%s\\n\' "$OUT" | while IFS="$(printf \'\\t\')" '
               'read -r name image; do '
               'case "$name" in amnezia-awg*) '
+              'if [ -f "/opt/amnezia/$name/Dockerfile" ]; then '
               'head -1 "/opt/amnezia/$name/Dockerfile" 2>/dev/null; '
-              'echo "$p!DF_${name} $?";; esac; done; '
+              'echo "$p!DF_${name} $?"; '
+              'else echo "$p!DF_${name} 127"; fi;; esac; done; '
               'echo "$p!END 0"'
         )
         out, _, _ = self._exec(command)
-        sections, _codes = _parse_grouped(out, marker)
-        if 'PS' not in sections or 'END' not in sections:
+        sections, codes = _parse_grouped(out, marker)
+        if 'PS' not in sections or 'END' not in sections \
+                or codes.get('PS') != 0:
             return self._go_containers_legacy()
         containers = []
         for line in (sections['PS'] or '').splitlines():
@@ -397,6 +403,11 @@ class AwgPluginUpdater:
                 continue
             dockerfile = sections.get('DF_' + name)
             if dockerfile is None:
+                return self._go_containers_legacy()
+            df_code = codes.get('DF_' + name)
+            if df_code == 127:
+                continue
+            if df_code != 0:
                 return self._go_containers_legacy()
             if 'amneziavpn/amneziawg-go' not in dockerfile:
                 continue
