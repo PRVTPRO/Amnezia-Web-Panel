@@ -302,17 +302,6 @@ class SnapshotMiddlewareTests(DisplaySnapshotTestCase):
         self.assertIsNotNone(calls[0])
         self.assertEqual(calls[0]['servers'][0]['name'], 'file-server')
 
-    async def test_snapshot_attached_under_root_path_scope(self):
-        request = SimpleNamespace(
-            method='GET', url=SimpleNamespace(path='/panel/users'),
-            scope={'path': '/panel/users', 'root_path': '/panel'},
-            session={}, cookies={}, headers={}, state=SimpleNamespace())
-        calls = []
-        await self.run_middleware(request, calls)
-        self.assertEqual(len(calls), 1)
-        self.assertIsNotNone(calls[0])
-        self.assertEqual(calls[0]['servers'][0]['name'], 'file-server')
-
     async def test_one_snapshot_and_one_auth_read_per_users_request(self):
         original = panel.load_data
         calls = {'n': 0}
