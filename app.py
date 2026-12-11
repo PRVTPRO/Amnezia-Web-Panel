@@ -11971,6 +11971,9 @@ AWG_PLUGIN_OP_KEEP = 20
 _awg_plugin_ops = {}
 _awg_plugin_active = {}
 _awg_plugin_loaded = {'done': False}
+# Serialises journal mutations and writes: parallel updates on different
+# servers share this dict and the same journal file.
+_awg_plugin_lock = threading.RLock()
 
 
 def _awg_plugin_store_path():
@@ -11980,11 +11983,23 @@ def _awg_plugin_store_path():
 
 def _awg_plugin_save():
     path = _awg_plugin_store_path()
-    tmp = path + '.tmp'
+    directory = os.path.dirname(path) or '.'
     try:
-        with open(tmp, 'w', encoding='utf-8') as handle:
-            json.dump(list(_awg_plugin_ops.values()), handle, ensure_ascii=False)
-        os.replace(tmp, path)
+        with _awg_plugin_lock:
+            payload = json.dumps(list(_awg_plugin_ops.values()), ensure_ascii=False)
+            # Unique temp file in the same directory: two parallel updates must
+            # not write into one shared ".tmp" and replace each other's data.
+            fd, tmp = tempfile.mkstemp(prefix='.awg-plugin-ops-', suffix='.tmp',
+                                      dir=directory)
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, path)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
     except Exception:
         # Persistence is a convenience: never fail the update because the
         # journal file cannot be written.
@@ -12123,9 +12138,10 @@ async def api_awg_plugin_update(request: Request, server_id: int, req: AwgPlugin
         'percent': 0,
         'started_at': datetime.now().isoformat(timespec='seconds'),
     }
-    _awg_plugin_ops[op_id] = op
-    _awg_plugin_save()
-    _awg_plugin_active[key] = op_id
+    with _awg_plugin_lock:
+        _awg_plugin_ops[op_id] = op
+        _awg_plugin_save()
+        _awg_plugin_active[key] = op_id
     asyncio.create_task(_run_awg_plugin_update(
         op_id, server_id, req.component, req.target, bool(req.allow_interrupt),
     ))
@@ -12136,19 +12152,20 @@ async def _run_awg_plugin_update(op_id, server_id, component, target, allow_inte
     op = _awg_plugin_ops[op_id]
 
     def log(stage, message):
-        op['lines'].append({
-            'ts': datetime.now().isoformat(timespec='seconds'),
-            'stage': stage,
-            'text': str(message)[-2000:],
-        })
-        mapped = awg_plugin_stage_step(op['component'], stage)
-        if mapped:
-            step, total = mapped
-            if step > op.get('step', 0):
-                op['step'] = step
-                op['total'] = total
-                op['percent'] = int(round(step * 100.0 / total))
-        _awg_plugin_save()
+        with _awg_plugin_lock:
+            op['lines'].append({
+                'ts': datetime.now().isoformat(timespec='seconds'),
+                'stage': stage,
+                'text': str(message)[-2000:],
+            })
+            mapped = awg_plugin_stage_step(op['component'], stage)
+            if mapped:
+                step, total = mapped
+                if step > op.get('step', 0):
+                    op['step'] = step
+                    op['total'] = total
+                    op['percent'] = int(round(step * 100.0 / total))
+            _awg_plugin_save()
 
     try:
         updater = await asyncio.to_thread(_awg_plugin_updater, server_id)
@@ -12177,10 +12194,11 @@ async def _run_awg_plugin_update(op_id, server_id, component, target, allow_inte
         op['error'] = {'code': 'internal_error', 'message': str(e)}
         log('error', str(e))
     finally:
-        op['finished_at'] = datetime.now().isoformat(timespec='seconds')
-        op['finished_ts'] = datetime.now().timestamp()
-        _awg_plugin_active.pop((server_id, component), None)
-        _awg_plugin_save()
+        with _awg_plugin_lock:
+            op['finished_at'] = datetime.now().isoformat(timespec='seconds')
+            op['finished_ts'] = datetime.now().timestamp()
+            _awg_plugin_active.pop((server_id, component), None)
+            _awg_plugin_save()
         # A plugin update recreates the AWG containers, which wipes Smart
         # Route's table 200 and its accounting chains. Re-apply now instead of
         # waiting for the next periodic pass: until then RU traffic leaves
