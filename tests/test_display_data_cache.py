@@ -193,8 +193,11 @@ class DisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch('os.stat', side_effect=OSError('boom')):
             got = panel.load_display_data_cached()
         # Stale primed entry must not be served: stat failure forces a
-        # fresh read, which sees the externally rewritten title.
-        self.assertEqual(self.title(got), 'BBBB')
+        # fresh read. Its exact shape is platform-dependent (Windows
+        # exists() bypasses the patched os.stat and re-reads 'BBBB';
+        # POSIX exists() honors it and load_data() returns defaults) —
+        # either way the primed 'AAAA' must never come back.
+        self.assertNotEqual(self.title(got), 'AAAA')
 
     def test_returned_mutation_touches_neither_cache_nor_disk(self):
         self.prime_with_generation()
