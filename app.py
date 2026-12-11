@@ -7402,13 +7402,14 @@ async def api_rknblock_install(request: Request, server_id: int, server_uid: str
     server = dict(data['servers'][server_id])
     if _rkn_record(server).get('installed'):
         return JSONResponse({'error': 'App is already installed; refresh its status'}, status_code=409)
-    if (server_id, 'rknblock') in _INSTALL_ACTIVE:
+    server_uid = server.get('uid')
+    op, _claim_error = _claim_install_operation(
+        server_id, 'rknblock', RKNBLOCK_INSTALL_TOTAL)
+    if op is None:
         return JSONResponse(
             {'error': 'RKN Block installation is already running',
              'code': 'install_in_progress'},
             status_code=409)
-    server_uid = server.get('uid')
-    op = op_create(server_id, 'rknblock', RKNBLOCK_INSTALL_TOTAL)
     asyncio.create_task(_run_rknblock_install(op['id'], server_id, server_uid))
     return {'operation_id': op['id']}
 
@@ -8344,13 +8345,12 @@ async def api_srv_warp_install(request: Request, server_id: int, req: SrvWarpReq
                     if (req.protocol or '').strip() else None)
         await _warp_require_tos(server, bool(req.accept_tos))
         _warp_install_guard(server, uid, protocol)
-        _install_ops_load()
-        if (idx, 'warp') in _INSTALL_ACTIVE:
+        op, _claim_error = _claim_install_operation(idx, 'warp', WARP_INSTALL_TOTAL)
+        if op is None:
             return JSONResponse(
                 {'error': 'Cloudflare WARP installation is already running',
                  'code': 'install_in_progress'},
                 status_code=409)
-        op = op_create(idx, 'warp', WARP_INSTALL_TOTAL)
         asyncio.create_task(_run_warp_install(op['id'], idx, uid, protocol))
         return {'operation_id': op['id']}
     except SrvWarpError as exc:
@@ -8421,13 +8421,13 @@ async def api_srv_warp_import(request: Request, server_id: int,
             raise SrvWarpError('srv_warp_protocol_unsupported', 409)
         await _warp_require_tos(server, bool(req.accept_tos))
         _warp_install_guard(server, uid, protocol)
-        _install_ops_load()
-        if (idx, 'warp') in _INSTALL_ACTIVE:
+        op, _claim_error = _claim_install_operation(
+            idx, 'warp_import', WARP_IMPORT_TOTAL)
+        if op is None:
             return JSONResponse(
                 {'error': 'Cloudflare WARP installation is already running',
                  'code': 'install_in_progress'},
                 status_code=409)
-        op = op_create(idx, 'warp_import', WARP_IMPORT_TOTAL)
         asyncio.create_task(_run_warp_import(
             op['id'], idx, uid, source_uid, protocol, source_protocol))
         return {'operation_id': op['id']}
@@ -9917,8 +9917,7 @@ async def api_ipv4_egress(request: Request, server_id: int,
         data = load_data()
         if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
-        _install_ops_load()
-        if _install_running(server_id):
+        if not _aux_reserve(server_id, 'ipv4_egress'):
             return JSONResponse(
                 {'error': 'Another operation is running on this server',
                  'code': 'operation_in_progress'}, status_code=409)
@@ -10005,6 +10004,8 @@ async def api_ipv4_egress(request: Request, server_id: int,
     except Exception as e:
         logger.exception("Error applying the egress IP")
         return JSONResponse({'error': str(e)}, status_code=500)
+    finally:
+        _aux_release(server_id, 'ipv4_egress')
 
 
 @app.post('/api/servers/{server_id}/ipv4/ingress', tags=["Servers"])
@@ -10053,8 +10054,7 @@ async def api_ipv4_ingress_recreate(request: Request, server_id: int):
         data = load_data()
         if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
-        _install_ops_load()
-        if _install_running(server_id):
+        if not _aux_reserve(server_id, 'ingress_recreate'):
             return JSONResponse(
                 {'error': 'Another operation is running on this server',
                  'code': 'operation_in_progress'}, status_code=409)
@@ -10105,6 +10105,8 @@ async def api_ipv4_ingress_recreate(request: Request, server_id: int):
     except Exception as e:
         logger.exception("Error recreating containers for the ingress IP")
         return JSONResponse({'error': str(e)}, status_code=500)
+    finally:
+        _aux_release(server_id, 'ingress_recreate')
 
 
 # ===== staged install operations (marketplace apps and protocols) =====
@@ -10170,6 +10172,12 @@ INSTALL_OP_TTL = 60 * 60
 INSTALL_OP_KEEP = 20
 _INSTALL_OPS = {}
 _INSTALL_ACTIVE = {}
+# Short operations that check _install_running but create no install op of
+# their own (IPv4 egress, ingress recreate, Docker IPv6 restart). Without a
+# registration the check and the start of an install could interleave; the
+# reservation below is taken under the same claim lock and is visible to
+# every later claim through _install_running().
+_AUX_OPS = {}
 _INSTALL_OPS_LOADED = {'done': False}
 _INSTALL_OPS_IO_LOCK = threading.Lock()
 _INSTALL_CLAIM_LOCK = threading.Lock()
@@ -10377,6 +10385,8 @@ def _install_running(server_id):
     host whose install was started by another panel process.
     """
     _install_ops_load()
+    if server_id in _AUX_OPS:
+        return True
     for op in list(_INSTALL_OPS.values()):
         if (op.get('server_id') == server_id
                 and op.get('state') in ('running', 'starting')):
@@ -10388,6 +10398,26 @@ def _install_running(server_id):
         if key[0] == server_id:
             return True
     return False
+
+
+def _aux_reserve(server_id, kind):
+    """Reserve a server for a short operation that creates no install op.
+
+    The check and the reservation run under the claim lock, so no install can
+    start between them; the reservation makes later claims see this operation
+    through _install_running(). Raises RuntimeError('operation_in_progress')
+    when the server is already held. The caller MUST release it in a finally.
+    """
+    with _INSTALL_CLAIM_LOCK:
+        if _install_running(server_id):
+            raise RuntimeError('operation_in_progress')
+        _AUX_OPS[server_id] = kind
+
+
+def _aux_release(server_id, kind):
+    with _INSTALL_CLAIM_LOCK:
+        if _AUX_OPS.get(server_id) == kind:
+            _AUX_OPS.pop(server_id, None)
 
 
 def _claim_install_operation(server_id, flow, total, protocol=None):
@@ -10429,6 +10459,46 @@ def _claim_awg_plugin_operation(server_id, component, total):
         _awg_plugin_active[(server_id, component)] = op_id
         _awg_plugin_save()
         return op, None
+
+
+# Short operations (IPv4 egress, ingress recreate, Docker restart) check
+# _install_running but used to register nothing themselves: an install could
+# start right after their check. They now reserve the server under the same
+# claim lock for as long as they hold their own resource, so every claim sees
+# them and they see every claim.
+_AUX_OPS = {}
+
+
+def _aux_reserve(server_id, kind):
+    """Atomically reserve a server for a short operation. False when busy."""
+    with _INSTALL_CLAIM_LOCK:
+        if _install_running(server_id):
+            return False
+        _AUX_OPS[server_id] = kind
+        return True
+
+
+def _aux_release(server_id, kind):
+    with _INSTALL_CLAIM_LOCK:
+        if _AUX_OPS.get(server_id) == kind:
+            _AUX_OPS.pop(server_id, None)
+
+
+def _server_operation(kind):
+    """Reserve the server for the whole (async) endpoint call."""
+    def decorate(function):
+        @functools.wraps(function)
+        async def wrapped(request, server_id, *args, **kwargs):
+            if not _aux_reserve(server_id, kind):
+                return JSONResponse(
+                    {'error': 'Another operation is running on this server',
+                     'code': 'operation_in_progress'}, status_code=409)
+            try:
+                return await function(request, server_id, *args, **kwargs)
+            finally:
+                _aux_release(server_id, kind)
+        return wrapped
+    return decorate
 
 
 @app.get('/api/servers/{server_id}/install/progress', tags=["Protocols"])
@@ -11837,12 +11907,13 @@ async def api_smartroute_install(request: Request, server_id: int):
                 {'error': 'App is already installed; refresh its status',
                  'code': 'already_installed'},
                 status_code=409)
-        if (server_id, 'smartroute') in _INSTALL_ACTIVE:
+        op, _claim_error = _claim_install_operation(
+            server_id, 'smartroute', SMARTROUTE_INSTALL_TOTAL)
+        if op is None:
             return JSONResponse(
                 {'error': 'Smart Route installation is already running',
                  'code': 'install_in_progress'},
                 status_code=409)
-        op = op_create(server_id, 'smartroute', SMARTROUTE_INSTALL_TOTAL)
         asyncio.create_task(_run_smartroute_install(op['id'], server_id))
         return {'operation_id': op['id']}
     except SmartRouteError as e:
@@ -12956,11 +13027,17 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
         return JSONResponse({'error': 'Server not found'}, status_code=404)
     server = data['servers'][server_id]
     uid = server.get('uid') or f'#{server_id}'
-    if _install_running(server_id):
+    try:
+        # Reserve under the claim lock: an install cannot start between this
+        # check and the Docker restart, and the reservation is visible to
+        # every later claim. Released by every exit path below.
+        _aux_reserve(server_id, 'docker_ipv6')
+    except RuntimeError:
         return JSONResponse({'error': 'operation_busy',
                              'code': 'operation_busy'}, status_code=409)
     lock = _op_lock(uid)
     if not lock.acquire(blocking=False):
+        _aux_release(server_id, 'docker_ipv6')
         return JSONResponse({'error': 'operation_busy',
                              'code': 'operation_busy'}, status_code=409)
     store = _op_store()
@@ -12971,6 +13048,7 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
         # answers operation_busy until the panel restarts.
         logger.exception("Failed to create Docker IPv6 operation")
         lock.release()
+        _aux_release(server_id, 'docker_ipv6')
         return JSONResponse({'error': 'internal_error', 'code': 'internal_error'},
                             status_code=500)
 
@@ -12995,6 +13073,7 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
         finally:
             _invalidate_ip_status(uid)
             lock.release()
+            _aux_release(server_id, 'docker_ipv6')
 
     try:
         threading.Thread(target=work, name=f'ipv6-docker-{operation["id"][:8]}',
@@ -13004,6 +13083,7 @@ def api_docker_ipv6_apply(request: Request, server_id: int,
         logger.exception("Failed to start Docker IPv6 worker")
         store.update(operation['id'], state='failed', reason='internal_error')
         lock.release()
+        _aux_release(server_id, 'docker_ipv6')
         return JSONResponse({'error': 'internal_error',
                              'code': 'internal_error'}, status_code=500)
     return JSONResponse({'op_id': operation['id'], 'state': 'running'},

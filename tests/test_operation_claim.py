@@ -21,8 +21,10 @@ class OperationClaimTests(unittest.TestCase):
         panel._awg_plugin_ops.clear()
         panel._awg_plugin_active.clear()
         panel._awg_plugin_loaded['done'] = True
+        panel._AUX_OPS.clear()
         for state in (panel._INSTALL_OPS, panel._INSTALL_ACTIVE,
-                      panel._awg_plugin_ops, panel._awg_plugin_active):
+                      panel._awg_plugin_ops, panel._awg_plugin_active,
+                      panel._AUX_OPS):
             self.addCleanup(state.clear)
 
     def finish(self, op):
@@ -118,6 +120,79 @@ class OperationClaimTests(unittest.TestCase):
         again, error = panel._claim_install_operation(0, 'protocol', 10)
         self.assertIsNone(error)
         self.finish(again)
+
+    def test_every_flow_claims_the_same_server(self):
+        # RKN, WARP, Smart Route and protocol installs share the claim now.
+        op, error = panel._claim_install_operation(0, 'rknblock', 9)
+        self.assertIsNone(error)
+        for flow in ('warp', 'warp_import', 'smartroute', 'protocol', 'xray_update'):
+            claimed, refused = panel._claim_install_operation(0, flow, 10)
+            self.assertIsNone(claimed, flow)
+            self.assertEqual(refused, 'operation_in_progress', flow)
+        self.finish(op)
+
+    def test_aux_reservation_is_mutually_exclusive_with_a_claim(self):
+        self.assertTrue(panel._aux_reserve(0, 'ipv4_egress'))
+        claimed, refused = panel._claim_install_operation(0, 'rknblock', 9)
+        self.assertIsNone(claimed)
+        self.assertEqual(refused, 'operation_in_progress')
+        panel._aux_release(0, 'ipv4_egress')
+        claimed, refused = panel._claim_install_operation(0, 'rknblock', 9)
+        self.assertIsNone(refused)
+        self.finish(claimed)
+
+    def test_claim_blocks_a_second_aux_reservation(self):
+        op, _error = panel._claim_install_operation(0, 'warp', 7)
+        self.assertFalse(panel._aux_reserve(0, 'ingress_recreate'))
+        self.finish(op)
+        self.assertTrue(panel._aux_reserve(0, 'ingress_recreate'))
+        panel._aux_release(0, 'ingress_recreate')
+
+    def test_aux_reservation_is_visible_to_install_running(self):
+        self.assertTrue(panel._aux_reserve(0, 'docker_ipv6'))
+        self.assertTrue(panel._install_running(0))
+        panel._aux_release(0, 'docker_ipv6')
+        self.assertFalse(panel._install_running(0))
+
+    def test_every_op_creating_flow_claims_the_same_lock(self):
+        # RKN, WARP, WARP import and Smart Route used to call op_create
+        # directly; each pair must now be mutually exclusive.
+        flows = ('rknblock', 'warp', 'warp_import', 'smartroute')
+        for flow in flows:
+            op, error = panel._claim_install_operation(0, flow, 10)
+            self.assertIsNone(error, flow)
+            for other in flows:
+                self.assertEqual(
+                    panel._claim_install_operation(0, other, 10)[1],
+                    'operation_in_progress', (flow, other))
+            self.finish(op)
+
+    def test_aux_operation_blocks_a_claim(self):
+        self.assertTrue(panel._aux_reserve(0, 'ipv4_egress'))
+        try:
+            op, error = panel._claim_install_operation(0, 'protocol', 10)
+            self.assertIsNone(op)
+            self.assertEqual(error, 'operation_in_progress')
+        finally:
+            panel._aux_release(0, 'ipv4_egress')
+        op, error = panel._claim_install_operation(0, 'protocol', 10)
+        self.assertIsNone(error)
+        self.finish(op)
+
+    def test_claim_blocks_an_aux_operation(self):
+        op, _error = panel._claim_install_operation(0, 'rknblock', 10)
+        self.assertFalse(panel._aux_reserve(0, 'ingress_recreate'))
+        self.finish(op)
+        self.assertTrue(panel._aux_reserve(0, 'ingress_recreate'))
+        panel._aux_release(0, 'ingress_recreate')
+
+    def test_aux_reservations_are_per_server(self):
+        self.assertTrue(panel._aux_reserve(0, 'ipv4_egress'))
+        try:
+            self.assertTrue(panel._aux_reserve(1, 'ipv4_egress'))
+            panel._aux_release(1, 'ipv4_egress')
+        finally:
+            panel._aux_release(0, 'ipv4_egress')
 
 
 if __name__ == '__main__':
