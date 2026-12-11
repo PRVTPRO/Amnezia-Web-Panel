@@ -512,35 +512,38 @@ class XrayManager:
         run_cmd = self._container_run_cmd(port, ingress_ip)
 
         report('swap', f"recreating {self.container_name} (a few seconds of downtime)")
-        self.ssh.run_sudo_command(f"docker stop {self.container_name}")
-        self.ssh.run_sudo_command(f"docker rm -fv {self.container_name}")
-        _, err, code = self.ssh.run_sudo_command(run_cmd)
-        if code != 0:
-            raise RuntimeError(f"Failed to run the new container: {err}")
-
-        report('check', 'waiting for the core to start')
-        ready, version_now, verdict = self._wait_for_core(
-            target_release.lstrip('v'))
-        if not ready or (version_now or '').lstrip('v') != target_release.lstrip('v'):
-            report('error', f"the new core did not start ({verdict or version_now or 'nothing'}); rolling back")
+        # С момента stop снимок больше не описывает контейнер: любая ветка
+        # ниже (failed run, rollback, успех, исключение poll) обязана
+        # инвалидировать его в finally.
+        try:
+            self.ssh.run_sudo_command(f"docker stop {self.container_name}")
             self.ssh.run_sudo_command(f"docker rm -fv {self.container_name}")
-            self.ssh.run_sudo_command(
-                f"docker tag {self.image_name}:previous {self.image_name}")
             _, err, code = self.ssh.run_sudo_command(run_cmd)
             if code != 0:
-                self._invalidate_snapshot()
-                raise RuntimeError(f"rollback failed: {err}")
+                raise RuntimeError(f"Failed to run the new container: {err}")
+
+            report('check', 'waiting for the core to start')
+            ready, version_now, verdict = self._wait_for_core(
+                target_release.lstrip('v'))
+            if not ready or (version_now or '').lstrip('v') != target_release.lstrip('v'):
+                report('error', f"the new core did not start ({verdict or version_now or 'nothing'}); rolling back")
+                self.ssh.run_sudo_command(f"docker rm -fv {self.container_name}")
+                self.ssh.run_sudo_command(
+                    f"docker tag {self.image_name}:previous {self.image_name}")
+                _, err, code = self.ssh.run_sudo_command(run_cmd)
+                if code != 0:
+                    raise RuntimeError(f"rollback failed: {err}")
+                return {
+                    'status': 'error',
+                    'message': (f"Xray-core {target_release} did not start; "
+                                f"the previous core ({current or 'unknown'}) is running again"),
+                    'version': current,
+                    'updated': False,
+                }
+        finally:
             self._invalidate_snapshot()
-            return {
-                'status': 'error',
-                'message': (f"Xray-core {target_release} did not start; "
-                            f"the previous core ({current or 'unknown'}) is running again"),
-                'version': current,
-                'updated': False,
-            }
 
         # Success: retire the backup tag (the old image becomes dangling).
-        self._invalidate_snapshot()
         self.ssh.run_sudo_command(f"docker rmi {self.image_name}:previous")
         report('done', f"Xray-core is now {target_release}")
         return {
@@ -637,32 +640,31 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             raise RuntimeError("Xray port is unknown; cannot recreate the container")
         from managers.port_validation import validate_port
         port = validate_port(port)
-        self.ssh.run_sudo_command(f"docker stop {self.container_name}")
-        self.ssh.run_sudo_command(f"docker rm -fv {self.container_name}")
-        _, err, code = self.ssh.run_sudo_command(
-            self._container_run_cmd(port, ingress_ip))
-        if code != 0 and ingress_ip:
-            _, plain_err, plain_code = self.ssh.run_sudo_command(
-                self._container_run_cmd(port))
-            if plain_code != 0:
-                self._invalidate_snapshot()
+        try:
+            self.ssh.run_sudo_command(f"docker stop {self.container_name}")
+            self.ssh.run_sudo_command(f"docker rm -fv {self.container_name}")
+            _, err, code = self.ssh.run_sudo_command(
+                self._container_run_cmd(port, ingress_ip))
+            if code != 0 and ingress_ip:
+                _, plain_err, plain_code = self.ssh.run_sudo_command(
+                    self._container_run_cmd(port))
+                if plain_code != 0:
+                    raise RuntimeError(f"Failed to run the container: {err}")
+                raise RuntimeError(
+                    f"Failed to publish the ports on {ingress_ip} ({err}) - "
+                    "the container was restored without the binding")
+            if code != 0:
                 raise RuntimeError(f"Failed to run the container: {err}")
+            self.ssh.run_sudo_command(
+                f"docker network connect amnezia-dns-net {self.container_name} || true")
+            ready, _version, verdict = self._wait_for_core()
+            if not ready:
+                raise RuntimeError(
+                    "the container did not start after the recreation"
+                    + (f" ({verdict})" if verdict else ""))
+            return {'port': int(port)}
+        finally:
             self._invalidate_snapshot()
-            raise RuntimeError(
-                f"Failed to publish the ports on {ingress_ip} ({err}) - "
-                "the container was restored without the binding")
-        if code != 0:
-            self._invalidate_snapshot()
-            raise RuntimeError(f"Failed to run the container: {err}")
-        self.ssh.run_sudo_command(
-            f"docker network connect amnezia-dns-net {self.container_name} || true")
-        ready, _version, verdict = self._wait_for_core()
-        self._invalidate_snapshot()
-        if not ready:
-            raise RuntimeError(
-                "the container did not start after the recreation"
-                + (f" ({verdict})" if verdict else ""))
-        return {'port': int(port)}
 
     def install_protocol(self, port=443, site_name='yahoo.com', transport='tcp',
                          ingress_ip=None):
