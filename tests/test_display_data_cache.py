@@ -353,6 +353,182 @@ class DisplayCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls['n'], 1)
 
 
+    def test_writer_between_load_and_put_save_data_same_stat_not_cached(self):
+        stat = self.prime_with_generation()
+        peer_recovery.bump_display_generation(panel.DATA_FILE)
+        original_load = panel.load_data
+
+        def intervening_load():
+            doc = original_load()
+            writer_doc = original_load()
+            writer_doc['settings']['appearance']['title'] = 'BBBB'
+            panel.save_data(writer_doc)
+            self.restore_stat(stat)
+            return doc
+
+        with mock.patch.object(panel, 'load_data', intervening_load):
+            first = panel.load_display_data_cached()
+        self.assertEqual(self.title(first), 'AAAA')
+        second = panel.load_display_data_cached()
+        self.assertEqual(self.title(second), 'BBBB')
+
+    def test_writer_between_load_and_put_commit_same_stat_not_cached(self):
+        stat = self.prime_with_generation()
+        peer_recovery.bump_display_generation(panel.DATA_FILE)
+        original_load = panel.load_data
+
+        def intervening_load():
+            doc = original_load()
+            writer_doc = original_load()
+            writer_doc['settings']['appearance']['title'] = 'BBBB'
+            before = Path(panel.DATA_FILE).read_bytes()
+            store = peer_recovery.RecoveryStore(panel.DATA_FILE)
+            result = store.commit(
+                uuid.uuid4().hex, 'admin', 'test_kind',
+                panel.recovery_digest({'title': 'BBBB'}), before, writer_doc)
+            self.assertEqual(result['status'], 'success')
+            self.restore_stat(stat)
+            return doc
+
+        with mock.patch.object(panel, 'load_data', intervening_load):
+            first = panel.load_display_data_cached()
+        self.assertEqual(self.title(first), 'AAAA')
+        second = panel.load_display_data_cached()
+        self.assertEqual(self.title(second), 'BBBB')
+
+    def test_cold_refill_storm_with_identical_stat_never_stale_after_writer(self):
+        stat = self.prime_with_generation()
+        peer_recovery.bump_display_generation(panel.DATA_FILE)
+        pairs = {('AAAA', 100), ('BBBB', 200)}
+        violations = []
+        errors = []
+        barrier = threading.Barrier(5)
+
+        def writer():
+            try:
+                barrier.wait(timeout=10)
+                for i in range(60):
+                    doc = panel.load_data()
+                    title, traffic = ('AAAA', 100) if i % 2 == 0 else ('BBBB', 200)
+                    doc['settings']['appearance']['title'] = title
+                    doc['users'][0]['traffic_used'] = traffic
+                    panel.save_data(doc)
+                    self.restore_stat(stat)
+            except Exception as exc:  # noqa: BLE001 - collected for assert below
+                errors.append(exc)
+
+        def reader():
+            try:
+                barrier.wait(timeout=10)
+                for _ in range(250):
+                    doc = panel.load_display_data_cached()
+                    pair = (self.title(doc), doc['users'][0]['traffic_used'])
+                    if pair not in pairs:
+                        violations.append(pair)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer)]
+        threads += [threading.Thread(target=reader) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=180)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(violations, [])
+        self.assertEqual(self.title(panel.load_display_data_cached()), 'BBBB')
+
+
+    def test_writer_between_load_and_put_save_data_same_stat_not_cached(self):
+        # Regression (review HIGH): a save_data writer landing between the
+        # refill load_data() and display_cache_put, with mtime/size forced
+        # back to the primed values, must not let the stale in-flight
+        # document be stored under the writer's new generation.
+        stat_tuple = self.prime_with_generation()
+        peer_recovery.bump_display_generation(panel.DATA_FILE)
+        original = panel.load_data
+
+        def intervening_load():
+            doc = original()
+            writer_doc = original()
+            writer_doc['settings']['appearance']['title'] = 'BBBB'
+            panel.save_data(writer_doc)
+            self.restore_stat(stat_tuple)
+            return doc
+
+        with mock.patch.object(panel, 'load_data', intervening_load):
+            first = panel.load_display_data_cached()
+        self.assertEqual(self.title(first), 'AAAA')
+        second = panel.load_display_data_cached()
+        self.assertEqual(self.title(second), 'BBBB')
+
+    def test_writer_between_load_and_put_commit_same_stat_not_cached(self):
+        # Same race with a RecoveryStore.commit writer between load and put.
+        stat_tuple = self.prime_with_generation()
+        peer_recovery.bump_display_generation(panel.DATA_FILE)
+        original = panel.load_data
+
+        def intervening_load():
+            doc = original()
+            writer_doc = original()
+            writer_doc['settings']['appearance']['title'] = 'BBBB'
+            before = Path(panel.DATA_FILE).read_bytes()
+            store = peer_recovery.RecoveryStore(panel.DATA_FILE)
+            result = store.commit(
+                uuid.uuid4().hex, 'admin', 'test_kind',
+                panel.recovery_digest({'title': 'BBBB'}), before, writer_doc)
+            self.assertEqual(result['status'], 'success')
+            self.restore_stat(stat_tuple)
+            return doc
+
+        with mock.patch.object(panel, 'load_data', intervening_load):
+            first = panel.load_display_data_cached()
+        self.assertEqual(self.title(first), 'AAAA')
+        second = panel.load_display_data_cached()
+        self.assertEqual(self.title(second), 'BBBB')
+
+    def test_parallel_cold_refill_with_identical_stat_never_stale_after_writer(self):
+        # Storm coverage for the refill race: readers refill a cold cache
+        # while the writer rewrites with mtime/size forced identical.
+        stat_tuple = self.prime_with_generation()
+        peer_recovery.bump_display_generation(panel.DATA_FILE)
+        pairs = {('AAAA', 100), ('BBBB', 200)}
+        violations = []
+        last_title = {}
+        barrier = threading.Barrier(5)
+
+        def writer():
+            barrier.wait(timeout=10)
+            for i in range(40):
+                title, traffic = ('AAAA', 100) if i % 2 == 0 else ('BBBB', 200)
+                doc = panel.load_data()
+                doc['settings']['appearance']['title'] = title
+                doc['users'][0]['traffic_used'] = traffic
+                panel.save_data(doc)
+                self.restore_stat(stat_tuple)
+                last_title['t'] = title
+
+        def reader():
+            barrier.wait(timeout=10)
+            for _ in range(200):
+                doc = panel.load_display_data_cached()
+                pair = (self.title(doc), doc['users'][0]['traffic_used'])
+                if pair not in pairs:
+                    violations.append(pair)
+
+        threads = [threading.Thread(target=writer)]
+        threads += [threading.Thread(target=reader) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=180)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(violations, [])
+        final = panel.load_display_data_cached()
+        self.assertEqual(self.title(final), last_title['t'])
+
+
 if __name__ == '__main__':
     unittest.main()
 

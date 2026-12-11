@@ -84,19 +84,28 @@ def display_cache_get(path):
         return copy.deepcopy(document)
 
 
-def display_cache_put(path, document, mtime_ns, size):
-    """Store a deepcopy under the current generation if the file still
-    carries exactly the caller's stat. Returns True when stored."""
+def display_cache_put(path, document, mtime_ns, size, expected_generation):
+    """Store a deepcopy under expected_generation if the file still
+    carries exactly the caller's stat and no writer bumped the generation
+    since the caller captured it before its read. Returns True when stored.
+
+    Capturing the generation before the read is what closes the refill
+    race: a writer landing between load and put changes the generation,
+    so the stale in-flight document is refused instead of being stored
+    under the writer's new generation.
+    """
     key = _display_key(path)
     with STATE_FILE_LOCK:
+        if _DISPLAY_GENERATIONS.get(key, 0) != expected_generation:
+            return False
         try:
             st = os.stat(key)
         except OSError:
             return False
         if st.st_mtime_ns != mtime_ns or st.st_size != size:
             return False
-        generation = _DISPLAY_GENERATIONS.get(key, 0)
-        _DISPLAY_CACHE[key] = (generation, mtime_ns, size, copy.deepcopy(document))
+        _DISPLAY_CACHE[key] = (expected_generation, mtime_ns, size,
+                               copy.deepcopy(document))
         return True
 
 

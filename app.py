@@ -757,7 +757,7 @@ from peer_accounting import guard_user_deletions, ownership_rows
 from peer_recovery import (RecoveryStore, RecoveryError, PanelLease, STATE_FILE_LOCK,
                            GENERATION, digest as recovery_digest, orphan_scope, validate_backup,
                            migrate_recovery_snapshots, bump_display_generation,
-                           display_cache_get, display_cache_put)
+                           display_cache_get, display_cache_put, display_generation)
 from peer_recovery import verify_awg_peer_absent, check_create_journal, require_repair_target, DISASTER_HOLD
 from peer_finalization import (
     FinalizationError,
@@ -3882,6 +3882,10 @@ def load_display_data_cached():
     cached = display_cache_get(path)
     if cached is not None:
         return cached
+    # Capture BEFORE the read: a writer landing between load and put
+    # bumps the generation, and put must then refuse the stale document
+    # instead of storing it under the writer's new generation.
+    expected_generation = display_generation(path)
     try:
         before = os.stat(path)
     except OSError:
@@ -3893,7 +3897,8 @@ def load_display_data_cached():
         return data
     if (after.st_mtime_ns, after.st_size) != (before.st_mtime_ns, before.st_size):
         return data
-    display_cache_put(path, data, after.st_mtime_ns, after.st_size)
+    display_cache_put(path, data, after.st_mtime_ns, after.st_size,
+                      expected_generation)
     return data
 
 
