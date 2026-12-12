@@ -757,6 +757,49 @@ class CascadeTests(unittest.TestCase):
         # The donor check has no time left: the answer is deadline, not in_use.
         self.assertEqual(row['status'], 'deadline')
 
+    def test_a_registered_gateway_without_files_is_not_a_candidate(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+
+        def seed(state):
+            record = ws.proto_record(state, 'srv-b', 'awg3')
+            record['warp']['registered'] = True
+            record['warp']['conf_hash'] = 'old-hash'
+        self.store.mutate(seed)
+        rows = run_coro(self.runtime.probe_sources(0, 'srv-a'))
+        self.assertEqual(rows[0]['status'], 'in_use')
+        self.assertEqual(rows[0]['reason'], 'registered')
+
+    def test_a_gateway_with_a_stale_link_is_not_a_candidate(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+
+        def seed(state):
+            record = ws.proto_record(state, 'srv-b', 'awg3')
+            record['warp_link'] = {'active': True, 'stale': 'dataplane_down'}
+        self.store.mutate(seed)
+        rows = run_coro(self.runtime.probe_sources(0, 'srv-a'))
+        self.assertEqual(rows[0]['status'], 'in_use')
+        self.assertEqual(rows[0]['reason'], 'in_use')
+
+    def test_a_registered_gateway_is_skipped_and_its_state_stays_intact(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.add_server('srv-c', ['awg3'])
+        self.world.api['srv-a'] = False
+
+        def seed(state):
+            record = ws.proto_record(state, 'srv-b', 'awg3')
+            record['warp']['registered'] = True
+            record['warp']['conf_hash'] = 'old-hash'
+        self.store.mutate(seed)
+        self.install('awg3')
+        self.assertEqual(self.world.registers, [('srv-c', 'awg3')])
+        untouched = self.record('awg3', 'srv-b')
+        self.assertTrue(untouched['warp']['registered'])
+        self.assertEqual(untouched['warp']['conf_hash'], 'old-hash')
+        self.assertIsNone(ws.warp_link(untouched))
+
     def test_stage_map_is_monotonic_and_covers_the_cascade(self):
         import app as panel
         steps = panel.WARP_INSTALL_STAGES

@@ -720,6 +720,21 @@ class WarpRuntime:
         return [(candidate, manager, bundle)
                 for _rank, candidate, manager, bundle in ranked]
 
+    def _gateway_state(self, uid, protocol):
+        """Why an instance cannot be a registration gateway, or ''.
+
+        ТЗ §6.4: a gateway is a running instance with no identity, no active
+        link and no registered state. A link is active even when marked stale;
+        an instance whose profile files were deleted but whose link record
+        survived must not receive a second account:
+        """
+        record = ws.proto_record(self.state_store.load(), uid, protocol)
+        if ws.warp_link(record):
+            return 'in_use'
+        if (record.get('warp') or {}).get('registered'):
+            return 'registered'
+        return ''
+
     async def _probe_source_row(self, source, protocols, budget=None):
         """One candidate server, read-only: what it can offer and why not."""
         src_uid = ws._norm_uid(source.get('uid') or '')
@@ -781,6 +796,10 @@ class WarpRuntime:
                            reason='in_use')
                 return row
             proto = running[0]
+            blocked = self._gateway_state(src_uid, proto)
+            if blocked:
+                row.update(status='in_use', protocol=proto, reason=blocked)
+                return row
             reachable = await asyncio.to_thread(
                 self._registration_api_reachable, managers[proto], proto,
                 _left(deadline, 25))
@@ -1040,6 +1059,12 @@ class WarpRuntime:
                     'created': 'no'}
         if self._conf_present(manager, protocol):
             return {'bundle': None, 'error': None, 'reason': 'not_empty',
+                    'created': 'no'}
+        # The discovery row may be stale: re-read the state right before any
+        # work, so a link or a stored registration cannot be overwritten.
+        blocked = self._gateway_state(row['uid'], protocol)
+        if blocked:
+            return {'bundle': None, 'error': None, 'reason': blocked,
                     'created': 'no'}
         reachable = await asyncio.to_thread(
             self._registration_api_reachable, manager, protocol)
