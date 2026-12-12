@@ -555,16 +555,24 @@ class WarpRuntime:
             return True if self._container_running(manager, protocol) else False
         return None
 
-    def _account_present(self, manager, protocol):
+    def _account_present(self, manager, protocol, timeout=60):
         """Whether account.toml exists at all, even without warp0.conf.
 
         A gateway must have no identity: an orphan account with no generated
         profile is not empty and must not be reused for a new registration.
+        ``test -f`` is three-valued: 0 exists, 1 absent, anything else is an
+        error and must stop the operation before any registration.
         """
         warp_dir = self._dir(manager, protocol)
-        _out, _err, code = self._sh(
-            manager, protocol, 'test -f %s/account.toml' % warp_dir)
-        return code == 0
+        _out, err, code = self._sh(
+            manager, protocol, 'test -f %s/account.toml' % warp_dir,
+            timeout=timeout)
+        if code == 0:
+            return True
+        if code == 1:
+            return False
+        raise RuntimeError('cannot check account.toml of %s: %s'
+                           % (protocol, err))
 
     def _snapshot_target(self, manager, protocol):
         """Current identity files of a target, byte for byte, before a write.
@@ -577,11 +585,15 @@ class WarpRuntime:
         warp_dir = self._dir(manager, protocol)
         for name in ('account.toml', 'warp0.conf', 'client_id'):
             path = '%s/%s' % (warp_dir, name)
-            _out, _err, code = self._sh(
+            _out, err, code = self._sh(
                 manager, protocol, 'test -f %s' % path)
-            if code != 0:
+            if code == 1:
                 snapshot[name] = None
                 continue
+            if code != 0:
+                raise RuntimeError(
+                    'cannot snapshot %s/%s: test -f failed: %s'
+                    % (protocol, name, err))
             out, err, code = self._sh(
                 manager, protocol, 'cat %s' % path)
             if code != 0:
@@ -614,6 +626,11 @@ class WarpRuntime:
             path = '%s/%s' % (warp_dir, name)
             _out, _err, exists = self._sh(
                 manager, protocol, 'test -f %s' % path)
+            if exists not in (0, 1):
+                logger.warning("warp rollback of %s/%s cannot be verified",
+                               protocol, name)
+                ok = False
+                continue
             if text is None:
                 if exists == 0:
                     logger.warning("warp rollback of %s/%s left a file",
@@ -840,7 +857,8 @@ class WarpRuntime:
                            reason='in_use')
                 return row
             proto = running[0]
-            if self._account_present(managers[proto], proto):
+            if self._account_present(managers[proto], proto,
+                                     _left(deadline, 60)):
                 # An orphan account without a generated profile is not an
                 # empty gateway: generate would reuse it with no registration.
                 row.update(status='in_use', protocol=proto,

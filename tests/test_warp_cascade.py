@@ -856,6 +856,54 @@ class CascadeTests(unittest.TestCase):
         self.assertEqual(self.record()['warp']['profile_origin']['kind'],
                          'local')
 
+    def test_snapshot_test_f_error_is_not_absence(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.put_identity('srv-a', 'awg3')
+        manager = FakeManager(FakeSSH(self.world, 'srv-a'))
+        original = self.runtime._sh
+
+        def flaky(manager, protocol, script, timeout=60):
+            if 'test -f' in script:
+                return '', 'transport error', -1
+            return original(manager, protocol, script, timeout)
+        self.runtime._sh = flaky
+        with self.assertRaises(RuntimeError):
+            self.runtime._snapshot_target(manager, 'awg3')
+
+    def test_account_presence_error_is_not_an_empty_gateway(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        manager = FakeManager(FakeSSH(self.world, 'srv-b'))
+        original = self.runtime._sh
+
+        def flaky(manager, protocol, script, timeout=60):
+            if 'test -f' in script and 'account.toml' in script:
+                return '', 'transport error', -1
+            return original(manager, protocol, script, timeout)
+        self.runtime._sh = flaky
+        with self.assertRaises(RuntimeError):
+            self.runtime._account_present(manager, 'awg3')
+        rows = run_coro(self.runtime.probe_sources(0, 'srv-a'))
+        self.assertNotEqual(rows[0]['status'], 'can_register')
+
+    def test_account_check_uses_the_probe_budget(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        server = self.world.data['servers'][1]
+        seen = []
+
+        def account(manager, protocol, timeout=60):
+            seen.append(timeout)
+            return False
+        self.runtime._account_present = account
+        self.runtime._read_identity_bundle = lambda *a, **k: None
+        self.runtime._registration_api_reachable = (
+            lambda manager, protocol, timeout=25: True)
+        self.runtime._quota_gate = lambda uid: False
+        run_coro(self.runtime._probe_source_row(server, ['awg3'], 7))
+        self.assertTrue(seen)
+        self.assertTrue(all(1 <= value <= 7 for value in seen), seen)
+
     def test_stage_map_is_monotonic_and_covers_the_cascade(self):
         import app as panel
         steps = panel.WARP_INSTALL_STAGES
