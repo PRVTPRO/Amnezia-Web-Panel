@@ -2102,7 +2102,12 @@ echo "client_id=$client"
         """(bound, stale): whether the live configuration egresses through
         the tunnel, and whether its outbound no longer is the identity on
         disk, as after a restore from backup or a new registration."""
-        live = [item for item in (self._get_server_json(timeout) or {}).get('outbounds') or []
+        config = self._get_server_json(timeout)
+        if config is None:
+            # Unreadable is not "no tunnel": the caller must treat the live
+            # state as unknown, not copy an identity that may be active.
+            raise RuntimeError('Xray live config is unavailable')
+        live = [item for item in config.get('outbounds') or []
                 if ws.is_warp_outbound(item)]
         if not live:
             return False, False

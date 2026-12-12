@@ -111,7 +111,14 @@ class FakeSSH:
         if 'test -s' in command:
             return '', '', 0 if self.world.has_identity(*key) else 1
         if 'test -f' in command:
-            name = 'account.toml' if 'account.toml' in command else 'warp0.conf'
+            if 'account.toml' in command:
+                name = 'account.toml'
+            elif 'warp0.conf' in command:
+                name = 'warp0.conf'
+            elif 'client_id' in command:
+                name = 'client_id'
+            else:
+                name = 'warp0.conf'
             present = bool(self.world.files.get((self.uid, proto, name)))
             return '', '', 0 if present else 1
         if 'wgcf register' in command:
@@ -799,6 +806,55 @@ class CascadeTests(unittest.TestCase):
         self.assertTrue(untouched['warp']['registered'])
         self.assertEqual(untouched['warp']['conf_hash'], 'old-hash')
         self.assertIsNone(ws.warp_link(untouched))
+
+    def test_a_gateway_with_an_orphan_account_only_is_not_a_candidate(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.add_server('srv-c', ['awg3'])
+        self.world.api['srv-a'] = False
+        self.world.files[('srv-b', 'awg3', 'account.toml')] = ACCOUNT
+        rows = run_coro(self.runtime.probe_sources(0, 'srv-a'))
+        self.assertEqual(rows[0]['status'], 'in_use')
+        self.assertEqual(rows[0]['reason'], 'not_empty')
+        self.install('awg3')
+        self.assertEqual(self.world.registers, [('srv-c', 'awg3')])
+        self.assertEqual(self.world.files[('srv-b', 'awg3', 'account.toml')],
+                         ACCOUNT)
+
+    def test_snapshot_read_error_stops_before_any_write(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.put_identity('srv-a', 'awg3')
+        manager = FakeManager(FakeSSH(self.world, 'srv-a'))
+        original = self.runtime._sh
+
+        def flaky(manager, protocol, script, timeout=60):
+            if 'cat ' in script and 'account.toml' in script:
+                return '', 'permission denied', 1
+            return original(manager, protocol, script, timeout)
+        self.runtime._sh = flaky
+        with self.assertRaises(RuntimeError):
+            self.runtime._snapshot_target(manager, 'awg3')
+        self.assertEqual(self.world.scripts, [])
+
+    def test_a_remote_candidate_whose_hash_changed_is_skipped(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.put_identity('srv-b', 'awg3')
+        original = self.runtime._read_identity_bundle
+        reads = {'n': 0}
+
+        def changed(manager, protocol, uid='', timeout=60, deadline=None):
+            bundle = original(manager, protocol, uid, timeout, deadline)
+            if manager.ssh.uid == 'srv-b' and bundle:
+                reads['n'] += 1
+                if reads['n'] > 1:
+                    bundle = dict(bundle, conf_hash='changed-hash')
+            return bundle
+        self.runtime._read_identity_bundle = changed
+        self.install('awg3')
+        self.assertEqual(self.world.registers, [('srv-a', 'awg3')])
+        self.assertEqual(self.record()['warp']['profile_origin']['kind'],
+                         'local')
 
     def test_stage_map_is_monotonic_and_covers_the_cascade(self):
         import app as panel

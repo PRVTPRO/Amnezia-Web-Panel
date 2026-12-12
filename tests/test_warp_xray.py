@@ -994,7 +994,9 @@ class XrayManagerWarpTests(unittest.TestCase):
 
     def test_stale_means_the_configuration_no_longer_matches_the_identity(self):
         self.assertFalse(self.manager.warp_bound())
-        self.assertEqual(self.manager.warp_stale(), (False, False))
+        self.host.files.pop(CONFIG_PATH, None)
+        with self.assertRaises(RuntimeError):
+            self.manager.warp_stale()
         self.host.files[CONFIG_PATH] = json.dumps(bound_config())
         self.assertEqual(self.manager.warp_stale(), (True, True))    # no identity at all
         self.with_identity()
@@ -2033,6 +2035,16 @@ class XrayRuntimeTests(unittest.TestCase):
         self.assertIsNone(ws.warp_link(record))
         self.assertEqual(record['warp']['repair_state']['last_error'],
                          'srv_warp_identity_in_use')
+
+    def test_unreadable_live_config_is_unknown_not_inactive(self):
+        self.with_identity()
+        self.host.files.pop(CONFIG_PATH, None)
+        manager = _manager(self.host, 'xray')
+        with self.assertRaises(RuntimeError):
+            manager.warp_stale()
+        self.assertEqual(
+            self.runtime._donor_live_state('other-uid', 'xray', manager),
+            'unknown')
 
     def test_repair_of_a_registered_instance_that_is_not_linked_costs_nothing(self):
         self.with_identity()

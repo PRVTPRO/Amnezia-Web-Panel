@@ -557,6 +557,8 @@ class WarpImportAccountingTests(unittest.TestCase):
             'awg_manager_factory': lambda ssh: mock.MagicMock(),
             '_container_running': lambda m, p: True,
             '_write_imported_profile': lambda m, p, a, pf, client='': 'deadbeef',
+            '_snapshot_target': lambda m, p: {
+                'account.toml': None, 'warp0.conf': None, 'client_id': None},
             '_donor_live_state': lambda uid, p, m: 'inactive',
             '_read_warp_file': lambda m, p, name: '',
             'job_end': mock.MagicMock(),
@@ -662,6 +664,79 @@ class WarpImportActiveTargetTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code,
                          'srv_warp_registered_unlink_first')
         write.assert_not_called()
+
+
+class WarpImportIdentityGuardTests(unittest.TestCase):
+    """The manual import follows the same one-identity rule as the cascade."""
+
+    def setUp(self):
+        self.runtime = panel.warp_runtime
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.store = WarpStateStore(os.path.join(self.tmp, 'warp_state.json'))
+        self.old_store = self.runtime.state_store
+        self.runtime.state_store = self.store
+        self.addCleanup(setattr, self.runtime, 'state_store', self.old_store)
+        self.data = {'servers': [
+            server_record('target-uid', 'Blocked', {'awg3': {}}),
+            server_record('source-uid', 'Open', {'awg3': {}}),
+        ]}
+        self.write = mock.MagicMock(return_value='deadbeef')
+        patches = (
+            ('load_data', lambda: self.data),
+            ('get_ssh', lambda server: object()),
+            ('awg_manager_factory', lambda ssh: mock.MagicMock()),
+            ('_container_running', lambda m, p: True),
+            ('_source_profile',
+             lambda m, p, reuse=True, uid=None, source='import_source',
+             allow_register=False, timeout=60, deadline=None: ('ACC',
+                                                              'PROFILE')),
+            ('_read_warp_file', lambda m, p, name, timeout=60: ''),
+            ('_snapshot_target', lambda m, p: {
+                'account.toml': None, 'warp0.conf': None, 'client_id': None}),
+            ('_write_imported_profile', self.write),
+            ('_profile_proof', lambda m, p: 1),
+            ('job_end', mock.MagicMock()),
+        )
+        for name, replacement in patches:
+            patcher = mock.patch.object(self.runtime, name, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def digest(self):
+        return self.runtime._identity_hash('PROFILE')
+
+    def test_active_identity_on_a_third_server_refuses_the_import(self):
+        def seed(state):
+            record = panel.proto_record(state, 'other-uid', 'awg3')
+            record['warp']['conf_hash'] = self.digest()
+            record['warp_link'] = {'active': True}
+        self.store.mutate(seed)
+        patcher = mock.patch.object(
+            self.runtime, '_donor_live_state',
+            lambda uid, p, m, timeout=60, deadline=None: 'inactive')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with self.assertRaises(panel.SrvWarpError) as ctx:
+            asyncio.run(self.runtime.import_profile(
+                0, 'target-uid', 'source-uid', protocol='awg3'))
+        self.assertEqual(ctx.exception.code, 'srv_warp_identity_in_use')
+        self.write.assert_not_called()
+
+    def test_donor_linked_between_the_checks_refuses_the_import(self):
+        calls = {'n': 0}
+
+        def live(uid, p, m, timeout=60, deadline=None):
+            calls['n'] += 1
+            return 'inactive' if calls['n'] == 1 else 'active'
+        patcher = mock.patch.object(self.runtime, '_donor_live_state', live)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with self.assertRaises(panel.SrvWarpError) as ctx:
+            asyncio.run(self.runtime.import_profile(
+                0, 'target-uid', 'source-uid', protocol='awg3'))
+        self.assertEqual(ctx.exception.code, 'srv_warp_source_in_use')
+        self.write.assert_not_called()
 
 
 if __name__ == '__main__':

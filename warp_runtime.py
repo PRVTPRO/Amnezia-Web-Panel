@@ -555,22 +555,52 @@ class WarpRuntime:
             return True if self._container_running(manager, protocol) else False
         return None
 
+    def _account_present(self, manager, protocol):
+        """Whether account.toml exists at all, even without warp0.conf.
+
+        A gateway must have no identity: an orphan account with no generated
+        profile is not empty and must not be reused for a new registration.
+        """
+        warp_dir = self._dir(manager, protocol)
+        _out, _err, code = self._sh(
+            manager, protocol, 'test -f %s/account.toml' % warp_dir)
+        return code == 0
+
     def _snapshot_target(self, manager, protocol):
-        """Current identity files of a target, byte for byte, before a write."""
-        return {name: (self._read_warp_file(manager, protocol, name) or '')
-                for name in ('account.toml', 'warp0.conf', 'client_id')}
+        """Current identity files of a target, byte for byte, before a write.
+
+        ``None`` means the file was absent, ``''`` a present empty file. A read
+        error raises before the candidate is written: a failed restore must
+        never delete an identity it could not read.
+        """
+        snapshot = {}
+        warp_dir = self._dir(manager, protocol)
+        for name in ('account.toml', 'warp0.conf', 'client_id'):
+            path = '%s/%s' % (warp_dir, name)
+            _out, _err, code = self._sh(
+                manager, protocol, 'test -f %s' % path)
+            if code != 0:
+                snapshot[name] = None
+                continue
+            out, err, code = self._sh(
+                manager, protocol, 'cat %s' % path)
+            if code != 0:
+                raise RuntimeError(
+                    'cannot snapshot %s/%s: %s' % (protocol, name, err))
+            snapshot[name] = out or ''
+        return snapshot
 
     def _restore_target(self, manager, protocol, snapshot):
-        """Put the target back: files it had are rewritten, others removed.
+        """Put the target back: present files are rewritten, absent removed.
 
-        Returns True only when the files read back equal the snapshot: a
-        half-restored identity must stop the cascade instead of passing as a
+        Returns True only when the target reads back exactly as the snapshot:
+        a half-restored identity must stop the cascade instead of passing as a
         working target.
         """
         warp_dir = self._dir(manager, protocol)
         ok = True
         for name, text in (snapshot or {}).items():
-            if text:
+            if text is not None:
                 _out, err, code = self._write_identity_file(
                     manager, protocol, name, text)
             else:
@@ -581,8 +611,22 @@ class WarpRuntime:
                                protocol, name, err)
                 ok = False
         for name, text in (snapshot or {}).items():
+            path = '%s/%s' % (warp_dir, name)
+            _out, _err, exists = self._sh(
+                manager, protocol, 'test -f %s' % path)
+            if text is None:
+                if exists == 0:
+                    logger.warning("warp rollback of %s/%s left a file",
+                                   protocol, name)
+                    ok = False
+                continue
+            if exists != 0:
+                logger.warning("warp rollback of %s/%s lost the file",
+                               protocol, name)
+                ok = False
+                continue
             current = self._read_warp_file(manager, protocol, name)
-            if (current or '') != (text or ''):
+            if (current or '') != text:
                 logger.warning("warp rollback of %s/%s did not stick",
                                protocol, name)
                 ok = False
@@ -796,6 +840,12 @@ class WarpRuntime:
                            reason='in_use')
                 return row
             proto = running[0]
+            if self._account_present(managers[proto], proto):
+                # An orphan account without a generated profile is not an
+                # empty gateway: generate would reuse it with no registration.
+                row.update(status='in_use', protocol=proto,
+                           reason='not_empty')
+                return row
             blocked = self._gateway_state(src_uid, proto)
             if blocked:
                 row.update(status='in_use', protocol=proto, reason=blocked)
@@ -1057,7 +1107,7 @@ class WarpRuntime:
         if self._strict_container_state(manager, protocol) is not True:
             return {'bundle': None, 'error': None, 'reason': 'not_running',
                     'created': 'no'}
-        if self._conf_present(manager, protocol):
+        if self._account_present(manager, protocol):
             return {'bundle': None, 'error': None, 'reason': 'not_empty',
                     'created': 'no'}
         # The discovery row may be stale: re-read the state right before any
@@ -1256,6 +1306,13 @@ class WarpRuntime:
                     self._read_identity_bundle, source_manager, row['protocol'])
                 if not bundle:
                     continue
+                if bundle.get('conf_hash') != digest:
+                    # The donor's profile changed after discovery: the lock and
+                    # the conflict check above were for another identity.
+                    report('skip', 'source_skip kind=remote source_uid=%s '
+                           'source_protocol=%s reason=identity_changed'
+                           % (row['uid'], row['protocol']))
+                    continue
                 report('remote', 'profile_path target=%s kind=remote '
                        'source_uid=%s source_protocol=%s'
                        % (protocol, row['uid'], row['protocol']))
@@ -1401,6 +1458,12 @@ class WarpRuntime:
         container = manager._container_name(protocol)
         target = '%s/%s' % (self._dir(manager, protocol), name)
         payload = str(text or '').rstrip('\n')
+        if not payload:
+            # A present empty file must stay empty; a heredoc would add a
+            # newline and break the byte-for-byte rollback.
+            script = ("docker exec -i %s sh -c ': > %s && chmod 600 %s'"
+                      % (container, target, target))
+            return manager.ssh.run_sudo_script(script, timeout=60)
         script = (
             "docker exec -i %s sh -c 'cat > %s && chmod 600 %s'"
             " <<'__WARP_IDENTITY_EOF__'\n%s\n__WARP_IDENTITY_EOF__\n"
@@ -2070,11 +2133,28 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                     skipped.append(proto)
                     continue
                 report('profile', 'writing the WARP profile to %s' % proto)
-                snapshot = await asyncio.to_thread(
-                    self._snapshot_target, manager, proto)
                 digest = self._identity_hash(profile)
-                try:
-                    async with _identity_guard(digest):
+                async with _identity_guard(digest):
+                    # The donor may have been linked, or its live state may
+                    # have become unreadable, after the first check; the
+                    # identity may already be active on a third server.
+                    live = await asyncio.to_thread(
+                        self._donor_live_state, src_uid, source_proto,
+                        source_manager)
+                    if live == 'active':
+                        raise ws.SrvWarpError('srv_warp_source_in_use', 409)
+                    if live == 'unknown':
+                        raise ws.SrvWarpError(
+                            'srv_warp_source_unreachable', 502)
+                    if ws.find_active_identity_conflict(
+                            self.state_store.load(), digest, target_uid):
+                        raise ws.SrvWarpError(
+                            'srv_warp_identity_in_use', 409)
+                    # Taken only after both checks: a failed snapshot must not
+                    # trigger a restore of files that were never written.
+                    snapshot = await asyncio.to_thread(
+                        self._snapshot_target, manager, proto)
+                    try:
                         conf_hash = await asyncio.to_thread(
                             self._write_imported_profile, manager, proto,
                             account, profile, client_id)
@@ -2082,11 +2162,12 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                                'verifying the WARP handshake on %s' % proto)
                         stamp = await asyncio.to_thread(
                             self._profile_proof, manager, proto)
-                except Exception:
-                    if not await asyncio.to_thread(
-                            self._restore_target, manager, proto, snapshot):
-                        raise ws.SrvWarpError('srv_warp_install_failed', 502)
-                    raise
+                    except Exception:
+                        if not await asyncio.to_thread(
+                                self._restore_target, manager, proto, snapshot):
+                            raise ws.SrvWarpError(
+                                'srv_warp_install_failed', 502)
+                        raise
                 if stamp is None:
                     # A rejected candidate must leave the target as it was,
                     # including an identity it had before the import.
