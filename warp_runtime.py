@@ -436,7 +436,7 @@ class WarpRuntime:
             " else echo WARP_MARKER=missing; fi\n"
         ) % (table, table, ws.marker_path(protocol))
 
-    def _warp_dataplane(self, manager, protocol):
+    def _warp_dataplane(self, manager, protocol, timeout=60):
         """Read the WARP dataplane facts of one instance container.
 
         ``known`` says whether the probe actually ran: a failed command or an
@@ -445,7 +445,8 @@ class WarpRuntime:
         """
         try:
             out, err, code = self._sh(
-                manager, protocol, self._warp_probe_script(protocol))
+                manager, protocol, self._warp_probe_script(protocol),
+                timeout=timeout)
         except Exception as exc:
             return {'up': False, 'known': False, 'facts': {},
                     'detail': str(exc)[:200]}
@@ -596,7 +597,7 @@ class WarpRuntime:
                 except Exception:
                     logger.warning("warp staging cleanup failed", exc_info=True)
 
-    def _read_identity_bundle(self, manager, protocol, uid=''):
+    def _read_identity_bundle(self, manager, protocol, uid='', timeout=60):
         """A complete, sanitized identity read without touching the source.
 
         Only stored files are read: no ``wgcf`` call happens here, so a donor
@@ -619,14 +620,15 @@ class WarpRuntime:
         return {
             'account': account,
             'profile': profile,
-            'client_id': self._read_warp_file(manager, protocol, 'client_id') or '',
+            'client_id': self._read_warp_file(manager, protocol, 'client_id',
+                                               timeout) or '',
             'conf_hash': self._identity_hash(profile),
             'source_uid': '',
             'source_protocol': protocol,
             'kind': '',
         }
 
-    def _donor_live_state(self, server_uid, protocol, manager):
+    def _donor_live_state(self, server_uid, protocol, manager, timeout=60):
         """'active', 'inactive' or 'unknown' for a donation candidate.
 
         A recorded link is active even when marked stale, and a live tunnel
@@ -641,7 +643,7 @@ class WarpRuntime:
             if _is_xray(protocol):
                 bound, _stale = manager.warp_stale()
                 return 'active' if bound else 'inactive'
-            probe = self._warp_dataplane(manager, protocol)
+            probe = self._warp_dataplane(manager, protocol, timeout)
             if probe.get('known') is False:
                 return 'unknown'
             return 'active' if probe.get('up') else 'inactive'
@@ -690,7 +692,7 @@ class WarpRuntime:
         return [(candidate, manager, bundle)
                 for _rank, candidate, manager, bundle in ranked]
 
-    async def _probe_source_row(self, source, protocols):
+    async def _probe_source_row(self, source, protocols, budget=None):
         """One candidate server, read-only: what it can offer and why not."""
         src_uid = ws._norm_uid(source.get('uid') or '')
         row = {
@@ -705,6 +707,10 @@ class WarpRuntime:
             'reason': 'unreachable',
         }
         try:
+            # Each server gets its own bounded budget: the SSH calls below
+            # carry it, so a slow host cannot outlive the discovery window.
+            budget = CASCADE_SOURCE_PROBE_TIMEOUT if budget is None else budget
+            timeout = max(5, int(budget))
             managers = {proto: await self._manager(source, proto)
                         for proto in protocols}
             running = [proto for proto in protocols
@@ -716,13 +722,15 @@ class WarpRuntime:
             bundles = {}
             for proto in running:
                 bundle = await asyncio.to_thread(
-                    self._read_identity_bundle, managers[proto], proto)
+                    self._read_identity_bundle, managers[proto], proto, '',
+                    timeout)
                 if bundle:
                     bundles[proto] = bundle
             inactive = []
             for proto, bundle in bundles.items():
                 live = await asyncio.to_thread(
-                    self._donor_live_state, src_uid, proto, managers[proto])
+                    self._donor_live_state, src_uid, proto, managers[proto],
+                    timeout)
                 if live == 'inactive':
                     inactive.append((proto, bundle))
                     row['usable_protocols'].append(proto)
@@ -739,7 +747,8 @@ class WarpRuntime:
                 return row
             proto = running[0]
             reachable = await asyncio.to_thread(
-                self._registration_api_reachable, managers[proto], proto)
+                self._registration_api_reachable, managers[proto], proto,
+                timeout)
             if reachable is False:
                 row.update(status='blocked', protocol=proto, reason='blocked')
                 return row
@@ -783,7 +792,16 @@ class WarpRuntime:
                     # wait_for would free the concurrency slot while the
                     # worker thread still runs, allowing more than four live
                     # connections.
-                    return await self._probe_source_row(source, protocols)
+                    remaining = (deadline - time.monotonic()
+                                 if deadline else CASCADE_SOURCE_PROBE_TIMEOUT)
+                    if remaining <= 0:
+                        return {'uid': source.get('uid') or '',
+                                'status': 'deadline', 'reason': 'deadline',
+                                'protocols': protocols, 'usable_protocols': [],
+                                'protocol': None, 'conf_hash': ''}
+                    budget = min(CASCADE_SOURCE_PROBE_TIMEOUT, remaining)
+                    return await self._probe_source_row(
+                        source, protocols, budget)
                 except Exception as exc:
                     logger.warning("warp source %s probe failed: %s",
                                    source.get('uid'), exc)
@@ -943,26 +961,26 @@ class WarpRuntime:
         _idx, server = self._server(data, None, row['uid'])
         if server is None:
             return {'bundle': None, 'error': None, 'reason': 'not_found',
-                    'created': False}
+                    'created': 'no'}
         protocol = row.get('protocol') or (row.get('protocols') or [None])[0]
         if not protocol:
             return {'bundle': None, 'error': None, 'reason': 'no_instance',
-                    'created': False}
+                    'created': 'no'}
         manager = await self._manager(server, protocol)
         if self._strict_container_state(manager, protocol) is not True:
             return {'bundle': None, 'error': None, 'reason': 'not_running',
-                    'created': False}
+                    'created': 'no'}
         if self._conf_present(manager, protocol):
             return {'bundle': None, 'error': None, 'reason': 'not_empty',
-                    'created': False}
+                    'created': 'no'}
         reachable = await asyncio.to_thread(
             self._registration_api_reachable, manager, protocol)
         if reachable is not True:
             return {'bundle': None, 'error': None, 'reason': 'api_unreachable',
-                    'created': False}
+                    'created': 'no'}
         if self._quota_gate(row['uid']):
             return {'bundle': None, 'error': 'srv_warp_quota_exhausted',
-                    'reason': 'quota_exhausted', 'created': False}
+                    'reason': 'quota_exhausted', 'created': 'no'}
         await asyncio.to_thread(self._ensure_wgcf, manager, protocol)
         report('gateway', 'registering a WARP profile on gateway %s/%s'
                % (row['uid'], protocol))
@@ -978,13 +996,18 @@ class WarpRuntime:
                       else 'api_unreachable'
                       if exc.code == 'srv_warp_register_api_unreachable'
                       else 'unknown')
+            # Only the two proven-before-registration failures guarantee that
+            # no account exists; anything else may have created one already.
+            created = ('no' if exc.code in ('srv_warp_quota_exhausted',
+                                            'srv_warp_register_api_unreachable')
+                       else 'unknown')
             return {'bundle': None, 'error': exc.code, 'reason': reason,
-                    'created': False}
+                    'created': created}
         bundle = await asyncio.to_thread(
             self._read_identity_bundle, manager, protocol)
         if not bundle:
             return {'bundle': None, 'error': 'srv_warp_register_failed',
-                    'reason': 'unknown', 'created': True}
+                    'reason': 'unknown', 'created': 'yes'}
         bundle['conf_hash'] = conf_hash or bundle['conf_hash']
         bundle['source_uid'] = row['uid']
         bundle['source_protocol'] = protocol
@@ -999,7 +1022,7 @@ class WarpRuntime:
         self._commit_identity(row['uid'], protocol, bundle,
                               bundle['conf_hash'], None, 'gateway')
         return {'bundle': bundle, 'error': None, 'reason': '',
-                'created': True}
+                'created': 'yes'}
 
     def _ask_client_id(self, manager, protocol):
         """Read the registration client id of the gateway's identity.
@@ -1016,9 +1039,31 @@ class WarpRuntime:
         getter = getattr(manager, 'warp_client_id', None)
         if callable(getter) and _is_xray(protocol):
             try:
-                return getter() or ''
+                getter()
             except Exception:
-                return ''
+                logger.warning("warp gateway client id lookup failed",
+                               exc_info=True)
+            # The sidecar is the contract: device, client id, ``required``.
+            # The getter may leave only the raw id, which the target's own
+            # reader would ignore.
+            side = self._read_warp_file(manager, protocol, 'client_id')
+            words = (side or '').split()
+            if len(words) >= 3:
+                return side if side.endswith('\n') else side + '\n'
+            if len(words) == 2:
+                return side.rstrip('\n') + '\nrequired\n'
+            if len(words) == 1:
+                account = self._read_warp_file(
+                    manager, protocol, 'account.toml')
+                device = ''
+                for line in (account or '').splitlines():
+                    key, _, value = line.partition('=')
+                    if key.strip() == 'device_id':
+                        device = value.strip().strip('\'"')
+                        break
+                if device:
+                    return '%s\n%s\nrequired\n' % (device, words[0])
+            return ''
         script = (XrayManager._WARP_CLIENT_ID
                   .replace('__DIR__', shlex.quote(
                       self._dir(manager, protocol)))
@@ -1091,8 +1136,7 @@ class WarpRuntime:
             if time.monotonic() > deadline:
                 break
             digest = row.get('conf_hash') or ''
-            lock = _identity_lock(digest)
-            with lock:
+            async with _identity_guard(digest):
                 source = next(
                     (item for item in (self.load_data().get('servers') or [])
                      if ws._norm_uid(item.get('uid') or '') == row['uid']),
@@ -1175,6 +1219,12 @@ class WarpRuntime:
             results.append(result)
             bundle = result.get('bundle')
             if not bundle:
+                if result.get('created') in ('yes', 'unknown'):
+                    # An account was created or may have been: another gateway
+                    # must not spend a second quota for the same dataplane.
+                    raise ws.SrvWarpError(
+                        result.get('error') or 'srv_warp_cascade_exhausted',
+                        502)
                 continue
             digest = bundle['conf_hash']
             report('gateway', 'profile_path target=%s kind=gateway '
@@ -1196,21 +1246,29 @@ class WarpRuntime:
 
         reasons = [item.get('reason') for item in results]
         errors = [item.get('error') for item in results if item.get('error')]
-        all_quota = bool(results) and all(
-            reason == 'quota_exhausted' for reason in reasons)
-        if local_error is not None:
-            if local_error.code == 'srv_warp_quota_exhausted' or all_quota:
-                raise ws.SrvWarpError('srv_warp_quota_exhausted', 409)
-            if local_error.code == 'srv_warp_register_api_unreachable' \
-                    and not errors:
-                raise local_error
-        if errors:
-            # A concrete gateway failure is not disguised as an exhausted
-            # cascade; only genuinely mixed reasons become the generic code.
-            concrete = [code for code in errors
-                        if code != 'srv_warp_quota_exhausted']
-            if concrete and len(set(concrete)) == 1:
+        local_quota = (local_error is not None
+                       and local_error.code == 'srv_warp_quota_exhausted')
+        local_api = (local_error is not None
+                     and local_error.code ==
+                     'srv_warp_register_api_unreachable')
+        # A concrete gateway failure outranks the local quota: it is the real
+        # reason no registration path worked.
+        concrete = [code for code in errors
+                    if code not in ('srv_warp_quota_exhausted',
+                                    'srv_warp_register_api_unreachable')]
+        if concrete:
+            if len(set(concrete)) == 1:
                 raise ws.SrvWarpError(concrete[0], 502)
+            raise ws.SrvWarpError('srv_warp_cascade_exhausted', 502)
+        # The quota code means every registration path, local included, was
+        # closed by the limit; a local API block is not a quota.
+        if local_quota and all(reason == 'quota_exhausted'
+                               for reason in reasons):
+            raise ws.SrvWarpError('srv_warp_quota_exhausted', 409)
+        if local_api:
+            raise local_error
+        if local_quota:
+            raise ws.SrvWarpError('srv_warp_quota_exhausted', 409)
         raise ws.SrvWarpError('srv_warp_cascade_exhausted', 502)
 
     async def _ensure_identity(self, server, uid, protocol, kind='link'):
@@ -1294,14 +1352,15 @@ class WarpRuntime:
         )
         return self._run_private_script(manager, script)
 
-    def _read_warp_file(self, manager, protocol, name):
+    def _read_warp_file(self, manager, protocol, name, timeout=60):
         """Read a credential file out of the container.
 
         The file name (not its content) is the only thing that reaches the
         command line; the payload comes back over the SSH channel.
         """
         path = '%s/%s' % (self._dir(manager, protocol), name)
-        out, _err, code = self._sh(manager, protocol, 'cat %s' % path)
+        out, _err, code = self._sh(manager, protocol, 'cat %s' % path,
+                                  timeout=timeout)
         if code != 0 or not (out or '').strip():
             return ''
         return out
@@ -1388,15 +1447,17 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             raise ws.SrvWarpError('srv_warp_source_no_targets', 409)
         return candidates[0]
 
-    def _conf_present(self, manager, protocol):
+    def _conf_present(self, manager, protocol, timeout=60):
         warp_dir = self._dir(manager, protocol)
         _out, _err, cred_code = self._sh(
-            manager, protocol, 'test -f %s/account.toml' % warp_dir)
+            manager, protocol, 'test -f %s/account.toml' % warp_dir,
+            timeout=timeout)
         _out, _err, conf_code = self._sh(
-            manager, protocol, 'test -f %s/warp0.conf' % warp_dir)
+            manager, protocol, 'test -f %s/warp0.conf' % warp_dir,
+            timeout=timeout)
         return cred_code == 0 and conf_code == 0
 
-    def _has_profile(self, manager, protocol):
+    def _has_profile(self, manager, protocol, timeout=60):
         """True when the instance already holds both WARP credential files."""
         warp_dir = self._dir(manager, protocol)
         _out, _err, code = self._sh(
@@ -1716,7 +1777,8 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         return parts[0]
 
     def _source_profile(self, manager, protocol, reuse=True, uid=None,
-                        source='import_source', allow_register=False):
+                        source='import_source', allow_register=False,
+                        timeout=60):
         """(account_toml, sanitized_profile) read from the source instance.
 
         A donor used by the cascade is read-only: ``allow_register=False``
@@ -1915,9 +1977,9 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 report('profile', 'writing the WARP profile to %s' % proto)
                 snapshot = await asyncio.to_thread(
                     self._snapshot_target, manager, proto)
-                lock = _identity_lock(self._identity_hash(profile))
+                digest = self._identity_hash(profile)
                 try:
-                    with lock:
+                    async with _identity_guard(digest):
                         conf_hash = await asyncio.to_thread(
                             self._write_imported_profile, manager, proto,
                             account, profile, client_id)
@@ -2213,6 +2275,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             # confirmed holds them, Xray instances included.
             # Активные линки, у которых проба dataplane закончилась провалом.
             dataplane_down = set()
+            digests = {}
             for proto in targets:
                 # Host-level repair covers every registered instance: isolate
                 # each one, so a broken instance cannot cancel the rest.
@@ -2223,24 +2286,43 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                                                     'repair')
                     current = self.state_store.load()
                     if ws.warp_link(ws.proto_record(current, uid, proto)):
-                        ctx = ws.warp_ctx_for(current, uid, proto)
-                        config_path = self._config_path(manager, proto)
-                        await asyncio.to_thread(
-                            manager._write_start_script, proto, config_path, ctx)
-                        await asyncio.to_thread(
-                            manager._upload_start_script, proto, warp_ctx=ctx)
-                        # start.sh only *tries* to raise warp0; the link counts
-                        # as repaired when the dataplane is actually in place.
-                        probe = await self._wait_warp_dataplane(manager, proto)
-                        if not probe['up']:
-                            logger.warning(
-                                "warp repair: %s/%s dataplane is down: %s",
-                                uid, proto, probe.get('facts'))
-                            # Причина запоминается до mark: ошибка не должна
-                            # оставлять мёртвый линк подтверждённым.
-                            dataplane_down.add(proto)
-                            raise ws.SrvWarpError('srv_warp_link_failed', 502)
-                        confirmed.add(proto)
+                        # A legacy record may carry no hash: the identity that
+                        # is about to be raised again must be the one the guard
+                        # compares with every other active server.
+                        digest = await asyncio.to_thread(
+                            self._identity_digest, manager, proto)
+                        if not digest:
+                            raise ws.SrvWarpError(
+                                'srv_warp_profile_invalid', 409)
+                        digests[proto] = digest
+                        async with _identity_guard(digest):
+                            if ws.find_active_identity_conflict(
+                                    self.state_store.load(), digest, uid):
+                                raise ws.SrvWarpError(
+                                    'srv_warp_identity_in_use', 409)
+                            ctx = ws.warp_ctx_for(current, uid, proto)
+                            config_path = self._config_path(manager, proto)
+                            await asyncio.to_thread(
+                                manager._write_start_script, proto,
+                                config_path, ctx)
+                            await asyncio.to_thread(
+                                manager._upload_start_script, proto,
+                                warp_ctx=ctx)
+                            # start.sh only *tries* to raise warp0; the link
+                            # counts as repaired when the dataplane is really
+                            # in place.
+                            probe = await self._wait_warp_dataplane(
+                                manager, proto)
+                            if not probe['up']:
+                                logger.warning(
+                                    "warp repair: %s/%s dataplane is down: %s",
+                                    uid, proto, probe.get('facts'))
+                                # Причина запоминается до mark: ошибка не
+                                # должна оставлять мёртвый линк подтверждённым.
+                                dataplane_down.add(proto)
+                                raise ws.SrvWarpError(
+                                    'srv_warp_link_failed', 502)
+                            confirmed.add(proto)
                 except ws.SrvWarpError as exc:
                     logger.warning("warp repair failed for %s/%s: %s",
                                    uid, proto, exc.code)
@@ -2257,6 +2339,10 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                     for proto in targets:
                         rec = ws.proto_record(current, uid, proto)
                         error = failed.get(proto)
+                        if proto in digests:
+                            # The hash is the identity on disk, whether the
+                            # probe succeeded or not.
+                            rec['warp']['conf_hash'] = digests[proto]
                         rec['warp']['repair_state'] = {
                             'state': 'error' if error else 'ok',
                             'last_error': error,
@@ -2646,28 +2732,66 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             self._identity_digest, manager, protocol)
         if not digest:
             raise ws.SrvWarpError('srv_warp_profile_invalid', 409)
+        was_cut_off = bool(rec['warp'].get('needs_rebind'))
+        before, written = None, []
+
+        def about_to_write():
+            written.append(True)
+            def bound_uncommitted(current):
+                warp = ws.proto_record(current, uid, protocol)['warp']
+                warp['needs_rebind'] = True
+                warp['repair_state'] = {
+                    'state': 'error', 'last_error': 'srv_warp_needs_rebind',
+                    'queue_reason': None,
+                }
+            self.state_store.mutate(bound_uncommitted)
+
         async with _identity_guard(digest):
             if ws.find_active_identity_conflict(
                     self.state_store.load(), digest, uid):
                 raise ws.SrvWarpError('srv_warp_identity_in_use', 409)
-            probe = await self._bind_xray(manager, protocol, bound, stale)
+            try:
+                before = await asyncio.to_thread(manager.live_config)
+                probe = await self._bind_xray(manager, protocol, bound, stale,
+                                              about_to_write)
 
-            def mark(state):
-                rec = ws.proto_record(state, uid, protocol)
-                rec['warp']['registered'] = True
-                rec['warp']['needs_rebind'] = False
-                rec['warp']['conf_hash'] = digest
-                link = rec.get('warp_link')
-                if not (link and link.get('active')):
-                    # The core was egressing through the tunnel with no record
-                    # of it: a link interrupted after the configuration
-                    # changed, or a restored backup. Now that the tunnel is
-                    # proven, the record says so too.
-                    link = rec['warp_link'] = _xray_link(uid, protocol, '')
-                link.update(dataplane_ok=True, dataplane_ok_at=ws.now_ts(),
-                            stale=None, egress_ip=probe['ip'])
+                def mark(state):
+                    rec = ws.proto_record(state, uid, protocol)
+                    rec['warp']['registered'] = True
+                    rec['warp']['needs_rebind'] = False
+                    rec['warp']['conf_hash'] = digest
+                    link = rec.get('warp_link')
+                    if not (link and link.get('active')):
+                        # The core was egressing through the tunnel with no
+                        # record of it: a link interrupted after the
+                        # configuration changed, or a restored backup. Now that
+                        # the tunnel is proven, the record says so too.
+                        link = rec['warp_link'] = _xray_link(uid, protocol, '')
+                    link.update(dataplane_ok=True,
+                                dataplane_ok_at=ws.now_ts(),
+                                stale=None, egress_ip=probe['ip'])
 
-            self.state_store.mutate(mark)
+                self.state_store.mutate(mark)
+            except ws.SrvWarpError as exc:
+                # A refused record (another server already holds this
+                # identity) must not leave the live configuration changed.
+                # A failed proof keeps the existing "link stale" semantics and
+                # is recorded by the outer repair loop.
+                if written and exc.code == 'srv_warp_identity_in_use':
+                    await self._undo_xray_link(
+                        server, uid, protocol, exc.code, before=before,
+                        written=written, stale=stale,
+                        was_cut_off=was_cut_off)
+                raise
+            except Exception as exc:
+                logger.exception("warp repair failed for %s/%s", uid, protocol)
+                if written:
+                    await self._undo_xray_link(
+                        server, uid, protocol, 'srv_warp_repair_failed',
+                        before=before, written=written, stale=stale,
+                        was_cut_off=was_cut_off)
+                raise ws.SrvWarpError('srv_warp_repair_failed', 502,
+                                      message=str(exc)[:200]) from exc
 
     async def unlink(self, server_id, uid, protocol, job_id=None):
         await self._clear_link(server_id, uid, protocol, job_id=job_id)

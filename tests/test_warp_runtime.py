@@ -571,7 +571,7 @@ class WarpRuntimeHarness(unittest.TestCase):
         with mock.patch.object(type(self.runtime), '_conf_present',
                                lambda self, manager, proto: proto == 'awg'), \
              mock.patch.object(type(self.runtime), '_warp_dataplane',
-                               lambda self, manager, protocol:
+                               lambda self, manager, protocol, timeout=60:
                                {'up': True, 'facts': {}, 'detail': ''}), \
              mock.patch.object(type(self.runtime), '_wait_warp_dataplane', up), \
              mock.patch.object(type(self.runtime), '_source_profile', source):
@@ -618,7 +618,7 @@ class WarpRuntimeHarness(unittest.TestCase):
              mock.patch.object(type(self.runtime), '_read_identity_bundle',
                                bundle), \
              mock.patch.object(type(self.runtime), '_warp_dataplane',
-                               lambda self, manager, protocol:
+                               lambda self, manager, protocol, timeout=60:
                                {'up': False, 'facts': {}, 'detail': ''}), \
              mock.patch.object(type(self.runtime), '_wait_warp_dataplane', up):
             run_coro(self.runtime.link(0, 'srv-1', 'awg2',
@@ -652,7 +652,7 @@ class WarpRuntimeHarness(unittest.TestCase):
             return original_bundle(self, manager, protocol, uid)
 
         with mock.patch.object(type(self.runtime), '_warp_dataplane',
-                               lambda self, manager, protocol:
+                               lambda self, manager, protocol, timeout=60:
                                {'up': True, 'facts': {}, 'detail': ''}), \
              mock.patch.object(type(self.runtime), '_read_identity_bundle',
                                bundle), \

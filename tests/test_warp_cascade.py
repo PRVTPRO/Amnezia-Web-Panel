@@ -27,7 +27,7 @@ PROFILE = (
     "Endpoint = engage.cloudflareclient.com:2408\n")
 ACCOUNT = "private_key = 'ACCOUNT-SECRET'\ndevice_id = 'device'\n"
 CONTAINERS = {'amnezia-awg3': 'awg3', 'amnezia-awg2': 'awg2',
-              'amnezia-awg': 'awg'}
+              'amnezia-awg': 'awg', 'amnezia-xray': 'xray'}
 PROFILE_HASH = hashlib.sha256((PROFILE.rstrip('\n') + '\n').encode()).hexdigest()
 SANITIZED_HASH = hashlib.sha256(
     (ws.sanitize_warp_profile(PROFILE).rstrip('\n') + '\n').encode()).hexdigest()
@@ -51,6 +51,7 @@ class World:
         self.dataplane = {}
         self.unknown = set()
         self.api = {}
+        self.register_fail = set()
         self.registers = []
         self.commands = []
         self.scripts = []
@@ -115,6 +116,8 @@ class FakeSSH:
         if 'wgcf register' in command:
             if self.world.api.get(self.uid, True) is False:
                 return '', 'TLS handshake timeout', 1
+            if key in self.world.register_fail:
+                return '', 'unexpected wgcf failure', 1
             if not self.world.files.get((self.uid, proto, 'account.toml')):
                 self.world.files[(self.uid, proto, 'account.toml')] = ACCOUNT
                 self.world.registers.append((self.uid, proto))
@@ -131,7 +134,8 @@ class FakeSSH:
             text = self.world.files.get((self.uid, proto, 'warp0.conf'), '')
             return text, '', 0 if text else 1
         if 'cat ' in command and 'client_id' in command:
-            return '', '', 1
+            text = self.world.files.get((self.uid, proto, 'client_id'), '')
+            return text, '', 0 if text else 1
         if 'sha256sum' in command:
             text = self.world.files.get((self.uid, proto, 'warp0.conf'), '')
             return '%s  /x/warp0.conf\n' % hashlib.sha256(
@@ -189,6 +193,8 @@ class FakeManager:
 
     def _container_name(self, protocol=None):
         proto = protocol or self.protocol or 'awg3'
+        if proto.split('__', 1)[0] == 'xray':
+            return 'amnezia-xray'
         for container, value in CONTAINERS.items():
             if value == proto:
                 return container
@@ -196,6 +202,9 @@ class FakeManager:
 
     def _config_path(self, protocol=None):
         return '/opt/amnezia/awg/awg0.conf'
+
+    def warp_dir(self):
+        return '/opt/amnezia/xray/warp'
 
     def _write_start_script(self, protocol=None, config_path=None, warp_ctx=None):
         self.writes.append(protocol)
@@ -598,6 +607,52 @@ class CascadeTests(unittest.TestCase):
         rows = run_coro(self.runtime._discover_remote('srv-a'))
         self.assertEqual(len([row for row in rows if row.get('uid')]), 16)
         self.assertEqual(rows[-1]['status'], 'source_limit')
+
+    def test_awg_repair_refuses_a_second_active_identity(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.put_identity('srv-a', 'awg3')
+        self.world.put_identity('srv-b', 'awg3')
+
+        def seed(state):
+            for uid in ('srv-a', 'srv-b'):
+                record = ws.proto_record(state, uid, 'awg3')
+                record['warp']['registered'] = True
+                record['warp']['conf_hash'] = SANITIZED_HASH
+                record['warp_link'] = {'active': True}
+        with mock.patch.object(ws, '_new_identity_conflicts',
+                               lambda before, after: {}):
+            self.store.mutate(seed)
+
+        with self.assertLogs('warp_runtime', level='WARNING') as logs:
+            run_coro(self.runtime.repair(0, 'srv-a', 'awg3'))
+        self.assertTrue(any('srv_warp_identity_in_use' in line
+                            for line in logs.output), logs.output)
+        self.assertEqual(
+            self.record('awg3')['warp']['repair_state']['last_error'],
+            'srv_warp_identity_in_use')
+
+    def test_an_unknown_gateway_outcome_stops_the_cascade(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.add_server('srv-c', ['awg3'])
+        self.world.api['srv-a'] = False
+        self.world.register_fail.add(('srv-b', 'awg3'))
+        with self.assertRaises(ws.SrvWarpError) as ctx:
+            self.install('awg3')
+        self.assertEqual(ctx.exception.code, 'srv_warp_register_failed')
+        # No second gateway is tried after an outcome that may have created
+        # an account.
+        self.assertEqual(self.world.registers, [])
+
+    def test_xray_gateway_sidecar_has_three_fields(self):
+        self.world.add_server('gw', ['xray'])
+        self.world.files[('gw', 'xray', 'account.toml')] = ACCOUNT
+        self.world.files[('gw', 'xray', 'client_id')] = 'raw-client-id\n'
+        manager = FakeManager(FakeSSH(self.world, 'gw'), 'xray')
+        manager.warp_client_id = lambda: 'raw-client-id'
+        sidecar = self.runtime._ask_client_id(manager, 'xray')
+        self.assertEqual(sidecar, 'device\nraw-client-id\nrequired\n')
 
     def test_stage_map_is_monotonic_and_covers_the_cascade(self):
         import app as panel

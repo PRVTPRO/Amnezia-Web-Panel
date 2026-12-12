@@ -2005,6 +2005,35 @@ class XrayRuntimeTests(unittest.TestCase):
         self.assertEqual(ws.warp_link(record)['stale'], ws.STALE_DATAPLANE_DOWN)
         self.assertFalse(ws.warp_link(record)['dataplane_ok'])
 
+    def test_repair_undoes_a_live_bind_when_the_record_is_refused(self):
+        self.with_identity()
+
+        def seed(state):
+            record = ws.proto_record(state, 'srv-1', 'xray')
+            record['warp']['registered'] = True
+            record['warp_link'] = {'active': True}
+        self.store.mutate(seed)
+
+        real = self.store.mutate
+
+        def guarded(fn):
+            trial = copy.deepcopy(self.store.load())
+            fn(trial)
+            record = ((trial.get('servers') or {}).get('srv-1') or {}) \
+                .get('protocols', {}).get('xray') or {}
+            link = ws.warp_link(record)
+            if link and link.get('dataplane_ok'):
+                raise ws.WarpIdentityInUse()
+            return real(fn)
+
+        self.store.mutate = guarded
+        run_coro(self.runtime.repair(0, 'srv-1', 'xray'))
+
+        record = self.record()
+        self.assertIsNone(ws.warp_link(record))
+        self.assertEqual(record['warp']['repair_state']['last_error'],
+                         'srv_warp_identity_in_use')
+
     def test_repair_of_a_registered_instance_that_is_not_linked_costs_nothing(self):
         self.with_identity()
         self.host.commands.clear()
