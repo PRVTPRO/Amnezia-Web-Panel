@@ -671,6 +671,10 @@ class WarpRuntime:
             if probe.get('known') is False:
                 return 'unknown'
             return 'active' if probe.get('up') else 'inactive'
+        except _ProbeDeadline:
+            # The probe is out of time, not uncertain about the donor: the
+            # caller must report the deadline, not "in_use".
+            raise
         except Exception as exc:
             logger.warning("warp source %s/%s state is unknown: %s",
                            server_uid, protocol, exc)
@@ -737,14 +741,14 @@ class WarpRuntime:
             budget = CASCADE_SOURCE_PROBE_TIMEOUT if budget is None else budget
             deadline = time.monotonic() + max(0.5, float(budget))
 
-            managers = await asyncio.wait_for(
-                self._managers_for(source, protocols), _left(deadline, budget))
+            managers = await self._bounded_call(
+                self._managers_for, source, protocols,
+                timeout=_left(deadline, budget), is_async=True)
             running = []
             for proto in protocols:
-                state = await asyncio.wait_for(
-                    asyncio.to_thread(self._strict_container_state,
-                                      managers[proto], proto),
-                    _left(deadline, budget))
+                state = await self._bounded_call(
+                    self._strict_container_state, managers[proto], proto,
+                    timeout=_left(deadline, budget))
                 if state is True:
                     running.append(proto)
             if not running:
@@ -806,6 +810,29 @@ class WarpRuntime:
     async def _managers_for(self, source, protocols):
         return {proto: await self._manager(source, proto)
                 for proto in protocols}
+
+    async def _bounded_call(self, func, *args, timeout, is_async=False):
+        """Run a blocking or async probe step under a deadline.
+
+        On timeout the physical worker is still awaited before returning: the
+        discovery semaphore is released by the caller only after this returns,
+        so a timed-out thread cannot push the real number of SSH connections
+        above the limit.
+        """
+        if is_async:
+            task = asyncio.create_task(func(*args))
+        else:
+            task = asyncio.create_task(asyncio.to_thread(func, *args))
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout)
+        except asyncio.TimeoutError:
+            raise _ProbeDeadline()
+        finally:
+            if not task.done():
+                try:
+                    await task
+                except Exception:
+                    pass
 
     async def _discover_remote(self, target_uid, deadline=None):
         """Probe other panel servers, bounded, never raising per candidate."""

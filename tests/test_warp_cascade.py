@@ -742,6 +742,21 @@ class CascadeTests(unittest.TestCase):
         self.assertLessEqual(calls['n'], 4)
         self.assertLess(elapsed, 2.5, elapsed)
 
+    def test_deadline_after_bundle_reading_is_reported_as_deadline(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        server = self.world.data['servers'][1]
+
+        def slow_bundle(manager, protocol, uid='', timeout=60, deadline=None):
+            time.sleep(1.1)
+            return {'account': 'a', 'profile': 'p', 'conf_hash': 'h',
+                    'client_id': '', 'source_uid': '', 'source_protocol': ''}
+        self.runtime._read_identity_bundle = slow_bundle
+        self.runtime._strict_container_state = lambda manager, proto: True
+        row = run_coro(self.runtime._probe_source_row(server, ['awg3'], 1))
+        # The donor check has no time left: the answer is deadline, not in_use.
+        self.assertEqual(row['status'], 'deadline')
+
     def test_stage_map_is_monotonic_and_covers_the_cascade(self):
         import app as panel
         steps = panel.WARP_INSTALL_STAGES
