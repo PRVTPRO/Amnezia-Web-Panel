@@ -115,6 +115,7 @@ from warp_service import (
     migrate_legacy_client_mtu,
     aggregate_state,
     classify_instance_state,
+    find_active_identity_conflict,
     mark_warp_links_stale,
     merged_registers,
     proto_record,
@@ -8127,17 +8128,32 @@ def _warp_install_guard(server, uid, protocol):
     if not protocol:
         # Status also lists instances that live in the warp store but are gone
         # from data.json (a registered instance could be deleted as a protocol
-        # while unlinked). A host-level install must refuse on those too,
-        # otherwise it registers a second Cloudflare account next to the
-        # leftover record.
+        # while unlinked). A host-level install covers them as well, but a
+        # stored *registration* is no reason to refuse: the cascade reuses it.
         stored = ((state.get('servers') or {}).get(str(uid)) or {}).get('protocols') or {}
         for proto in stored:
             if protocol_base(proto) in WARP_CONSUMER_BASES and proto not in protocols:
                 protocols.append(proto)
-    for proto in protocols:
-        record = proto_record(state, uid, proto)
-        if (record.get('warp') or {}).get('registered') or warp_link(record):
+    if protocol:
+        # An explicit target that is already linked cannot be reinstalled:
+        # one instance cannot carry the same tunnel twice.
+        if warp_link(proto_record(state, uid, protocol)):
             raise SrvWarpError('srv_warp_registered_unlink_first', 409)
+        return
+    # A host-level install skips linked targets in the runtime; only a host
+    # where every instance is already linked has nothing to install into.
+    # A store-only record is not skipped: the runtime cannot see it as a
+    # target, so a live tunnel there must block the host install explicitly.
+    known = set(server.get('protocols') or {})
+    for proto in protocols:
+        if proto in known:
+            continue
+        if warp_link(proto_record(state, uid, proto)):
+            raise SrvWarpError('srv_warp_registered_unlink_first', 409)
+    linked = [proto for proto in protocols
+              if warp_link(proto_record(state, uid, proto))]
+    if protocols and len(linked) == len(protocols):
+        raise SrvWarpError('srv_warp_registered_unlink_first', 409)
 
 
 def _forget_xray_identity(ssh, protocol):
@@ -8244,8 +8260,15 @@ def _warp_link_preflight(data, server_id, server, uid, protocol):
         raise SrvWarpError('srv_warp_xor_conflict', 409)
     if split_instances(data, server_id):
         raise SrvWarpError('srv_warp_xor_conflict', 409)
-    if warp_link(proto_record(warp_state_store.load(), uid, protocol)):
+    state = warp_state_store.load()
+    if warp_link(proto_record(state, uid, protocol)):
         raise SrvWarpError('srv_warp_xor_conflict', 409)
+    digest = (proto_record(state, uid, protocol).get('warp') or {}).get(
+        'conf_hash') or ''
+    if find_active_identity_conflict(state, digest, uid):
+        # The same device cannot serve two live tunnels; the runtime repeats
+        # this atomically, this early answer is for a clear 409 in the UI.
+        raise SrvWarpError('srv_warp_identity_in_use', 409)
 
 
 async def _warp_post(actor, request, server_id, req, kind, runner, *, tos=False,
@@ -8366,12 +8389,15 @@ async def _run_warp_install(op_id, server_id, uid, protocol):
     try:
         job_id = _warp_job_begin(uid, 'install')
         op_log(op, 'start', 'Cloudflare WARP installation started')
-        await warp_runtime.install(
+        summary = await warp_runtime.install(
             server_id, uid, protocol=protocol, job_id=job_id,
             progress=lambda stage, msg: op_log(op, stage, msg))
         op_log(op, 'done', 'Cloudflare WARP installed')
-        op_finish(op, 'success',
-                  result={'status': 'success', 'installed': True})
+        result = {'status': 'success', 'installed': True}
+        if isinstance(summary, dict):
+            result.update({key: summary.get(key) or []
+                           for key in ('succeeded', 'skipped', 'failed')})
+        op_finish(op, 'success', result=result)
     except SrvWarpError as exc:
         op_finish(op, 'error',
                   error={'code': exc.code,
@@ -10134,9 +10160,11 @@ RKNBLOCK_INSTALL_STAGES = {'start': 1, 'preflight': 2, 'packages': 3,
                            'blocking': 7, 'verify': 8, 'done': 9}
 RKNBLOCK_INSTALL_TOTAL = 9
 
-WARP_INSTALL_STAGES = {'start': 1, 'arch': 2, 'download': 3, 'register': 4,
-                       'profile': 5, 'startsh': 6, 'done': 7}
-WARP_INSTALL_TOTAL = 7
+WARP_INSTALL_STAGES = {'start': 1, 'reuse': 2, 'sibling': 3, 'remote': 4,
+                       'arch': 5, 'download': 6, 'register': 7,
+                       'gateway': 8, 'profile': 9, 'handshake': 10,
+                       'startsh': 11, 'done': 12}
+WARP_INSTALL_TOTAL = 12
 
 # A profile borrowed from another panel server: no download/register (and no
 # arch probe), so it gets its own increasing sequence instead of being wedged

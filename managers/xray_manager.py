@@ -794,13 +794,15 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
 
     # ===================== CLIENT MANAGEMENT =====================
 
-    def _get_server_json(self):
+    def _get_server_json(self, timeout=None):
         """Read server.json — tries inside container first, falls back to host path."""
         out, _, code = self.ssh.run_sudo_command(
-            f"docker exec {self.container_name} cat {self._config_path()}"
+            f"docker exec {self.container_name} cat {self._config_path()}",
+            timeout=timeout or 60
         )
         if code != 0:
-            out, _, code = self.ssh.run_sudo_command(f"cat {self._config_path()}")
+            out, _, code = self.ssh.run_sudo_command(
+                f"cat {self._config_path()}", timeout=timeout or 60)
         if code != 0 or not out.strip():
             return None
         return json.loads(out)
@@ -1913,7 +1915,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             shlex.quote(self.container_name), shlex.quote(str(script)))
         return self.ssh.run_sudo_command(command, timeout=timeout)
 
-    def _identity_file(self, name, quiet=False):
+    def _identity_file(self, name, quiet=False, timeout=None):
         """One identity file, '' when it cannot be read.
 
         Inside the container first: that is where the registration wrote it,
@@ -1930,7 +1932,8 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         inside = 'docker exec %s cat %s' % (shlex.quote(self.container_name), path)
         refused = []
         for command in (inside, 'cat %s' % path):
-            out, err, code = self.ssh.run_sudo_command(command)
+            out, err, code = self.ssh.run_sudo_command(
+                command, timeout=timeout or 60)
             if code == 0 and (out or '').strip():
                 return out.strip()
             # What a refused read leaves: the reason names the file and who
@@ -1944,10 +1947,11 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
                            self.protocol, name, '; '.join(refused))
         return ''
 
-    def warp_identity(self):
+    def warp_identity(self, timeout=None):
         """(account.toml, warp0.conf) kept for this instance; '' for a file
         that cannot be read."""
-        return self._identity_file('account.toml'), self._identity_file('warp0.conf')
+        return (self._identity_file('account.toml', timeout=timeout),
+                self._identity_file('warp0.conf', timeout=timeout))
 
     def warp_has_identity(self):
         """True when both credential files can be read."""
@@ -2076,9 +2080,9 @@ echo "client_id=$client"
         kept."""
         return bool(self._client_id_run('required' if required else 'zeros'))
 
-    def warp_outbound(self):
+    def warp_outbound(self, timeout=None):
         """The core's WireGuard outbound for the identity kept here."""
-        account, profile = self.warp_identity()
+        account, profile = self.warp_identity(timeout)
         try:
             return ws.warp_outbound(profile, account,
                                     self._known_client_id(account))
@@ -2094,16 +2098,16 @@ echo "client_id=$client"
         """Whether the live configuration egresses through the tunnel."""
         return ws.config_warp_bound(self._get_server_json() or {})
 
-    def warp_stale(self):
+    def warp_stale(self, timeout=None):
         """(bound, stale): whether the live configuration egresses through
         the tunnel, and whether its outbound no longer is the identity on
         disk, as after a restore from backup or a new registration."""
-        live = [item for item in (self._get_server_json() or {}).get('outbounds') or []
+        live = [item for item in (self._get_server_json(timeout) or {}).get('outbounds') or []
                 if ws.is_warp_outbound(item)]
         if not live:
             return False, False
         try:
-            return True, live[0] != self.warp_outbound()
+            return True, live[0] != self.warp_outbound(timeout)
         except ws.SrvWarpError:
             # No readable identity behind a bound configuration: the tunnel
             # cannot work until the instance is bound again.

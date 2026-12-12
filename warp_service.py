@@ -125,6 +125,20 @@ class SrvWarpError(Exception):
         self.http_status = int(http_status)
 
 
+class WarpIdentityInUse(SrvWarpError):
+    """The same WARP identity is already active on another server.
+
+    Two live tunnels of one Cloudflare device break each other (measured
+    2026-11-22), so the store refuses to record a second active link of one
+    ``conf_hash`` on a different server uid. Instances of the *same* uid are
+    an intentional exception: one host may run several AmneziaWG containers
+    on a single identity, and the existing sibling copy relies on it.
+    """
+
+    def __init__(self, code='srv_warp_identity_in_use'):
+        super().__init__(code, 409)
+
+
 # --- small helpers -----------------------------------------------------------
 
 def _norm_uid(value):
@@ -345,6 +359,64 @@ class WarpStateUnsupportedVersion(RuntimeError):
 SKIP_SAVE = object()
 
 
+def _active_identities(state):
+    """``{conf_hash: {server_uid, ...}}`` for every active warp link.
+
+    Only the hash is used: it is a digest of the sanitized profile, never the
+    key itself. A link without a hash cannot participate in the guard; the
+    callers ensure the hash is actual before a link is written.
+    """
+    found = {}
+    for uid, server in ((state or {}).get('servers') or {}).items():
+        for record in (server.get('protocols') or {}).values():
+            if not warp_link(record):
+                continue
+            digest = str((record.get('warp') or {}).get('conf_hash') or '')
+            if not digest:
+                continue
+            found.setdefault(digest, set()).add(_norm_uid(uid))
+    return found
+
+
+def find_active_identity_conflict(state, conf_hash, uid=None, protocol=None):
+    """``(server_uid, protocol)`` of another active link of this identity.
+
+    ``uid`` is the server that is about to activate the identity: links of the
+    same uid are allowed (the sibling case), every other server is a conflict.
+    Pure: reads the state only.
+    """
+    digest = str(conf_hash or '')
+    if not digest:
+        return None
+    own = _norm_uid(uid) if uid else ''
+    for server_uid, server in ((state or {}).get('servers') or {}).items():
+        if own and _norm_uid(server_uid) == own:
+            continue
+        for proto, record in (server.get('protocols') or {}).items():
+            if not warp_link(record):
+                continue
+            stored = str((record.get('warp') or {}).get('conf_hash') or '')
+            if stored and stored != digest:
+                continue
+            if not stored:
+                # A foreign link without a hash cannot be proved different:
+                # refuse instead of letting it bypass the one-identity rule.
+                return server_uid, proto
+            return server_uid, proto
+    return None
+
+
+def _new_identity_conflicts(before, after):
+    """Identity hashes that the mutation spread onto a new second server."""
+    fresh = {}
+    for digest, uids in after.items():
+        if len(uids) < 2:
+            continue
+        if digest not in before or len(uids) > len(before[digest]):
+            fresh[digest] = uids
+    return fresh
+
+
 def _coerce_state_version(raw):
     """Version of a parsed state file, or None when it cannot be trusted."""
     if not isinstance(raw, dict):
@@ -456,15 +528,26 @@ class WarpStateStore:
                         pass
 
     def mutate(self, fn):
-        """Load, mutate in place, save atomically. Returns fn's result."""
+        """Load, mutate in place, save atomically. Returns fn's result.
+
+        Before anything is written, the result is checked for one identity
+        active on two different servers: the store, not each caller, is the
+        last line of defence, so a new link path cannot forget the guard.
+        """
         with self._lock:
             state = self.load()
             if isinstance(state, dict) and STATE_VERSION_MARKER in state:
                 raise WarpStateUnsupportedVersion(
                     state.get(STATE_VERSION_MARKER))
+            before = _active_identities(state)
             result = fn(state)
             if result is SKIP_SAVE:
                 return result
+            conflicts = _new_identity_conflicts(
+                before, _active_identities(state))
+            if conflicts:
+                # Nothing is saved: the file stays as it was.
+                raise WarpIdentityInUse()
             self.save(state)
             return result
 
@@ -650,7 +733,7 @@ def quota_exhausted(registers, now=None):
 
 
 def _normalize_register(item):
-    """One registration entry as ``{ts, source, protocol, source_uid}`` or None."""
+    """One registration entry, with its provenance, or None."""
     if isinstance(item, dict):
         raw_ts = item.get('ts')
     else:
@@ -664,13 +747,48 @@ def _normalize_register(item):
         return '' if value is None else str(value)
 
     if not isinstance(item, dict):
-        return {'ts': ts, 'source': '', 'protocol': '', 'source_uid': ''}
+        return {'ts': ts, 'source': '', 'protocol': '', 'source_uid': '',
+                'target_uid': '', 'target_protocol': '', 'status': '',
+                'attempt_id': ''}
     return {
         'ts': ts,
         'source': text(item.get('source')),
         'protocol': text(item.get('protocol')),
         'source_uid': text(item.get('source_uid')),
+        # A gateway registration is charged to the gateway; the target is
+        # audit information, not a second charge.
+        'target_uid': text(item.get('target_uid')),
+        'target_protocol': text(item.get('target_protocol')),
+        # pending/unknown entries count like a finished one: a timeout must
+        # not let the next attempt exceed Cloudflare's limit.
+        'status': text(item.get('status')),
+        'attempt_id': text(item.get('attempt_id')),
     }
+
+
+def _register_identity(entry):
+    """Dedup key: legacy entries have no attempt id and still deduplicate."""
+    return (entry['ts'], entry['source'], entry['protocol'],
+            entry['source_uid'], entry.get('target_uid', ''),
+            entry.get('target_protocol', ''), entry['attempt_id'])
+
+
+def merge_registers(*groups):
+    """Normalized, deduplicated, pruned union of several register lists."""
+    seen = set()
+    merged = []
+    for group in groups:
+        for item in group or []:
+            entry = _normalize_register(item)
+            if entry is None:
+                continue
+            key = _register_identity(entry)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(entry)
+    merged.sort(key=lambda entry: entry['ts'])
+    return registers_prune(merged)
 
 
 def merged_registers(server, state, uid):
@@ -682,27 +800,53 @@ def merged_registers(server, state, uid):
     """
     record = ((state or {}).get('servers') or {}).get(_norm_uid(uid)) or {}
     buckets = ((server or {}).get('warp') or {}, record)
-    seen = set()
     merged = []
     for bucket in buckets:
         if not isinstance(bucket, dict):
             continue
         for key in ('registers_ts', 'registers'):
             value = bucket.get(key)
-            if not isinstance(value, list):
+            if isinstance(value, list):
+                merged.append(value)
+    return merge_registers(*merged)
+
+
+def reserve_registration(state, uid, legacy_registers, entry):
+    """Add a reservation under the store lock, refusing an exhausted quota.
+
+    ``pending``/``unknown`` reservations occupy the window exactly like a
+    finished registration: the check and the write happen in one mutation, so
+    two threads or a crash after ``wgcf`` cannot hide an attempt.
+    """
+    record = server_record(state, uid)
+    stored = list(record.get('registers_ts') or [])
+    pool = merge_registers(legacy_registers, stored)
+    if quota_exhausted(pool):
+        raise SrvWarpError('srv_warp_quota_exhausted', 409)
+    stored.append(dict(entry))
+    record['registers_ts'] = registers_prune(stored)
+    return entry
+
+
+def settle_registration(state, uid, attempt_id, status):
+    """Finish a reservation: ``failed`` drops it, anything else records it."""
+    servers = (state or {}).get('servers') or {}
+    record = servers.get(_norm_uid(uid))
+    if not isinstance(record, dict):
+        return False
+    stored = list(record.get('registers_ts') or [])
+    changed = False
+    kept = []
+    for item in stored:
+        if isinstance(item, dict) and item.get('attempt_id') == attempt_id:
+            if status == 'failed':
+                changed = True
                 continue
-            for item in value:
-                entry = _normalize_register(item)
-                if entry is None:
-                    continue
-                dedup = (entry['ts'], entry['source'],
-                         entry['protocol'], entry['source_uid'])
-                if dedup in seen:
-                    continue
-                seen.add(dedup)
-                merged.append(entry)
-    merged.sort(key=lambda entry: entry['ts'])
-    return registers_prune(merged)
+            item['status'] = status
+            changed = True
+        kept.append(item)
+    record['registers_ts'] = kept
+    return changed
 
 
 # --- Xray consumer (issue #398, v1) -------------------------------------------

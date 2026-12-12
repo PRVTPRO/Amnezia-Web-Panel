@@ -2113,10 +2113,14 @@
             done: 'rknblock_stage_done', error: 'error'
         },
         warp: {
-            start: 'srv_warp_stage_start', arch: 'srv_warp_stage_download',
+            start: 'srv_warp_stage_start', reuse: 'srv_warp_stage_reuse',
+            sibling: 'srv_warp_stage_sibling', remote: 'srv_warp_stage_remote',
+            arch: 'srv_warp_stage_download',
             download: 'srv_warp_stage_download', register: 'srv_warp_stage_register',
-            profile: 'srv_warp_stage_profile', startsh: 'srv_warp_stage_startsh',
-            done: 'srv_warp_stage_done', error: 'error'
+            gateway: 'srv_warp_stage_gateway',
+            profile: 'srv_warp_stage_profile', handshake: 'srv_warp_stage_handshake',
+            startsh: 'srv_warp_stage_startsh', skip: 'srv_warp_stage_skip',
+            done: 'srv_warp_stage_done', error: 'error', failed: 'error'
         },
         // Profile import: no download/register, the account comes from another
         // server; 'source' and 'handshake' are its own stages.
@@ -12092,6 +12096,9 @@
         // "repair failed" in the instance line, whatever really happened.
         srv_warp_profile_invalid: 'srv_warp_err_profile_invalid',
         srv_warp_arch_unsupported: 'srv_warp_err_arch_unsupported',
+        srv_warp_source_in_use: 'srv_warp_err_source_in_use',
+        srv_warp_identity_in_use: 'srv_warp_err_identity_in_use',
+        srv_warp_cascade_exhausted: 'srv_warp_err_cascade_exhausted',
     };
 
     function warpAggregate() {
@@ -12474,6 +12481,8 @@
         unreachable: 'srv_warp_source_status_unreachable',
         no_instance: 'srv_warp_source_status_no_instance',
         unknown: 'srv_warp_source_status_unknown',
+        in_use: 'srv_warp_source_status_in_use',
+        quota_exhausted: 'srv_warp_source_status_quota_exhausted',
     };
     const WARP_IMPORT_STATUS_CLASS = {
         ready: 'badge-success',
@@ -12482,6 +12491,8 @@
         unreachable: 'badge-danger',
         no_instance: 'badge-warn',
         unknown: 'badge-warn',
+        in_use: 'badge-warn',
+        quota_exhausted: 'badge-warn',
     };
     let warpImportChecked = null;
 
@@ -12497,7 +12508,10 @@
             ? warpImportChecked
             : (Array.isArray(WARP_IMPORT_SOURCES) ? WARP_IMPORT_SOURCES : []);
         const picked = rows.find(item => item.uid === sourceSel.value);
-        const protos = (picked && Array.isArray(picked.protocols)) ? picked.protocols : [];
+        const protos = picked && Array.isArray(picked.usable_protocols)
+            && picked.usable_protocols.length
+            ? picked.usable_protocols
+            : ((picked && Array.isArray(picked.protocols)) ? picked.protocols : []);
         protoSel.innerHTML = protos.map(proto =>
             `<option value="${escapeHtml(proto)}">${escapeHtml(proto)}</option>`
         ).join('');
