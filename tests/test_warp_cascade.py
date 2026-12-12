@@ -190,6 +190,7 @@ class FakeManager:
         self.ssh = ssh
         self.protocol = protocol
         self.writes = []
+        self.uploads = []
 
     def _container_name(self, protocol=None):
         proto = protocol or self.protocol or 'awg3'
@@ -208,6 +209,9 @@ class FakeManager:
 
     def _write_start_script(self, protocol=None, config_path=None, warp_ctx=None):
         self.writes.append(protocol)
+
+    def _upload_start_script(self, protocol=None, warp_ctx=None):
+        self.uploads.append(protocol)
 
     def _read_config_key_live(self, protocol, key):
         return 1500
@@ -653,6 +657,66 @@ class CascadeTests(unittest.TestCase):
         manager.warp_client_id = lambda: 'raw-client-id'
         sidecar = self.runtime._ask_client_id(manager, 'xray')
         self.assertEqual(sidecar, 'device\nraw-client-id\nrequired\n')
+
+    def test_awg_repair_persists_the_hash_before_the_dataplane_rises(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.put_identity('srv-a', 'awg3')
+
+        def seed(state):
+            record = ws.proto_record(state, 'srv-a', 'awg3')
+            record['warp']['registered'] = True
+            record['warp']['conf_hash'] = 'stale-nonempty'
+            record['warp_link'] = {'active': True}
+        self.store.mutate(seed)
+        seen = {}
+
+        def upload(manager, protocol=None, warp_ctx=None):
+            record = ws.proto_record(self.store.load(), 'srv-a', 'awg3')
+            seen['hash'] = record['warp'].get('conf_hash')
+            seen['calls'] = seen.get('calls', 0) + 1
+
+        with mock.patch.object(FakeManager, '_upload_start_script', upload):
+            run_coro(self.runtime.repair(0, 'srv-a', 'awg3'))
+        self.assertEqual(seen.get('calls'), 1)
+        self.assertEqual(seen.get('hash'), SANITIZED_HASH)
+        self.assertEqual(self.record('awg3')['warp']['conf_hash'],
+                         SANITIZED_HASH)
+
+    def test_local_quota_with_a_non_quota_gateway_reason_is_not_a_quota_code(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.seed_quota('srv-a')
+
+        async def gateway(row, uid, protocol, report):
+            return {'bundle': None, 'error': None, 'reason': 'not_running',
+                    'created': 'no'}
+        self.runtime._register_on_gateway = gateway
+        with self.assertRaises(ws.SrvWarpError) as ctx:
+            self.install('awg3')
+        # Only the local path is closed by the limit; the gateway closed for
+        # another reason, so the generic cascade code is the honest answer.
+        self.assertEqual(ctx.exception.code, 'srv_warp_cascade_exhausted')
+
+    def test_probe_budget_reaches_every_ssh_call(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        server = self.world.data['servers'][1]
+        seen = []
+
+        def bundle(m, p, uid='', timeout=60):
+            seen.append(timeout)
+            return None
+
+        def api(m, p, timeout=25):
+            seen.append(timeout)
+            return True
+
+        self.runtime._read_identity_bundle = bundle
+        self.runtime._registration_api_reachable = api
+        self.runtime._quota_gate = lambda uid: False
+        run_coro(self.runtime._probe_source_row(server, ['awg3'], 7))
+        self.assertTrue(seen)
+        self.assertTrue(all(1 <= value <= 7 for value in seen), seen)
 
     def test_stage_map_is_monotonic_and_covers_the_cascade(self):
         import app as panel

@@ -605,7 +605,7 @@ class WarpRuntime:
         """
         try:
             account, profile = self._source_profile(
-                manager, protocol, True, uid, 'cascade')
+                manager, protocol, True, uid, 'cascade', False, timeout)
         except ws.SrvWarpError:
             return None
         if not account or not (profile or '').strip():
@@ -641,7 +641,7 @@ class WarpRuntime:
             return 'active'
         try:
             if _is_xray(protocol):
-                bound, _stale = manager.warp_stale()
+                bound, _stale = manager.warp_stale(timeout)
                 return 'active' if bound else 'inactive'
             probe = self._warp_dataplane(manager, protocol, timeout)
             if probe.get('known') is False:
@@ -710,7 +710,10 @@ class WarpRuntime:
             # Each server gets its own bounded budget: the SSH calls below
             # carry it, so a slow host cannot outlive the discovery window.
             budget = CASCADE_SOURCE_PROBE_TIMEOUT if budget is None else budget
-            timeout = max(5, int(budget))
+            probe_deadline = time.monotonic() + max(1, int(budget))
+
+            def left():
+                return max(1, int(probe_deadline - time.monotonic()))
             managers = {proto: await self._manager(source, proto)
                         for proto in protocols}
             running = [proto for proto in protocols
@@ -723,14 +726,14 @@ class WarpRuntime:
             for proto in running:
                 bundle = await asyncio.to_thread(
                     self._read_identity_bundle, managers[proto], proto, '',
-                    timeout)
+                    left())
                 if bundle:
                     bundles[proto] = bundle
             inactive = []
             for proto, bundle in bundles.items():
                 live = await asyncio.to_thread(
                     self._donor_live_state, src_uid, proto, managers[proto],
-                    timeout)
+                    left())
                 if live == 'inactive':
                     inactive.append((proto, bundle))
                     row['usable_protocols'].append(proto)
@@ -748,7 +751,7 @@ class WarpRuntime:
             proto = running[0]
             reachable = await asyncio.to_thread(
                 self._registration_api_reachable, managers[proto], proto,
-                timeout)
+                left())
             if reachable is False:
                 row.update(status='blocked', protocol=proto, reason='blocked')
                 return row
@@ -1267,8 +1270,6 @@ class WarpRuntime:
             raise ws.SrvWarpError('srv_warp_quota_exhausted', 409)
         if local_api:
             raise local_error
-        if local_quota:
-            raise ws.SrvWarpError('srv_warp_quota_exhausted', 409)
         raise ws.SrvWarpError('srv_warp_cascade_exhausted', 502)
 
     async def _ensure_identity(self, server, uid, protocol, kind='link'):
@@ -1463,7 +1464,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         _out, _err, code = self._sh(
             manager, protocol,
             'test -s %s/account.toml && test -s %s/warp0.conf'
-            % (warp_dir, warp_dir))
+            % (warp_dir, warp_dir), timeout=timeout)
         return code == 0
 
     def _registration_api_reachable(self, manager, protocol, timeout=25):
@@ -1786,9 +1787,11 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         manual import path may still register on a source that has no profile.
         """
         account = profile = ''
-        if reuse and self._conf_present(manager, protocol):
-            account = self._read_warp_file(manager, protocol, 'account.toml')
-            profile = self._read_warp_file(manager, protocol, 'warp0.conf')
+        if reuse and self._conf_present(manager, protocol, timeout):
+            account = self._read_warp_file(manager, protocol, 'account.toml',
+                                           timeout)
+            profile = self._read_warp_file(manager, protocol, 'warp0.conf',
+                                           timeout)
         if not account or not (profile or '').strip():
             if not allow_register:
                 return None, None
@@ -1803,8 +1806,10 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 logger.warning("warp import: source register failed for %s: %s",
                                protocol, exc.code)
                 raise ws.SrvWarpError('srv_warp_source_register_failed', 502)
-            account = self._read_warp_file(manager, protocol, 'account.toml')
-            profile = self._read_warp_file(manager, protocol, 'warp0.conf')
+            account = self._read_warp_file(manager, protocol, 'account.toml',
+                                           timeout)
+            profile = self._read_warp_file(manager, protocol, 'warp0.conf',
+                                           timeout)
         if not account or not (profile or '').strip():
             raise ws.SrvWarpError('srv_warp_source_register_failed', 502)
         sanitized = ws.sanitize_warp_profile(profile)
@@ -2300,6 +2305,14 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                                     self.state_store.load(), digest, uid):
                                 raise ws.SrvWarpError(
                                     'srv_warp_identity_in_use', 409)
+
+                            def persist(current):
+                                ws.proto_record(current, uid, proto)['warp'][
+                                    'conf_hash'] = digest
+                            # Persist inside the lock: a competing server then
+                            # sees the real hash before this dataplane rises,
+                            # and the store guard refuses it.
+                            self.state_store.mutate(persist)
                             ctx = ws.warp_ctx_for(current, uid, proto)
                             config_path = self._config_path(manager, proto)
                             await asyncio.to_thread(

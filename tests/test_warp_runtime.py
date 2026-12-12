@@ -561,7 +561,8 @@ class WarpRuntimeHarness(unittest.TestCase):
         sources = []
 
         def source(self, manager, protocol, reuse=True, uid=None,
-                   source_name='import_source'):
+                   source_name='import_source', allow_register=False,
+                   timeout=60):
             sources.append(protocol)
             return 'account body', SAMPLE_PROFILE
 
