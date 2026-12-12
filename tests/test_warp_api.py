@@ -107,30 +107,43 @@ class WarpApiTests(unittest.TestCase):
             panel.proto_record(state, 'srv-uid', proto)['warp']['registered'] = True
         panel.warp_state_store.mutate(mutate)
 
-    def test_install_guard_covers_every_instance(self):
-        """A host-level install must refuse when *any* instance is registered.
+    def test_install_guard_allows_a_registered_instance_for_reuse(self):
+        """A stored registration is a source for the cascade, not a refusal.
 
-        The request used to collapse to the first AWG instance, so a host with
-        awg2 already registered was allowed to install WARP over it.
+        The old guard refused the whole host when any instance was registered;
+        the cascade now reuses that profile instead of registering a second
+        account, so only links block an install.
         """
         self.two_instances()
         self.mark_registered('awg2')
         server = panel.load_data()['servers'][0]
 
+        panel._warp_install_guard(server, 'srv-uid', None)
+
+    def test_install_guard_refuses_when_every_instance_is_linked(self):
+        self.two_instances()
+
+        def mark(state):
+            for proto in ('awg', 'awg2'):
+                record = panel.proto_record(state, 'srv-uid', proto)
+                record['warp_link'] = {'active': True}
+
+        panel.warp_state_store.mutate(mark)
+        server = panel.load_data()['servers'][0]
         with self.assertRaises(panel.SrvWarpError) as ctx:
             panel._warp_install_guard(server, 'srv-uid', None)
-
         self.assertEqual(ctx.exception.code, 'srv_warp_registered_unlink_first')
 
-    def test_install_guard_refuses_a_store_only_instance(self):
-        """A registered record without a protocol entry is still a target.
+    def test_install_guard_refuses_a_linked_store_only_instance(self):
+        """A linked record without a protocol entry still blocks the host.
 
-        Deleting an instance as a protocol while it was unlinked left its
-        warp record in the store; a host-level install then registered a
-        second Cloudflare account beside the leftover record.
+        Deleting an instance as a protocol while it was linked left its warp
+        record in the store; a host-level install must not replace a live
+        tunnel it can no longer see in data.json.
         """
         def mark(state):
-            panel.proto_record(state, 'srv-uid', 'awg2')['warp']['registered'] = True
+            record = panel.proto_record(state, 'srv-uid', 'awg2')
+            record['warp_link'] = {'active': True}
 
         panel.warp_state_store.mutate(mark)
         server = panel.load_data()['servers'][0]

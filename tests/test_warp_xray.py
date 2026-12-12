@@ -1385,6 +1385,15 @@ class XrayRuntimeTests(unittest.TestCase):
     def setUp(self):
         self.host, self.awg, self.runtime = xray_runtime(self)
         self.store = self.runtime.state_store
+        # The acquisition path requires a proved identity; the fake host has
+        # no dataplane of its own, so the probe is stubbed here. The link
+        # path proves the tunnel through warp_prove_identity as before.
+        import warp_runtime as warp_module
+        proof = mock.patch.object(
+            warp_module.WarpRuntime, '_profile_proof',
+            lambda self, manager, protocol, timeout=None: ws.now_ts())
+        proof.start()
+        self.addCleanup(proof.stop)
 
     def record(self, protocol='xray'):
         return ws.proto_record(self.store.load(), 'srv-1', protocol)
@@ -1472,7 +1481,8 @@ class XrayRuntimeTests(unittest.TestCase):
             with self.assertRaises(ws.SrvWarpError) as ctx:
                 run_coro(self.runtime.install(0, 'srv-1', 'xray'))
         self.assertEqual(ctx.exception.code, 'srv_warp_no_targets')
-        self.assertTrue(any('container is not running' in line for line in logs.output))
+        self.assertTrue(any('container_stopped' in line
+                            for line in logs.output))
         self.assertNotIn(WARP_DIR + '/account.toml', self.host.files)
 
     # -- link ------------------------------------------------------------------

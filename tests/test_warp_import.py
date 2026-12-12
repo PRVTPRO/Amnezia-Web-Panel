@@ -277,10 +277,21 @@ class WarpSourceProbeTests(unittest.TestCase):
     def install(self, *, running=True, profile=False, api=True):
         """Point the runtime at one fake host with the given capability."""
 
+        profile_body = (
+            "[Interface]\nPrivateKey = a==\nAddress = 172.16.0.2/32\n"
+            "DNS = 1.1.1.1\nMTU = 1280\n\n[Peer]\nPublicKey = b==\n"
+            "AllowedIPs = 0.0.0.0/0, ::/0\n"
+            "Endpoint = engage.cloudflareclient.com:2408\n")
+
         class FakeSSH:
             def run_sudo_command(self, command, timeout=60):
-                if 'test -s' in command:
+                if 'test -s' in command or 'test -f' in command:
                     return '', '', 0 if profile else 1
+                if 'cat ' in command and 'account.toml' in command:
+                    return ('account = "body"\n' if profile else '',
+                            '', 0 if profile else 1)
+                if 'cat ' in command and 'warp0.conf' in command:
+                    return (profile_body if profile else ''), '', 0
                 if 'api.cloudflareclient.com' in command:
                     if api is None:
                         return '', 'curl: not found', 127
@@ -448,10 +459,12 @@ class WarpImportHandshakeCleanupTests(unittest.TestCase):
             ('awg_manager_factory', lambda ssh: manager),
             ('_container_running', lambda m, p: True),
             ('_source_profile',
-             lambda m, p, reuse=True, uid=None, source='import_source':
-             ('ACC', 'PROFILE')),
-            ('_write_imported_profile', lambda m, p, a, pf: 'deadbeef'),
-            ('_handshake_probe', lambda m, p: None),
+             lambda m, p, reuse=True, uid=None, source='import_source',
+             allow_register=False: ('ACC', 'PROFILE')),
+            ('_write_imported_profile', lambda m, p, a, pf, client='': 'deadbeef'),
+            ('_profile_proof', lambda m, p: None),
+            ('_donor_live_state', lambda uid, p, m: 'inactive'),
+            ('_read_warp_file', lambda m, p, name: ''),
             ('_remove_imported_profile', remove),
             ('job_end', mock.MagicMock()),
         )
@@ -473,7 +486,7 @@ class WarpImportHandshakeCleanupTests(unittest.TestCase):
 
 
 class WarpImportAccountingTests(unittest.TestCase):
-    """One import entry, in the store; ``installed`` stays in data.json."""
+    """A plain copy spends no registration quota on the target."""
 
     def _runtime_with_store(self):
         runtime = panel.warp_runtime
@@ -491,7 +504,9 @@ class WarpImportAccountingTests(unittest.TestCase):
             'get_ssh': lambda server: object(),
             'awg_manager_factory': lambda ssh: mock.MagicMock(),
             '_container_running': lambda m, p: True,
-            '_write_imported_profile': lambda m, p, a, pf: 'deadbeef',
+            '_write_imported_profile': lambda m, p, a, pf, client='': 'deadbeef',
+            '_donor_live_state': lambda uid, p, m: 'inactive',
+            '_read_warp_file': lambda m, p, name: '',
             'job_end': mock.MagicMock(),
         }
         base.update(replacements)
@@ -500,7 +515,7 @@ class WarpImportAccountingTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_successful_import_records_one_entry_and_keeps_installed(self):
+    def test_successful_import_records_no_quota_and_keeps_installed(self):
         runtime, store = self._runtime_with_store()
         data = {'servers': [
             server_record('target-uid', 'Blocked', {'awg3': {}}),
@@ -509,21 +524,25 @@ class WarpImportAccountingTests(unittest.TestCase):
         self._patch(
             runtime, data,
             _source_profile=lambda m, p, reuse=True, uid=None,
-            source='import_source': ('ACC', 'PROFILE'),
-            _handshake_probe=lambda m, p: 12345,
+            source='import_source', allow_register=False: ('ACC', 'PROFILE'),
+            _profile_proof=lambda m, p: 12345,
         )
         asyncio.run(runtime.import_profile(
             0, 'target-uid', 'source-uid', protocol='awg3'))
 
         registers = (store.load()['servers']['target-uid']
                      .get('registers_ts') or [])
-        self.assertEqual(len(registers), 1)
-        self.assertEqual(registers[0]['source'], 'import')
-        self.assertEqual(registers[0]['protocol'], 'awg3')
-        self.assertEqual(registers[0]['source_uid'], 'source-uid')
+        # A copy creates no Cloudflare account: only a real registration is
+        # charged, and it stays on the server that ran wgcf.
+        self.assertEqual(registers, [])
         warp = data['servers'][0]['warp']
         self.assertTrue(warp['installed'])
         self.assertNotIn('registers_ts', warp)
+        rec = (store.load()['servers']['target-uid']['protocols']['awg3'])
+        self.assertTrue(rec['warp']['registered'])
+        self.assertEqual(rec['warp']['profile_origin']['kind'], 'import')
+        self.assertEqual(rec['warp']['profile_origin']['source_uid'],
+                         'source-uid')
 
     def test_source_quota_is_not_disguised_as_a_register_failure(self):
         runtime, _store = self._runtime_with_store()
@@ -532,7 +551,8 @@ class WarpImportAccountingTests(unittest.TestCase):
             server_record('source-uid', 'Open', {'awg3': {}}),
         ]}
 
-        def quota(m, p, reuse=True, uid=None, source='import_source'):
+        def quota(m, p, reuse=True, uid=None, source='import_source',
+                  allow_register=False):
             raise panel.SrvWarpError('srv_warp_quota_exhausted', 409)
 
         self._patch(runtime, data, _source_profile=quota)
