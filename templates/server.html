@@ -12508,7 +12508,10 @@
             ? warpImportChecked
             : (Array.isArray(WARP_IMPORT_SOURCES) ? WARP_IMPORT_SOURCES : []);
         const picked = rows.find(item => item.uid === sourceSel.value);
-        const protos = (picked && Array.isArray(picked.protocols)) ? picked.protocols : [];
+        const protos = picked && Array.isArray(picked.usable_protocols)
+            && picked.usable_protocols.length
+            ? picked.usable_protocols
+            : ((picked && Array.isArray(picked.protocols)) ? picked.protocols : []);
         protoSel.innerHTML = protos.map(proto =>
             `<option value="${escapeHtml(proto)}">${escapeHtml(proto)}</option>`
         ).join('');

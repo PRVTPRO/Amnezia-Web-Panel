@@ -395,10 +395,13 @@ def find_active_identity_conflict(state, conf_hash, uid=None, protocol=None):
         for proto, record in (server.get('protocols') or {}).items():
             if not warp_link(record):
                 continue
-            if str((record.get('warp') or {}).get('conf_hash') or '') != digest:
+            stored = str((record.get('warp') or {}).get('conf_hash') or '')
+            if stored and stored != digest:
                 continue
-            if protocol and proto == protocol:
-                continue
+            if not stored:
+                # A foreign link without a hash cannot be proved different:
+                # refuse instead of letting it bypass the one-identity rule.
+                return server_uid, proto
             return server_uid, proto
     return None
 
@@ -766,7 +769,8 @@ def _normalize_register(item):
 def _register_identity(entry):
     """Dedup key: legacy entries have no attempt id and still deduplicate."""
     return (entry['ts'], entry['source'], entry['protocol'],
-            entry['source_uid'], entry['attempt_id'])
+            entry['source_uid'], entry.get('target_uid', ''),
+            entry.get('target_protocol', ''), entry['attempt_id'])
 
 
 def merge_registers(*groups):

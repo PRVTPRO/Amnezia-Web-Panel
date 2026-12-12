@@ -49,6 +49,7 @@ class World:
         self.files = {}
         self.running = {}
         self.dataplane = {}
+        self.unknown = set()
         self.api = {}
         self.registers = []
         self.commands = []
@@ -136,6 +137,8 @@ class FakeSSH:
             return '%s  /x/warp0.conf\n' % hashlib.sha256(
                 text.encode()).hexdigest(), '', 0
         if 'WARP_IF=' in command:
+            if key in self.world.unknown:
+                return '', 'probe unavailable', 0
             up = self.world.dataplane.get(key, False)
             facts = ('WARP_IF=%s\nWARP_ROUTE=%s\nWARP_RULE=%s\nWARP_MARKER=%s\n'
                      % ('up' if up else 'down', 'ok' if up else 'missing',
@@ -398,7 +401,6 @@ class CascadeTests(unittest.TestCase):
         self.world.add_server('srv-b', ['awg3'])
         self.world.add_server('srv-c', ['awg3'])
         self.world.api['srv-a'] = False
-        self.world.api['srv-b'] = False
         self.seed_quota('srv-b')
         self.install('awg3')
         self.assertEqual(self.world.registers, [('srv-c', 'awg3')])
@@ -564,6 +566,38 @@ class CascadeTests(unittest.TestCase):
         self.seed_quota('srv-b')
         rows = run_coro(self.runtime.probe_sources(0, 'srv-a'))
         self.assertEqual(rows[0]['status'], 'quota_exhausted')
+
+    def test_an_unreadable_donor_state_is_not_treated_as_inactive(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.put_identity('srv-b', 'awg3')
+        self.world.unknown.add(('srv-b', 'awg3'))
+        self.install('awg3')
+        self.assertEqual(self.world.registers, [('srv-a', 'awg3')])
+
+    def test_a_foreign_active_link_without_a_hash_blocks_the_link(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.put_identity('srv-a', 'awg3')
+        self.world.put_identity('srv-b', 'awg3')
+
+        def link(state):
+            record = ws.proto_record(state, 'srv-b', 'awg3')
+            record['warp_link'] = {'active': True}  # legacy: no conf_hash
+        self.store.mutate(link)
+        with self.assertLogs('warp_runtime', level='WARNING') as logs:
+            run_coro(self.runtime.link(0, 'srv-a', 'awg3'))
+        self.assertTrue(any('srv_warp_identity_in_use' in line
+                            for line in logs.output), logs.output)
+        self.assertIsNone(ws.warp_link(self.record('awg3')))
+
+    def test_discovery_is_limited_to_sixteen_servers(self):
+        self.world.add_server('srv-a', ['awg3'])
+        for index in range(18):
+            self.world.add_server('srv-%02d' % index, ['awg3'])
+        rows = run_coro(self.runtime._discover_remote('srv-a'))
+        self.assertEqual(len([row for row in rows if row.get('uid')]), 16)
+        self.assertEqual(rows[-1]['status'], 'source_limit')
 
     def test_stage_map_is_monotonic_and_covers_the_cascade(self):
         import app as panel

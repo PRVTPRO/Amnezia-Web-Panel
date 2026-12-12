@@ -589,6 +589,8 @@ class WarpApiTests(unittest.TestCase):
                                lambda self, manager, protocol: None), \
              mock.patch.object(runtime_cls, '_conf_present',
                                lambda self, manager, protocol: True), \
+             mock.patch.object(runtime_cls, '_identity_digest',
+                               lambda self, manager, protocol: 'deadbeef'), \
              mock.patch.object(runtime_cls, '_wait_warp_dataplane',
                                _warp_up_stub), \
              mock.patch.object(panel, 'get_ssh', return_value=mock.Mock()):

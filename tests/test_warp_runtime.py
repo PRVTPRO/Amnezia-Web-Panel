@@ -8,6 +8,7 @@ state transitions without touching a real server.
 import asyncio
 import concurrent.futures
 import copy
+import hashlib
 import json
 import os
 import shutil
@@ -582,7 +583,10 @@ class WarpRuntimeHarness(unittest.TestCase):
         self.assertEqual(sources, ['awg'])
         rec = self.record('awg2')
         self.assertTrue(rec['warp']['registered'])
-        self.assertEqual(rec['warp']['conf_hash'], 'deadbeef')
+        expected = hashlib.sha256(
+            (ws.sanitize_warp_profile(SAMPLE_PROFILE).rstrip('\n') + '\n')
+            .encode()).hexdigest()
+        self.assertEqual(rec['warp']['conf_hash'], expected)
         self.assertEqual(rec['warp']['profile_origin']['kind'], 'sibling')
         self.assertEqual(rec['warp']['profile_origin']['source_protocol'],
                          'awg')

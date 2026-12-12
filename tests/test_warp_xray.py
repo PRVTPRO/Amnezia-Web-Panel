@@ -1783,6 +1783,25 @@ class XrayRuntimeTests(unittest.TestCase):
         run_coro(self.runtime.repair(0, 'srv-1', 'xray'))
         self.assertEqual(self.lookups(), [])
 
+    def test_a_link_refuses_a_foreign_active_identity_before_writing(self):
+        self.with_identity()
+        digest = self.runtime._identity_digest(_manager(self.host, 'xray'),
+                                               'xray')
+        self.assertTrue(digest)
+
+        def seed(state):
+            record = ws.proto_record(state, 'other-uid', 'xray')
+            record['warp']['conf_hash'] = digest
+            record['warp_link'] = {'active': True}
+        self.store.mutate(seed)
+
+        with self.assertLogs('warp_runtime', level='WARNING') as logs:
+            run_coro(self.runtime.link(0, 'srv-1', 'xray'))
+        self.assertTrue(any('srv_warp_identity_in_use' in line
+                            for line in logs.output), logs.output)
+        self.assertEqual(self.host.writes, [])
+        self.assertIsNone(ws.warp_link(self.record()))
+
     def test_link_refuses_a_stopped_container(self):
         self.with_identity()
         self.host.container_state = (True, False)
