@@ -13,6 +13,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -703,7 +704,7 @@ class CascadeTests(unittest.TestCase):
         server = self.world.data['servers'][1]
         seen = []
 
-        def bundle(m, p, uid='', timeout=60):
+        def bundle(m, p, uid='', timeout=60, deadline=None):
             seen.append(timeout)
             return None
 
@@ -717,6 +718,29 @@ class CascadeTests(unittest.TestCase):
         run_coro(self.runtime._probe_source_row(server, ['awg3'], 7))
         self.assertTrue(seen)
         self.assertTrue(all(1 <= value <= 7 for value in seen), seen)
+
+    def test_probe_stops_at_its_absolute_deadline(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3', 'awg2', 'awg', 'xray'])
+        server = self.world.data['servers'][1]
+        calls = {'n': 0}
+
+        def slow_conf(manager, protocol, timeout=60, deadline=None):
+            calls['n'] += 1
+            time.sleep(0.3)
+            return False
+        self.runtime._conf_present = slow_conf
+        self.runtime.xray_manager_factory = (
+            lambda ssh, protocol: FakeManager(ssh, protocol))
+        started = time.monotonic()
+        row = run_coro(self.runtime._probe_source_row(
+            server, ['awg3', 'awg2', 'awg', 'xray'], 1))
+        elapsed = time.monotonic() - started
+        self.assertEqual(row['status'], 'deadline')
+        # One already-started SSH call may finish past the deadline; the probe
+        # must not start a fifth one and must stop soon after.
+        self.assertLessEqual(calls['n'], 4)
+        self.assertLess(elapsed, 2.5, elapsed)
 
     def test_stage_map_is_monotonic_and_covers_the_cascade(self):
         import app as panel

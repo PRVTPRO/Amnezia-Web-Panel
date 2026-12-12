@@ -82,6 +82,24 @@ CASCADE_GATEWAY_ATTEMPTS = 2
 CASCADE_TARGET_SOFT_DEADLINE = 600
 CASCADE_JOB_SOFT_DEADLINE = 1800
 
+
+class _ProbeDeadline(Exception):
+    """The probe ran out of its own budget: stop, do not start another call."""
+
+
+def _left(deadline, cap):
+    """Seconds left before an absolute deadline, capped, never negative.
+
+    Raises ``_ProbeDeadline`` instead of returning a fresh minimum: a probe
+    that has outlived its window must not get another SSH call.
+    """
+    if deadline is None:
+        return cap
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _ProbeDeadline()
+    return min(cap, max(0.5, remaining))
+
 # awg_legacy is rejected by the warp contour (srv_warp_protocol_unsupported).
 WARP_AWG_BASES = ('awg', 'awg2', 'awg3')
 # Everything the contour may link. An AmneziaWG instance runs warp0 inside
@@ -597,7 +615,8 @@ class WarpRuntime:
                 except Exception:
                     logger.warning("warp staging cleanup failed", exc_info=True)
 
-    def _read_identity_bundle(self, manager, protocol, uid='', timeout=60):
+    def _read_identity_bundle(self, manager, protocol, uid='', timeout=60,
+                              deadline=None):
         """A complete, sanitized identity read without touching the source.
 
         Only stored files are read: no ``wgcf`` call happens here, so a donor
@@ -605,7 +624,8 @@ class WarpRuntime:
         """
         try:
             account, profile = self._source_profile(
-                manager, protocol, True, uid, 'cascade', False, timeout)
+                manager, protocol, True, uid, 'cascade', False, timeout,
+                deadline)
         except ws.SrvWarpError:
             return None
         if not account or not (profile or '').strip():
@@ -620,15 +640,17 @@ class WarpRuntime:
         return {
             'account': account,
             'profile': profile,
-            'client_id': self._read_warp_file(manager, protocol, 'client_id',
-                                               timeout) or '',
+            'client_id': self._read_warp_file(
+                manager, protocol, 'client_id',
+                _left(deadline, timeout)) or '',
             'conf_hash': self._identity_hash(profile),
             'source_uid': '',
             'source_protocol': protocol,
             'kind': '',
         }
 
-    def _donor_live_state(self, server_uid, protocol, manager, timeout=60):
+    def _donor_live_state(self, server_uid, protocol, manager, timeout=60,
+                          deadline=None):
         """'active', 'inactive' or 'unknown' for a donation candidate.
 
         A recorded link is active even when marked stale, and a live tunnel
@@ -641,9 +663,11 @@ class WarpRuntime:
             return 'active'
         try:
             if _is_xray(protocol):
-                bound, _stale = manager.warp_stale(timeout)
+                bound, _stale = manager.warp_stale(
+                    _left(deadline, timeout))
                 return 'active' if bound else 'inactive'
-            probe = self._warp_dataplane(manager, protocol, timeout)
+            probe = self._warp_dataplane(
+                manager, protocol, _left(deadline, timeout))
             if probe.get('known') is False:
                 return 'unknown'
             return 'active' if probe.get('up') else 'inactive'
@@ -707,18 +731,22 @@ class WarpRuntime:
             'reason': 'unreachable',
         }
         try:
-            # Each server gets its own bounded budget: the SSH calls below
-            # carry it, so a slow host cannot outlive the discovery window.
+            # Each server gets its own absolute budget: every nested SSH call
+            # asks how much is left, and the probe stops instead of starting
+            # one more when the window is gone.
             budget = CASCADE_SOURCE_PROBE_TIMEOUT if budget is None else budget
-            probe_deadline = time.monotonic() + max(1, int(budget))
+            deadline = time.monotonic() + max(0.5, float(budget))
 
-            def left():
-                return max(1, int(probe_deadline - time.monotonic()))
-            managers = {proto: await self._manager(source, proto)
-                        for proto in protocols}
-            running = [proto for proto in protocols
-                       if self._strict_container_state(managers[proto], proto)
-                       is True]
+            managers = await asyncio.wait_for(
+                self._managers_for(source, protocols), _left(deadline, budget))
+            running = []
+            for proto in protocols:
+                state = await asyncio.wait_for(
+                    asyncio.to_thread(self._strict_container_state,
+                                      managers[proto], proto),
+                    _left(deadline, budget))
+                if state is True:
+                    running.append(proto)
             if not running:
                 row.update(status='no_instance', reason='container_stopped')
                 return row
@@ -726,14 +754,14 @@ class WarpRuntime:
             for proto in running:
                 bundle = await asyncio.to_thread(
                     self._read_identity_bundle, managers[proto], proto, '',
-                    left())
+                    budget, deadline)
                 if bundle:
                     bundles[proto] = bundle
             inactive = []
             for proto, bundle in bundles.items():
                 live = await asyncio.to_thread(
                     self._donor_live_state, src_uid, proto, managers[proto],
-                    left())
+                    budget, deadline)
                 if live == 'inactive':
                     inactive.append((proto, bundle))
                     row['usable_protocols'].append(proto)
@@ -751,7 +779,7 @@ class WarpRuntime:
             proto = running[0]
             reachable = await asyncio.to_thread(
                 self._registration_api_reachable, managers[proto], proto,
-                left())
+                _left(deadline, 25))
             if reachable is False:
                 row.update(status='blocked', protocol=proto, reason='blocked')
                 return row
@@ -763,11 +791,21 @@ class WarpRuntime:
                            reason='quota_exhausted')
                 return row
             row.update(status='can_register', protocol=proto, reason='')
+        except _ProbeDeadline:
+            logger.info("warp source %s probe hit its deadline", src_uid)
+            row.update(status='deadline', protocol=None, reason='deadline')
+        except asyncio.TimeoutError:
+            logger.info("warp source %s probe timed out", src_uid)
+            row.update(status='deadline', protocol=None, reason='deadline')
         except Exception as exc:
             logger.warning("warp source probe failed for %s: %s", src_uid, exc)
             row.update(status='unreachable', protocol=None,
                        reason='unreachable')
         return row
+
+    async def _managers_for(self, source, protocols):
+        return {proto: await self._manager(source, proto)
+                for proto in protocols}
 
     async def _discover_remote(self, target_uid, deadline=None):
         """Probe other panel servers, bounded, never raising per candidate."""
@@ -1448,14 +1486,14 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             raise ws.SrvWarpError('srv_warp_source_no_targets', 409)
         return candidates[0]
 
-    def _conf_present(self, manager, protocol, timeout=60):
+    def _conf_present(self, manager, protocol, timeout=60, deadline=None):
         warp_dir = self._dir(manager, protocol)
         _out, _err, cred_code = self._sh(
             manager, protocol, 'test -f %s/account.toml' % warp_dir,
-            timeout=timeout)
+            timeout=_left(deadline, timeout))
         _out, _err, conf_code = self._sh(
             manager, protocol, 'test -f %s/warp0.conf' % warp_dir,
-            timeout=timeout)
+            timeout=_left(deadline, timeout))
         return cred_code == 0 and conf_code == 0
 
     def _has_profile(self, manager, protocol, timeout=60):
@@ -1779,7 +1817,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
     def _source_profile(self, manager, protocol, reuse=True, uid=None,
                         source='import_source', allow_register=False,
-                        timeout=60):
+                        timeout=60, deadline=None):
         """(account_toml, sanitized_profile) read from the source instance.
 
         A donor used by the cascade is read-only: ``allow_register=False``
@@ -1787,11 +1825,11 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         manual import path may still register on a source that has no profile.
         """
         account = profile = ''
-        if reuse and self._conf_present(manager, protocol, timeout):
-            account = self._read_warp_file(manager, protocol, 'account.toml',
-                                           timeout)
-            profile = self._read_warp_file(manager, protocol, 'warp0.conf',
-                                           timeout)
+        if reuse and self._conf_present(manager, protocol, timeout, deadline):
+            account = self._read_warp_file(
+                manager, protocol, 'account.toml', _left(deadline, timeout))
+            profile = self._read_warp_file(
+                manager, protocol, 'warp0.conf', _left(deadline, timeout))
         if not account or not (profile or '').strip():
             if not allow_register:
                 return None, None
@@ -1806,10 +1844,10 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 logger.warning("warp import: source register failed for %s: %s",
                                protocol, exc.code)
                 raise ws.SrvWarpError('srv_warp_source_register_failed', 502)
-            account = self._read_warp_file(manager, protocol, 'account.toml',
-                                           timeout)
-            profile = self._read_warp_file(manager, protocol, 'warp0.conf',
-                                           timeout)
+            account = self._read_warp_file(
+                manager, protocol, 'account.toml', _left(deadline, timeout))
+            profile = self._read_warp_file(
+                manager, protocol, 'warp0.conf', _left(deadline, timeout))
         if not account or not (profile or '').strip():
             raise ws.SrvWarpError('srv_warp_source_register_failed', 502)
         sanitized = ws.sanitize_warp_profile(profile)

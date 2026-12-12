@@ -586,11 +586,11 @@ class WarpApiTests(unittest.TestCase):
              mock.patch.object(AWGManager, '_write_start_script', write_script), \
              mock.patch.object(AWGManager, '_upload_start_script', upload_script), \
              mock.patch.object(runtime_cls, '_ensure_wgcf',
-                               lambda self, manager, protocol, timeout=60: None), \
+                               lambda self, manager, protocol, timeout=60, deadline=None: None), \
              mock.patch.object(runtime_cls, '_conf_present',
-                               lambda self, manager, protocol, timeout=60: True), \
+                               lambda self, manager, protocol, timeout=60, deadline=None: True), \
              mock.patch.object(runtime_cls, '_identity_digest',
-                               lambda self, manager, protocol, timeout=60: 'deadbeef'), \
+                               lambda self, manager, protocol, timeout=60, deadline=None: 'deadbeef'), \
              mock.patch.object(runtime_cls, '_wait_warp_dataplane',
                                _warp_up_stub), \
              mock.patch.object(panel, 'get_ssh', return_value=mock.Mock()):

@@ -510,7 +510,7 @@ class WarpImportHandshakeCleanupTests(unittest.TestCase):
             ('_source_profile',
              lambda m, p, reuse=True, uid=None, source='import_source',
              allow_register=False,
-             timeout=60: ('ACC', 'PROFILE')),
+             timeout=60, deadline=None: ('ACC', 'PROFILE')),
             ('_write_imported_profile', lambda m, p, a, pf, client='': 'deadbeef'),
             ('_profile_proof', lambda m, p: None),
             ('_donor_live_state', lambda uid, p, m: 'inactive'),
@@ -577,7 +577,7 @@ class WarpImportAccountingTests(unittest.TestCase):
             runtime, data,
             _source_profile=lambda m, p, reuse=True, uid=None,
             source='import_source', allow_register=False,
-             timeout=60: ('ACC', 'PROFILE'),
+             timeout=60, deadline=None: ('ACC', 'PROFILE'),
             _profile_proof=lambda m, p: 12345,
         )
         asyncio.run(runtime.import_profile(
@@ -646,7 +646,7 @@ class WarpImportActiveTargetTests(unittest.TestCase):
             ('_source_profile',
              lambda m, p, reuse=True, uid=None, source='import_source',
              allow_register=False,
-             timeout=60: ('ACC', 'PROFILE')),
+             timeout=60, deadline=None: ('ACC', 'PROFILE')),
             ('_read_warp_file', lambda m, p, name: ''),
             ('_write_imported_profile', write),
             ('job_end', mock.MagicMock()),
