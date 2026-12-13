@@ -555,24 +555,29 @@ class WarpRuntime:
             return True if self._container_running(manager, protocol) else False
         return None
 
+    def _test_flag(self, manager, protocol, flag, path, timeout=60):
+        """Three-valued ``test -<flag>``: True, False, or an error.
+
+        A transport/docker failure is not "file absent": it must stop the
+        operation before a reservation or a new registration.
+        """
+        _out, err, code = self._sh(
+            manager, protocol, 'test -%s %s' % (flag, path), timeout=timeout)
+        if code == 0:
+            return True
+        if code == 1:
+            return False
+        raise RuntimeError('test -%s %s failed: %s' % (flag, path, err))
+
     def _account_present(self, manager, protocol, timeout=60):
         """Whether account.toml exists at all, even without warp0.conf.
 
         A gateway must have no identity: an orphan account with no generated
         profile is not empty and must not be reused for a new registration.
-        ``test -f`` is three-valued: 0 exists, 1 absent, anything else is an
-        error and must stop the operation before any registration.
         """
         warp_dir = self._dir(manager, protocol)
-        _out, err, code = self._sh(
-            manager, protocol, 'test -f %s/account.toml' % warp_dir,
-            timeout=timeout)
-        if code == 0:
-            return True
-        if code == 1:
-            return False
-        raise RuntimeError('cannot check account.toml of %s: %s'
-                           % (protocol, err))
+        return self._test_flag(manager, protocol, 'f',
+                               '%s/account.toml' % warp_dir, timeout)
 
     def _snapshot_target(self, manager, protocol):
         """Current identity files of a target, byte for byte, before a write.
@@ -1621,22 +1626,22 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
     def _conf_present(self, manager, protocol, timeout=60, deadline=None):
         warp_dir = self._dir(manager, protocol)
-        _out, _err, cred_code = self._sh(
-            manager, protocol, 'test -f %s/account.toml' % warp_dir,
-            timeout=_left(deadline, timeout))
-        _out, _err, conf_code = self._sh(
-            manager, protocol, 'test -f %s/warp0.conf' % warp_dir,
-            timeout=_left(deadline, timeout))
-        return cred_code == 0 and conf_code == 0
+        cred = self._test_flag(
+            manager, protocol, 'f', '%s/account.toml' % warp_dir,
+            _left(deadline, timeout))
+        conf = self._test_flag(
+            manager, protocol, 'f', '%s/warp0.conf' % warp_dir,
+            _left(deadline, timeout))
+        return cred and conf
 
     def _has_profile(self, manager, protocol, timeout=60):
-        """True when the instance already holds both WARP credential files."""
+        """True when the instance holds both credential files, non-empty."""
         warp_dir = self._dir(manager, protocol)
-        _out, _err, code = self._sh(
-            manager, protocol,
-            'test -s %s/account.toml && test -s %s/warp0.conf'
-            % (warp_dir, warp_dir), timeout=timeout)
-        return code == 0
+        cred = self._test_flag(
+            manager, protocol, 's', '%s/account.toml' % warp_dir, timeout)
+        conf = self._test_flag(
+            manager, protocol, 's', '%s/warp0.conf' % warp_dir, timeout)
+        return cred and conf
 
     def _registration_api_reachable(self, manager, protocol, timeout=25):
         """Can this instance's host still reach the WARP registration API?
@@ -1749,17 +1754,14 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         if not uid:
             raise ValueError('warp registration needs a server uid')
         warp_dir = self._dir(manager, protocol)
-        self._sh(manager, protocol,
-                 'mkdir -p %s && chmod 700 %s' % (warp_dir, warp_dir))
-
         _out, _err, code = self._sh(
-            manager, protocol, 'test -f %s/account.toml' % warp_dir)
-        if code != 0:
+            manager, protocol,
+            'mkdir -p %s && chmod 700 %s' % (warp_dir, warp_dir))
+
+        if not self._account_present(manager, protocol):
             with _register_lock(uid):
                 # Another thread may have registered while we waited.
-                _out, _err, code = self._sh(
-                    manager, protocol, 'test -f %s/account.toml' % warp_dir)
-                if code != 0:
+                if not self._account_present(manager, protocol):
                     attempt_id = self._reserve_attempt(
                         uid, protocol, source, source_uid or uid,
                         target_uid, target_protocol)

@@ -92,6 +92,20 @@ class WarpImportApiTests(unittest.TestCase):
 
     # ----- guards ----------------------------------------------------------
 
+    def test_active_source_is_reported_as_an_operation_error(self):
+        self.write_data()
+
+        async def refuse(*args, **kwargs):
+            raise panel.SrvWarpError('srv_warp_source_in_use', 409)
+        with mock.patch.object(panel.warp_runtime, 'import_profile', refuse):
+            response = self.post({'server_uid': 'target-uid',
+                                  'source_server_uid': 'source-uid',
+                                  'accept_tos': True})
+            self.assertEqual(response.status_code, 200, response.text)
+            op = self.wait_op(response.json()['operation_id'])
+        self.assertEqual(op['state'], 'error')
+        self.assertEqual(op['error']['code'], 'srv_warp_source_in_use')
+
     def test_import_from_self_is_rejected(self):
         response = self.post({'server_uid': 'target-uid',
                               'source_server_uid': 'target-uid',

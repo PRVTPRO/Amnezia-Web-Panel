@@ -904,6 +904,54 @@ class CascadeTests(unittest.TestCase):
         self.assertTrue(seen)
         self.assertTrue(all(1 <= value <= 7 for value in seen), seen)
 
+    def test_registration_stops_when_the_first_account_check_errors(self):
+        self.world.add_server('srv-a', ['awg3'])
+        manager = FakeManager(FakeSSH(self.world, 'srv-a'))
+        reserve = mock.MagicMock()
+        self.runtime._reserve_attempt = reserve
+        self.runtime._account_present = mock.MagicMock(
+            side_effect=RuntimeError('transport error'))
+        with self.assertRaises(RuntimeError):
+            self.runtime._register_and_write_conf(
+                manager, 'awg3', 'srv-a', 'install')
+        reserve.assert_not_called()
+        self.assertNotIn('wgcf register',
+                         '\n'.join(c for _u, c in self.world.commands))
+
+    def test_registration_stops_when_the_lock_recheck_errors(self):
+        self.world.add_server('srv-a', ['awg3'])
+        manager = FakeManager(FakeSSH(self.world, 'srv-a'))
+        reserve = mock.MagicMock()
+        self.runtime._reserve_attempt = reserve
+        answers = iter([False, RuntimeError('transport error')])
+
+        def account(manager, protocol, timeout=60):
+            value = next(answers)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        self.runtime._account_present = account
+        with self.assertRaises(RuntimeError):
+            self.runtime._register_and_write_conf(
+                manager, 'awg3', 'srv-a', 'install')
+        reserve.assert_not_called()
+        self.assertNotIn('wgcf register',
+                         '\n'.join(c for _u, c in self.world.commands))
+
+    def test_conf_present_errors_are_not_absence(self):
+        self.world.add_server('srv-a', ['awg3'])
+        manager = FakeManager(FakeSSH(self.world, 'srv-a'))
+        self.runtime._sh = lambda *a, **k: ('', 'docker error', -1)
+        with self.assertRaises(RuntimeError):
+            self.runtime._conf_present(manager, 'awg3')
+
+    def test_has_profile_errors_are_not_absence(self):
+        self.world.add_server('srv-a', ['awg3'])
+        manager = FakeManager(FakeSSH(self.world, 'srv-a'))
+        self.runtime._sh = lambda *a, **k: ('', 'docker error', -1)
+        with self.assertRaises(RuntimeError):
+            self.runtime._has_profile(manager, 'awg3')
+
     def test_stage_map_is_monotonic_and_covers_the_cascade(self):
         import app as panel
         steps = panel.WARP_INSTALL_STAGES
