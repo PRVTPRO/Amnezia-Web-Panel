@@ -1453,9 +1453,13 @@ class CommitTests(StorageCase):
             loop = asyncio.get_running_loop()
             loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
             busy = loop.run_in_executor(None, hung.wait, 30)  # a hung SSH call holds the only worker
-            await asyncio.wait_for(storage.stop_async(), 10)
-            released = self.manifest()['lease']['released']
-            hung.set()
+            try:
+                await asyncio.wait_for(storage.stop_async(), 10)
+                released = self.manifest()['lease']['released']
+            finally:
+                # Never leave the single worker blocked: asyncio.run would
+                # wait for the executor at shutdown and the suite would hang.
+                hung.set()
             await busy
             return released
 

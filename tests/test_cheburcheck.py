@@ -168,11 +168,10 @@ class TestSpacing(unittest.IsolatedAsyncioTestCase):
         old = cheburcheck.CHECK_SPACING
         cheburcheck.CHECK_SPACING = 0.4
         try:
-            async with cheburcheck.httpx.AsyncClient() as c:
-                t0 = time.monotonic()
-                await cheburcheck._respect_spacing(cheburcheck._check_lock, 0.4)
-                await cheburcheck._respect_spacing(cheburcheck._check_lock, 0.4)
-                elapsed = time.monotonic() - t0
+            t0 = time.monotonic()
+            await cheburcheck._respect_spacing(cheburcheck._check_lock, 0.4)
+            await cheburcheck._respect_spacing(cheburcheck._check_lock, 0.4)
+            elapsed = time.monotonic() - t0
             self.assertGreaterEqual(elapsed, 0.35)
         finally:
             cheburcheck.CHECK_SPACING = old
