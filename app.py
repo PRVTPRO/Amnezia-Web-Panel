@@ -4132,6 +4132,9 @@ class ProxyAccountRequest(BaseModel):
 
 class ProxyPortCheckRequest(BaseModel):
     port: object = None
+    # Optional: the instance whose settings are being edited. Without it the
+    # check cannot tell its own container from another own instance.
+    protocol: str | None = None
 
 
 class ProxyToggleRequest(BaseModel):
@@ -10926,8 +10929,12 @@ class ProxyApplyError(Exception):
     """manager.apply вернул status=error: данные сервера не сохраняются."""
 
 
-def _proxy_published_ports(ssh):
-    """Порты, которые публикуют контейнеры прокси этой панели."""
+def _proxy_published_ports(ssh, containers=None):
+    """Порты, которые публикуют контейнеры прокси этой панели.
+
+    containers: точный набор имён контейнеров одного инстанса. Без него
+    учитываются все прокси-контейнеры (обратная совместимость).
+    """
     try:
         out, _, code = ssh.run_sudo_command(
             "docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null")
@@ -10938,7 +10945,10 @@ def _proxy_published_ports(ssh):
     ports = set()
     for line in out.splitlines():
         name, _, mapping = line.partition(' ')
-        if not name.startswith(('amnezia-socks5proxy', 'amnezia-httpproxy')):
+        if containers is not None:
+            if name not in containers:
+                continue
+        elif not name.startswith(('amnezia-socks5proxy', 'amnezia-httpproxy')):
             continue
         for part in mapping.split(','):
             match = re.search(r':(\d+)->', part)
@@ -10947,10 +10957,27 @@ def _proxy_published_ports(ssh):
     return ports
 
 
-def _proxy_busy_ports(ssh, ports):
-    """Занятые tcp-порты, кроме публикаций собственных контейнеров прокси."""
+def _proxy_owned_containers(protocol):
+    """Exactly the containers of one proxy instance, not the whole fleet.
+
+    A port published by ANOTHER own instance is still a conflict: only the
+    instance being edited may be exempt from its own busy-port check.
+    """
+    protocol = protocol or 'socks5'
+    if protocol_base(protocol) != 'socks5':
+        # Only proxy instances own proxy containers; anything else keeps the
+        # conservative fleet-wide behaviour instead of matching a foreign set.
+        protocol = 'socks5'
+    index = protocol_instance(protocol)
+    return {protocol_container_name(protocol),
+            'amnezia-httpproxy' if index <= 1 else f'amnezia-httpproxy-{index}'}
+
+
+def _proxy_busy_ports(ssh, ports, protocol=None):
+    """Занятые tcp-порты, кроме публикаций редактируемого инстанса прокси."""
     used = (get_used_ports(ssh) or {}).get('tcp') or {}
-    own_ports = _proxy_published_ports(ssh)
+    own_ports = _proxy_published_ports(
+        ssh, _proxy_owned_containers(protocol) if protocol else None)
     busy = []
     for port in ports:
         if port in (None, ''):
@@ -11136,7 +11163,7 @@ def api_proxy_install(request: Request, server_id: int, req: ProxyInstallRequest
                 check_ports.append(settings['port'])
             if settings['http_enabled']:
                 check_ports.append(settings['http_port'])
-            busy = _proxy_busy_ports(ssh, check_ports)
+            busy = _proxy_busy_ports(ssh, check_ports, 'socks5')
             if busy:
                 port, owner = busy[0]
                 return JSONResponse(
@@ -11217,7 +11244,7 @@ def api_proxy_settings(request: Request, server_id: int, req: ProxySettingsReque
         ssh = get_ssh(server)
         ssh.connect()
         try:
-            busy = _proxy_busy_ports(ssh, check_ports)
+            busy = _proxy_busy_ports(ssh, check_ports, 'socks5')
             if busy:
                 port, owner = busy[0]
                 return JSONResponse(
@@ -11266,13 +11293,14 @@ def api_proxy_port_check(request: Request, server_id: int, req: ProxyPortCheckRe
     try:
         ssh = get_ssh(data['servers'][server_id])
         ssh.connect()
-        used = (get_used_ports(ssh) or {}).get('tcp') or {}
-        holder = used.get(str(port)) or ''
-        # Порт нашего же контейнера в `ss` выглядит как docker-proxy/dockerd:
-        # «Проверить» на текущем порту обязан отвечать «свободен» (баг 3).
-        # Чужой контейнер на этом порту по-прежнему занят.
-        if holder in PROXY_DOCKER_HOLDERS and str(port) in _proxy_published_ports(ssh):
-            holder = ''
+        scope = None
+        if req.protocol:
+            if protocol_base(req.protocol) != 'socks5':
+                return JSONResponse({'error': 'protocol is not a proxy protocol'},
+                                    status_code=400)
+            scope = req.protocol
+        busy = _proxy_busy_ports(ssh, [port], scope)
+        holder = busy[0][1] if busy else ''
         return {'status': 'success', 'port': port, 'free': not holder,
                 'holder': holder, 'valid': True}
     except Exception as e:
