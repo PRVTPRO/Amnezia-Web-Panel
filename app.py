@@ -12595,6 +12595,9 @@ async def api_xray_update(request: Request, server_id: int,
             status_code=409)
     op = op_create(server_id, 'xray_update', total=XRAY_UPDATE_TOTAL)
     op['protocol'] = req.protocol
+    # The worker starts later: remember which server this operation belongs to
+    # so a reorder/delete in between cannot retarget it to another host.
+    op['server_uid'] = (data['servers'][server_id] or {}).get('uid')
     _install_ops_save()
     asyncio.create_task(_run_xray_update(
         op, server_id, req.protocol, (req.target or '').strip() or None))
@@ -12602,14 +12605,23 @@ async def api_xray_update(request: Request, server_id: int,
 
 
 async def _run_xray_update(op, server_id, protocol, target):
-    data = load_data()
-    server = data['servers'][server_id]
-    ssh = get_ssh(server)
+    ssh = None
 
     def progress(stage, message):
         op_log(op, stage, message)
 
     try:
+        # Everything that can fail - state read, index, identity, SSH - is
+        # inside the try: the operation must always reach a terminal state.
+        data = load_data()
+        servers = data.get('servers') or []
+        if not 0 <= server_id < len(servers):
+            raise RuntimeError('the server no longer exists')
+        server = servers[server_id]
+        expected_uid = op.get('server_uid')
+        if expected_uid and server.get('uid') != expected_uid:
+            raise RuntimeError('the server identity changed; refusing the update')
+        ssh = get_ssh(server)
         op_log(op, 'start', f"updating Xray-core of {protocol}")
         await asyncio.to_thread(ssh.connect)
         manager = XrayManager(ssh, protocol)
@@ -12623,17 +12635,28 @@ async def _run_xray_update(op, server_id, protocol, target):
         if result.get('status') != 'success':
             raise RuntimeError(result.get('message') or 'update failed')
         op_log(op, 'done', f"Xray-core is now {result.get('version')}")
+        # Cache invalidation is not part of the update outcome: it must not
+        # turn a successful update into a failed operation.
+        try:
+            _invalidate_ip_status(server.get('uid'))
+        except Exception:
+            logger.warning("could not invalidate the IP status cache", exc_info=True)
         op_finish(op, 'success', result=result)
-        _invalidate_ip_status(server.get('uid'))
     except Exception as e:
         logger.warning("Xray core update failed: %s", e, exc_info=True)
-        op_log(op, 'error', str(e))
+        # Logging must never prevent the terminal state.
+        try:
+            op_log(op, 'error', str(e))
+        except Exception:
+            logger.warning("could not append the error to the operation log",
+                           exc_info=True)
         op_finish(op, 'failed', error={'code': 'update_failed', 'message': str(e)})
     finally:
-        try:
-            await asyncio.to_thread(ssh.disconnect)
-        except Exception:
-            pass
+        if ssh is not None:
+            try:
+                await asyncio.to_thread(ssh.disconnect)
+            except Exception:
+                pass
 
 
 IPV6_CONFLICT_CODES = frozenset({
