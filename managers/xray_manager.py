@@ -362,9 +362,29 @@ class XrayManager:
         return match.group(1) if match else None
 
     def get_node_arch(self):
-        """Machine architecture of the node, for the release archive name."""
+        """Machine architecture of the node, for the release archive name.
+
+        Returns the raw ``uname -m`` value (``''`` when the probe failed):
+        the caller decides whether it is a supported one. Defaulting an
+        unknown machine to x86_64 here would install a wrong binary and
+        still report success.
+        """
         out, _, _ = self.ssh.run_command("uname -m")
-        return (out or '').strip() or 'x86_64'
+        return (out or '').strip()
+
+    def _release_arch(self):
+        """(machine, asset suffix) for this node, or an explicit refusal.
+
+        Every path that builds the Xray image goes through here, so an
+        unknown architecture can never silently get the x86_64 archive.
+        """
+        machine = self.get_node_arch()
+        arch = XRAY_ARCH_ZIPS.get(machine)
+        if not arch:
+            raise RuntimeError(
+                'srv_xray_arch_unsupported: %r (supported: %s)'
+                % (machine or 'unknown', ', '.join(sorted(XRAY_ARCH_ZIPS))))
+        return machine, arch
 
     def update_core(self, target_release, progress=None, ingress_ip=None):
         """Rebuild the image with ``target_release`` and recreate the container.
@@ -392,8 +412,8 @@ class XrayManager:
             return {'status': 'success', 'updated': False,
                     'version': current, 'log': [f"core is already {current}"]}
 
-        arch = XRAY_ARCH_ZIPS.get(self.get_node_arch(), '64')
-        report('arch', f"node architecture: {self.get_node_arch()} (asset: {arch})")
+        machine, arch = self._release_arch()
+        report('arch', f"node architecture: {machine} (asset: {arch})")
 
         # Keep the running image until the new one is proven working.
         self.ssh.run_sudo_command(
@@ -588,6 +608,9 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             raise ValueError(f"Unsupported Xray transport: {transport}")
         from managers.port_validation import validate_port
         port = validate_port(port)
+        # Resolve the architecture BEFORE touching the old container: an
+        # unknown machine must fail while the working install is still there.
+        _machine, arch = self._release_arch()
         results = []
 
         if not self.check_docker_installed():
@@ -602,7 +625,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         results.append("Building Docker image...")
         config_dir = self._config_dir()
         dockerfile_folder = f"/opt/amnezia/{self.container_name}"
-        dockerfile_content = self._dockerfile_content()
+        dockerfile_content = self._dockerfile_content(arch=arch)
         self.ssh.run_sudo_command(f"mkdir -p {dockerfile_folder}")
         self.ssh.upload_file_sudo(dockerfile_content, f"{dockerfile_folder}/Dockerfile")
         
