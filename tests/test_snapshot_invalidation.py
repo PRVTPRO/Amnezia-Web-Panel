@@ -498,14 +498,22 @@ class PrefetchNoDoubleSnapshotTests(unittest.TestCase):
         class DegradedSSH:
             def __init__(self):
                 self.state_calls = 0
+                self.direct_probes = 0
 
             def docker_container_state(self, name):
                 self.state_calls += 1
                 return None  # снимок недоступен: каждый вызов = docker ps
 
+            def run_sudo_command(self, cmd, timeout=60):
+                self.direct_probes += 1
+                return '', 'degraded', 1  # прямой запрос тоже недоступен
+
         ssh = DegradedSSH()
         AWGManager(ssh).prefetch_awg_state(['awg3', 'awg2'])
+        # Один вызов снимка на контейнер: fallback идёт прямым docker ps,
+        # а не повторным docker_container_state.
         self.assertEqual(ssh.state_calls, 2)
+        self.assertEqual(ssh.direct_probes, 2)
 
 
 class AwgRemoveInvalidationTests(unittest.TestCase):

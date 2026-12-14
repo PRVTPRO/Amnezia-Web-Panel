@@ -10219,7 +10219,7 @@
         }
         if (btn) btn.disabled = true;
         try {
-            var res = await apiCall('/api/servers/' + SERVER_ID + '/proxy/port-check', 'POST', { port: port });
+            var res = await apiCall('/api/servers/' + SERVER_ID + '/proxy/port-check', 'POST', { port: port, protocol: 'socks5' });
             if (res && res.valid === false) {
                 setProxyPortState(kind, 'is-invalid', 'alert', escapeHtml(_('proxy_port_invalid_msg')));
             } else if (res && res.free) {
