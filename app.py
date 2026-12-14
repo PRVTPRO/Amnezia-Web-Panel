@@ -11971,6 +11971,9 @@ AWG_PLUGIN_OP_KEEP = 20
 _awg_plugin_ops = {}
 _awg_plugin_active = {}
 _awg_plugin_loaded = {'done': False}
+# Serialises journal mutations and writes: parallel updates on different
+# servers share this dict and the same journal file.
+_awg_plugin_lock = threading.RLock()
 
 
 def _awg_plugin_store_path():
@@ -11980,11 +11983,39 @@ def _awg_plugin_store_path():
 
 def _awg_plugin_save():
     path = _awg_plugin_store_path()
-    tmp = path + '.tmp'
+    directory = os.path.dirname(path) or '.'
     try:
-        with open(tmp, 'w', encoding='utf-8') as handle:
-            json.dump(list(_awg_plugin_ops.values()), handle, ensure_ascii=False)
-        os.replace(tmp, path)
+        with _awg_plugin_lock:
+            payload = json.dumps(list(_awg_plugin_ops.values()), ensure_ascii=False)
+            # Unique temp file in the same directory: two parallel updates must
+            # not write into one shared ".tmp" and replace each other's data.
+            fd, tmp = tempfile.mkstemp(prefix='.awg-plugin-ops-', suffix='.tmp',
+                                      dir=directory)
+            try:
+                try:
+                    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                        handle.write(payload)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                except Exception:
+                    # os.fdopen owns fd only after it succeeded; a failure
+                    # before that would leak the descriptor.
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    raise
+                os.replace(tmp, path)
+                if os.name != 'nt':
+                    # Make the rename itself durable, not only the file data.
+                    directory_fd = os.open(directory, os.O_RDONLY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
     except Exception:
         # Persistence is a convenience: never fail the update because the
         # journal file cannot be written.
@@ -12097,8 +12128,9 @@ async def api_awg_plugin_update(request: Request, server_id: int, req: AwgPlugin
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     if req.component not in AWG_PLUGIN_COMPONENTS:
         return JSONResponse({'error': 'Unknown component', 'code': 'unsupported'}, status_code=400)
-    _awg_plugin_load()
-    _awg_plugin_prune()
+    with _awg_plugin_lock:
+        _awg_plugin_load()
+        _awg_plugin_prune()
     key = (server_id, req.component)
     if key in _awg_plugin_active:
         return JSONResponse(
@@ -12123,9 +12155,10 @@ async def api_awg_plugin_update(request: Request, server_id: int, req: AwgPlugin
         'percent': 0,
         'started_at': datetime.now().isoformat(timespec='seconds'),
     }
-    _awg_plugin_ops[op_id] = op
-    _awg_plugin_save()
-    _awg_plugin_active[key] = op_id
+    with _awg_plugin_lock:
+        _awg_plugin_ops[op_id] = op
+        _awg_plugin_save()
+        _awg_plugin_active[key] = op_id
     asyncio.create_task(_run_awg_plugin_update(
         op_id, server_id, req.component, req.target, bool(req.allow_interrupt),
     ))
@@ -12136,19 +12169,20 @@ async def _run_awg_plugin_update(op_id, server_id, component, target, allow_inte
     op = _awg_plugin_ops[op_id]
 
     def log(stage, message):
-        op['lines'].append({
-            'ts': datetime.now().isoformat(timespec='seconds'),
-            'stage': stage,
-            'text': str(message)[-2000:],
-        })
-        mapped = awg_plugin_stage_step(op['component'], stage)
-        if mapped:
-            step, total = mapped
-            if step > op.get('step', 0):
-                op['step'] = step
-                op['total'] = total
-                op['percent'] = int(round(step * 100.0 / total))
-        _awg_plugin_save()
+        with _awg_plugin_lock:
+            op['lines'].append({
+                'ts': datetime.now().isoformat(timespec='seconds'),
+                'stage': stage,
+                'text': str(message)[-2000:],
+            })
+            mapped = awg_plugin_stage_step(op['component'], stage)
+            if mapped:
+                step, total = mapped
+                if step > op.get('step', 0):
+                    op['step'] = step
+                    op['total'] = total
+                    op['percent'] = int(round(step * 100.0 / total))
+            _awg_plugin_save()
 
     try:
         updater = await asyncio.to_thread(_awg_plugin_updater, server_id)
@@ -12177,10 +12211,11 @@ async def _run_awg_plugin_update(op_id, server_id, component, target, allow_inte
         op['error'] = {'code': 'internal_error', 'message': str(e)}
         log('error', str(e))
     finally:
-        op['finished_at'] = datetime.now().isoformat(timespec='seconds')
-        op['finished_ts'] = datetime.now().timestamp()
-        _awg_plugin_active.pop((server_id, component), None)
-        _awg_plugin_save()
+        with _awg_plugin_lock:
+            op['finished_at'] = datetime.now().isoformat(timespec='seconds')
+            op['finished_ts'] = datetime.now().timestamp()
+            _awg_plugin_active.pop((server_id, component), None)
+            _awg_plugin_save()
         # A plugin update recreates the AWG containers, which wipes Smart
         # Route's table 200 and its accounting chains. Re-apply now instead of
         # waiting for the next periodic pass: until then RU traffic leaves
@@ -12218,19 +12253,22 @@ def api_awg_plugin_update_cancel(request: Request, server_id: int, op_id: str):
     """
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
-    _awg_plugin_load()
-    op = _awg_plugin_ops.get(op_id)
-    if not op or op['server_id'] != server_id:
-        return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
-    if op['state'] != 'running':
-        return JSONResponse({'error': 'Operation is not running', 'code': 'not_running'}, status_code=409)
-    op['cancel_requested'] = True
-    op['lines'].append({
-        'ts': datetime.now().isoformat(timespec='seconds'),
-        'stage': 'cancel',
-        'text': 'cancellation requested; stopping at the next safe boundary',
-    })
-    _awg_plugin_save()
+    # Read and mutate the operation under its lock: _awg_plugin_load() and the
+    # journal writers both touch the same registry.
+    with _awg_plugin_lock:
+        _awg_plugin_load()
+        op = _awg_plugin_ops.get(op_id)
+        if not op or op['server_id'] != server_id:
+            return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
+        if op['state'] != 'running':
+            return JSONResponse({'error': 'Operation is not running', 'code': 'not_running'}, status_code=409)
+        op['cancel_requested'] = True
+        op['lines'].append({
+            'ts': datetime.now().isoformat(timespec='seconds'),
+            'stage': 'cancel',
+            'text': 'cancellation requested; stopping at the next safe boundary',
+        })
+        _awg_plugin_save()
     return {'status': 'cancelling'}
 
 
@@ -12239,26 +12277,34 @@ def api_awg_plugin_update_status(request: Request, server_id: int, op_id: str):
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     _awg_plugin_load()
-    op = _awg_plugin_ops.get(op_id)
-    if not op or op['server_id'] != server_id:
-        return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
     try:
         offset = max(0, int(request.query_params.get('offset', 0)))
     except (TypeError, ValueError):
         offset = 0
-    lines = op['lines']
+    # One snapshot for the slice AND next_offset: a line appended between
+    # them would otherwise be skipped by the next poll (it would be before
+    # the new offset but never delivered).
+    with _awg_plugin_lock:
+        _awg_plugin_load()
+        op = _awg_plugin_ops.get(op_id)
+        if not op or op['server_id'] != server_id:
+            return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
+        lines = list(op.get('lines') or [])
+        snapshot = {
+            'component': op.get('component'),
+            'target': op.get('target'),
+            'state': op.get('state'),
+            'step': op.get('step', 0),
+            'total': op.get('total', AWG_PLUGIN_TOTAL_STEPS),
+            'percent': op.get('percent', 0),
+            'result': op.get('result'),
+            'error': op.get('error'),
+            'started_at': op.get('started_at'),
+            'finished_at': op.get('finished_at'),
+        }
     return {
         'operation_id': op_id,
-        'component': op['component'],
-        'target': op['target'],
-        'state': op['state'],
-        'step': op.get('step', 0),
-        'total': op.get('total', AWG_PLUGIN_TOTAL_STEPS),
-        'percent': op.get('percent', 0),
-        'result': op['result'],
-        'error': op['error'],
-        'started_at': op['started_at'],
-        'finished_at': op.get('finished_at'),
+        **snapshot,
         'lines': lines[offset:],
         'next_offset': len(lines),
     }
