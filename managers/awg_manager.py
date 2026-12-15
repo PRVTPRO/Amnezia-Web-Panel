@@ -66,6 +66,7 @@ CONN_SNAPSHOT_PATHS = {
     'warnings': '/opt/amnezia/awg/conn_warnings.json',
     'status': '/opt/amnezia/awg/conn_monitor_status.json',
 }
+CONN_BUSY_CODES = ('ssh_busy', 'ssh_backoff', 'ssh_timeout', 'ssh_interrupted')
 
 _CONN_MONITOR_REGISTRY_GUARD = threading.Lock()
 _CONN_MONITOR_LOCKS = {}
@@ -6203,6 +6204,28 @@ done < "$BW"
             return dict(snap.data)
         return {}
 
+    @staticmethod
+    def _write_transport_busy(exc):
+        """Busy ConnMonitorError for a transport exception, else None."""
+        if isinstance(exc, SSHBackoff):
+            return ConnMonitorError('ssh_backoff', 'transport')
+        if isinstance(exc, SSHBusy):
+            return ConnMonitorError('ssh_busy', 'transport')
+        if isinstance(exc, TimeoutError):
+            return ConnMonitorError('ssh_timeout', 'transport')
+        text = str(exc or '')
+        if 'still busy' in text:
+            return ConnMonitorError('ssh_busy', 'transport')
+        if 'backing off' in text or 'recently failed' in text:
+            return ConnMonitorError('ssh_backoff', 'transport')
+        return None
+
+    def _write_transport_failure(self, ssh, err, code, kind):
+        busy = self._classify_transport_error(ssh, err, code)
+        if busy:
+            return ConnMonitorError(busy, 'transport')
+        return ConnMonitorError('snapshot_write_failed', kind)
+
     def _write_container_json(self, protocol_type, kind, content):
         """Checked unique-temp write: upload -> cp -> mv -> finally rm."""
         target = CONN_SNAPSHOT_PATHS[kind]
@@ -6216,28 +6239,39 @@ done < "$BW"
             try:
                 uploaded = self.ssh.upload_file(content, host_tmp)
             except Exception as exc:
+                busy = self._write_transport_busy(exc)
+                if busy:
+                    raise busy from exc
                 raise ConnMonitorError(
                     'snapshot_write_failed', kind) from exc
             if uploaded is not True:
                 raise ConnMonitorError('snapshot_write_failed', kind)
             try:
-                _out, _err, cp_rc = self.ssh.run_sudo_command(
+                _out, cp_err, cp_rc = self.ssh.run_sudo_command(
                     f'docker cp {shlex.quote(host_tmp)} '
                     f'{shlex.quote(container + ":" + cont_tmp)}')
             except Exception as exc:
+                busy = self._write_transport_busy(exc)
+                if busy:
+                    raise busy from exc
                 raise ConnMonitorError(
                     'snapshot_write_failed', kind) from exc
             if cp_rc != 0:
-                raise ConnMonitorError('snapshot_write_failed', kind)
+                raise self._write_transport_failure(
+                    self.ssh, cp_err, cp_rc, kind)
             try:
-                _out, _err, mv_rc = self.ssh.run_sudo_command(
+                _out, mv_err, mv_rc = self.ssh.run_sudo_command(
                     f'docker exec -i {shlex.quote(container)} mv '
                     f'{shlex.quote(cont_tmp)} {shlex.quote(target)}')
             except Exception as exc:
+                busy = self._write_transport_busy(exc)
+                if busy:
+                    raise busy from exc
                 raise ConnMonitorError(
                     'snapshot_write_failed', kind) from exc
             if mv_rc != 0:
-                raise ConnMonitorError('snapshot_write_failed', kind)
+                raise self._write_transport_failure(
+                    self.ssh, mv_err, mv_rc, kind)
         except ConnMonitorError as exc:
             primary = exc
         cleanup_failed = False
@@ -6252,6 +6286,28 @@ done < "$BW"
         if cleanup_failed:
             raise ConnMonitorError(
                 'snapshot_cleanup_failed', f'{kind}_cleanup')
+
+    def _invalidate_conn_status(self, protocol_type):
+        """Remove the persisted status so a failed update cannot look fresh."""
+        container = self._container_name(protocol_type)
+        target = CONN_SNAPSHOT_PATHS['status']
+        try:
+            _out, _err, rc = self.ssh.run_sudo_command(
+                f'docker exec -i {shlex.quote(container)} rm -f '
+                f'{shlex.quote(target)}')
+            return rc == 0
+        except Exception:
+            return False
+
+    def _write_status_checked(self, protocol_type, result, previous_status):
+        """Write status; on failure invalidate the old one, never on busy."""
+        try:
+            self._save_conn_status(protocol_type, result, previous_status)
+            return None
+        except ConnMonitorError as exc:
+            if exc.code not in CONN_BUSY_CODES:
+                self._invalidate_conn_status(protocol_type)
+            return exc
 
     def _save_conn_counts(self, protocol_type, counts):
         self._write_container_json(
@@ -6459,45 +6515,57 @@ done < "$BW"
             error_code=exc.code, error_stage=exc.stage,
             attempted_at=attempted, families=list(families or []))
 
+    @staticmethod
+    def _busy_result(protocol_type, code, attempted, stage='transport'):
+        return ConnCountResult(
+            status='busy', error_code=code, error_stage=stage,
+            attempted_at=attempted, retry_pending=True)
+
     def _refresh_conn_monitor_locked(self, protocol_type, snapshot, now):
         result = self._collect_conn_count_result(protocol_type)
         if result.status == 'busy':
             return result
         previous_status = snapshot.status
+        attempted = result.attempted_at
         if result.status == 'degraded':
-            try:
-                self._save_conn_status(protocol_type, result, previous_status)
-            except ConnMonitorError as exc:
-                return self._write_failure_result(exc, result.attempted_at)
+            exc = self._write_status_checked(
+                protocol_type, result, previous_status)
+            if exc:
+                if exc.code in CONN_BUSY_CODES:
+                    return self._busy_result(
+                        protocol_type, exc.code, attempted, exc.stage)
+                return self._write_failure_result(exc, attempted)
             return result
         if result.status == 'partial':
             try:
                 self._save_conn_counts(protocol_type, result.counts or {})
             except ConnMonitorError as exc:
-                failed = self._write_failure_result(exc, result.attempted_at)
-                try:
-                    self._save_conn_status(
-                        protocol_type, failed, previous_status)
-                except ConnMonitorError:
-                    pass
+                if exc.code in CONN_BUSY_CODES:
+                    return self._busy_result(
+                        protocol_type, exc.code, attempted, exc.stage)
+                failed = self._write_failure_result(exc, attempted)
+                self._write_status_checked(
+                    protocol_type, failed, previous_status)
                 return failed
-            try:
-                self._save_conn_status(protocol_type, result, previous_status)
-            except ConnMonitorError as exc:
-                return self._write_failure_result(exc, result.attempted_at)
+            exc = self._write_status_checked(
+                protocol_type, result, previous_status)
+            if exc:
+                if exc.code in CONN_BUSY_CODES:
+                    return self._busy_result(
+                        protocol_type, exc.code, attempted, exc.stage)
+                return self._write_failure_result(exc, attempted)
             return result
         try:
             self._save_conn_counts(protocol_type, result.counts or {})
         except ConnMonitorError as exc:
+            if exc.code in CONN_BUSY_CODES:
+                return self._busy_result(
+                    protocol_type, exc.code, attempted, exc.stage)
             failed = self._write_failure_result(
-                exc, result.attempted_at, counts=result.counts,
+                exc, attempted, counts=result.counts,
                 source=result.source, families=result.families,
                 partial=(exc.code == 'snapshot_cleanup_failed'))
-            try:
-                self._save_conn_status(
-                    protocol_type, failed, previous_status)
-            except ConnMonitorError:
-                pass
+            self._write_status_checked(protocol_type, failed, previous_status)
             return failed
         warnings = dict(snapshot.warnings or {})
         updated, changed = self._compute_warning_events(
@@ -6506,20 +6574,23 @@ done < "$BW"
             try:
                 self._save_conn_warnings(protocol_type, updated)
             except ConnMonitorError as exc:
+                if exc.code in CONN_BUSY_CODES:
+                    return self._busy_result(
+                        protocol_type, exc.code, attempted, exc.stage)
                 failed = self._write_failure_result(
-                    exc, result.attempted_at, counts=result.counts,
+                    exc, attempted, counts=result.counts,
                     source=result.source, families=result.families,
                     partial=True)
-                try:
-                    self._save_conn_status(
-                        protocol_type, failed, previous_status)
-                except ConnMonitorError:
-                    pass
+                self._write_status_checked(
+                    protocol_type, failed, previous_status)
                 return failed
-        try:
-            self._save_conn_status(protocol_type, result, previous_status)
-        except ConnMonitorError as exc:
-            return self._write_failure_result(exc, result.attempted_at)
+        exc = self._write_status_checked(
+            protocol_type, result, previous_status)
+        if exc:
+            if exc.code in CONN_BUSY_CODES:
+                return self._busy_result(
+                    protocol_type, exc.code, attempted, exc.stage)
+            return self._write_failure_result(exc, attempted)
         return result
 
     def _load_conn_warnings(self, protocol_type):

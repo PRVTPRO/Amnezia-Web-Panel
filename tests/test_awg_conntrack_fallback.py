@@ -81,6 +81,10 @@ class FakeSSH:
         self.fail_cp = {}
         self.fail_mv = {}
         self.fail_rm = {}
+        self.busy_upload = {}
+        self.busy_cp = {}
+        self.busy_mv = {}
+        self.fail_invalidate_status = False
         self.omit_section = None
         self.raw_collect = None
         self.outer_code = 0
@@ -175,8 +179,22 @@ class FakeSSH:
             return self._snapshot_reply(command)
         if 'show' in command and ('awg show' in command or 'wg show' in command):
             return self.show_out, self.show_err, self.show_rc
+        if command.startswith('docker exec') and ' rm -f ' in command \
+                and 'conn_monitor_status.json' in command:
+            if self.fail_invalidate_status:
+                return '', 'rm failed', 1
+            self.files.pop('status', None)
+            return '', '', 0
         if command.startswith('docker cp '):
             kind = self._kind_from_text(command)
+            if kind and self.busy_cp.get(kind):
+                mode = self.busy_cp[kind]
+                if mode == 'tuple':
+                    return '', ('SSH to 203.0.113.5 is still busy with a '
+                                'previous command'), -1
+                if mode == 'backoff':
+                    raise awg_module.SSHBackoff('backing off')
+                raise awg_module.SSHBusy('still busy')
             if kind and self.fail_cp.get(kind):
                 return '', 'cp failed', 1
             tokens = shlex.split(command)
@@ -188,6 +206,14 @@ class FakeSSH:
             return '', '', 0
         if ' mv ' in command and 'conn_' in command:
             kind = self._kind_from_text(command)
+            if kind and self.busy_mv.get(kind):
+                mode = self.busy_mv[kind]
+                if mode == 'tuple':
+                    return '', ('SSH to 203.0.113.5 is still busy with a '
+                                'previous command'), -1
+                if mode == 'backoff':
+                    raise awg_module.SSHBackoff('backing off')
+                raise awg_module.SSHBusy('still busy')
             if kind and self.fail_mv.get(kind):
                 return '', 'mv failed', 1
             match = re.search(r"(/\S+\.tmp)\s+(/\S+conn_\w+\.json)",
@@ -222,6 +248,11 @@ class FakeSSH:
 
     def upload_file(self, content, remote_path):
         kind = self._kind_from_text(remote_path)
+        if kind and self.busy_upload.get(kind):
+            mode = self.busy_upload[kind]
+            if mode == 'ssh_backoff':
+                raise awg_module.SSHBackoff('SSH recently failed, backing off')
+            raise awg_module.SSHBusy('SSH to 203.0.113.5 is still busy')
         if kind and self.fail_upload.get(kind):
             return False
         self.host_files[remote_path] = content
@@ -732,6 +763,28 @@ class SnapshotWriterTests(unittest.TestCase):
             mgr._write_container_json('awg', 'counts', '{}')
         self.assertEqual(raised.exception.code, 'snapshot_cleanup_failed')
         self.assertEqual(raised.exception.stage, 'counts_cleanup')
+
+    def test_ssh_busy_during_snapshot_write_is_classified_busy(self):
+        cases = (
+            ('upload', 'ssh_busy', 'ssh_busy'),
+            ('upload', 'ssh_backoff', 'ssh_backoff'),
+            ('cp', 'ssh_busy', 'ssh_busy'),
+            ('cp', 'tuple', 'ssh_busy'),
+            ('mv', 'ssh_busy', 'ssh_busy'),
+            ('mv', 'backoff', 'ssh_backoff'),
+        )
+        for stage, mode, expected in cases:
+            with self.subTest(stage=stage, mode=mode):
+                reset_state()
+                ssh = FakeSSH()
+                mgr = manager(ssh)
+                getattr(ssh, 'busy_' + stage).setdefault('counts', mode) \
+                    if stage in ('upload', 'cp') else \
+                    ssh.busy_mv.__setitem__('counts', mode)
+                with self.assertRaises(ConnMonitorError) as raised:
+                    mgr._write_container_json('awg', 'counts', '{}')
+                self.assertEqual(raised.exception.code, expected)
+                self.assertEqual(ssh.files, {})
 
 
 if __name__ == '__main__':

@@ -290,6 +290,63 @@ class ConnectionsApiTests(ApiBase):
         self.assertIn('10.8.1.17', json.loads(self.ssh.files['warnings']))
         self.assertIsNone(payload['clients'][0]['userData']['connCount'])
 
+    def test_status_write_failure_does_not_leave_stale_ok_for_restart(self):
+        now = int(time.time())
+        old = now - 5000
+        self.ssh.files['counts'] = json.dumps({'10.8.1.17': 1})
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': old,
+            'last_success_at': old, 'last_source': 'procfs',
+            'families': ['ipv4']})
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        self.ssh.proc_out = '   5 10.8.1.17\n'
+        self.ssh.fail_mv['status'] = True
+        with TestClient(panel.app) as client:
+            self.login(client)
+            payload = self.get_connections(client).json()
+        self.assertNotEqual(payload['conn_monitor']['status'], 'ok')
+        self.assertEqual(payload['conn_monitor']['error_code'],
+                         'snapshot_write_failed')
+        self.assertEqual(payload['conn_monitor']['error_stage'], 'status')
+        self.assertNotIn('status', self.ssh.files)
+        # Simulated panel restart: old status must not validate new counts.
+        reset_state()
+        self.ssh.fail_mv.pop('status', None)
+        before = len(self.ssh.producer_calls)
+        with TestClient(panel.app) as client:
+            self.login(client)
+            payload = self.get_connections(client).json()
+        self.assertGreater(len(self.ssh.producer_calls), before)
+        self.assertEqual(payload['conn_monitor']['status'], 'ok')
+
+    def test_snapshot_write_ssh_busy_is_transient_and_preserves_state(self):
+        for stage, mode in (('upload', 'ssh_busy'),
+                            ('upload', 'ssh_backoff'),
+                            ('cp', 'tuple'),
+                            ('mv', 'ssh_busy')):
+            with self.subTest(stage=stage, mode=mode):
+                reset_state()
+                self.ssh = fb.FakeSSH()
+                self.ssh.config = fb.CONFIG_V4
+                self.mgr = AWGManager(self.ssh)
+                self.mgr._get_server_config = mock.Mock(
+                    return_value=fb.CONFIG_V4)
+                self.mgr._wg_show = mock.Mock(return_value={})
+                self.mgr._parse_peers_from_config = mock.Mock(return_value={})
+                self.mgr._get_clients_table = mock.Mock(
+                    return_value=self.clients)
+                getattr(self.ssh, 'busy_' + stage)['counts'] = mode
+                with TestClient(panel.app) as client:
+                    self.login(client)
+                    payload = self.get_connections(client).json()
+                self.assertEqual(payload['conn_monitor']['status'], 'busy')
+                self.assertIn(payload['conn_monitor']['error_code'],
+                              ('ssh_busy', 'ssh_backoff'))
+                self.assertTrue(payload['conn_monitor']['retry_pending'])
+                self.assertEqual(self.ssh.files, {})
+
     def test_counts_write_failure_is_not_fresh_success(self):
         self.ssh.fail_mv['counts'] = True
         self.ssh.show_out = fb.SHOW_V6
