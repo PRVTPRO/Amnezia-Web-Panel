@@ -268,6 +268,21 @@ class ConnectionsApiTests(ApiBase):
         self.assertEqual(payload['conn_monitor']['status'], 'partial')
         self.assertIsNone(payload['clients'][0]['userData']['connCount'])
 
+    def test_dual_procfs_ipv4_only_marks_partial_and_null_conn_count(self):
+        self.ssh.config = fb.CONFIG_DUAL
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_DUAL)
+        self.ssh.proc_out = fb.PROC_OK
+        self.ssh.proc_rc = 0
+        self.ssh.show_out = fb.SHOW_V6
+        with TestClient(panel.app) as client:
+            self.login(client)
+            payload = self.get_connections(client).json()
+        self.assertEqual(payload['conn_monitor']['status'], 'partial')
+        self.assertEqual(payload['conn_monitor']['error_code'],
+                         'ipv6_unavailable')
+        self.assertIsNone(payload['clients'][0]['userData']['connCount'])
+        self.assertNotIn('warnings', self.ssh.files)
+
     def test_background_collector_refreshes_fresh_snapshot_on_schedule(self):
         now = int(time.time())
         self.ssh.files['counts'] = json.dumps({'10.8.1.17': 1})
@@ -307,6 +322,8 @@ class ConnectionsApiTests(ApiBase):
 
     def test_legacy_snapshot_refreshes_once_not_every_poll(self):
         self.ssh.files['counts'] = json.dumps({'10.8.1.17': 1})
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
         with mock.patch.object(awg_module.time, 'time',
                                return_value=1_800_000_000):
             with TestClient(panel.app) as client:

@@ -281,6 +281,7 @@ class ProducerParserTests(unittest.TestCase):
 
     def test_procfs_success_keeps_legacy_path_and_skips_conntrack(self):
         ssh = FakeSSH()
+        ssh.config = CONFIG_V4
         result = manager(ssh)._collect_conn_count_result('awg')
         self.assertEqual(result.status, 'ok')
         self.assertEqual(result.source, 'procfs')
@@ -313,6 +314,20 @@ class ProducerParserTests(unittest.TestCase):
                 result = manager(ssh)._collect_conn_count_result('awg')
                 self.assertEqual(result.status, 'ok')
                 self.assertEqual(result.source, 'conntrack')
+
+    def test_dual_procfs_without_ipv6_records_is_partial(self):
+        ssh = FakeSSH()
+        ssh.config = CONFIG_DUAL
+        ssh.proc_out = PROC_OK  # IPv4-only flow records
+        ssh.proc_rc = 0
+        ssh.show_out = SHOW_V6
+        result = manager(ssh)._collect_conn_count_result('awg')
+        self.assertEqual(result.status, 'partial')
+        self.assertEqual(result.source, 'procfs')
+        self.assertEqual(result.error_code, 'ipv6_unavailable')
+        self.assertEqual(result.error_stage, 'V6')
+        self.assertEqual(result.families, ['ipv4'])
+        self.assertEqual(result.counts, {'10.8.1.17': 897})
 
     def test_procfs_empty_is_success_and_does_not_fall_back(self):
         ssh = FakeSSH()
@@ -369,6 +384,7 @@ class ProducerParserTests(unittest.TestCase):
 
     def test_only_instance_container_is_queried(self):
         ssh = FakeSSH()
+        ssh.config = CONFIG_V4
         result = manager(ssh)._collect_conn_count_result('awg3__2')
         self.assertEqual(result.status, 'ok')
         joined = '\n'.join(ssh.script_calls)
@@ -379,6 +395,7 @@ class ProducerParserTests(unittest.TestCase):
         for root in (True, False):
             with self.subTest(root=root):
                 ssh = FakeSSH(root=root)
+                ssh.config = CONFIG_V4
                 result = manager(ssh)._collect_conn_count_result('awg')
                 self.assertEqual(result.status, 'ok')
                 self.assertTrue(ssh.script_calls)
@@ -467,6 +484,7 @@ class ProducerParserTests(unittest.TestCase):
 
     def test_records_without_src_and_invalid_ips_are_not_counted(self):
         ssh = FakeSSH()
+        ssh.config = CONFIG_V4
         ssh.proc_out = ("  5 not-an-ip\n  7 34.225.159.174\n"
                         "  9 10.8.1.17\n")
         result = manager(ssh)._collect_conn_count_result('awg')
@@ -676,6 +694,7 @@ class NetworkLivenessTests(unittest.TestCase):
 
     def test_valid_interface_without_peers_is_valid_empty(self):
         ssh = FakeSSH()
+        ssh.config = CONFIG_V4
         ssh.show_out = ('interface: awg0\n  public key: P\n'
                         '  listening port: 55424\n')
         result = manager(ssh)._collect_conn_count_result('awg')

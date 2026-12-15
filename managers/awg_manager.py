@@ -5945,6 +5945,9 @@ done < "$BW"
                 return self._finish_cli_result(
                     fb_sections, fb_codes, net4, net6, fb_attempted,
                     protocol_type)
+            has_ipv6_records = any(
+                ipaddress.ip_address(ip).version == 6 for ip in counts)
+            raw_nonempty = bool(counts)
             if counts:
                 kind, live = self._liveness_lookup(protocol_type)
                 if kind == 'busy':
@@ -5958,6 +5961,11 @@ done < "$BW"
                         error_stage='liveness', attempted_at=attempted)
                 counts = {ip: cnt for ip, cnt in counts.items()
                           if ip in live}
+            if dual and raw_nonempty and not has_ipv6_records:
+                return ConnCountResult(
+                    status='partial', counts=counts, source='procfs',
+                    error_code='ipv6_unavailable', error_stage='V6',
+                    attempted_at=attempted, families=['ipv4'])
             families = ['ipv4'] + (['ipv6'] if dual else [])
             return ConnCountResult(
                 status='ok', counts=counts, source='procfs',
