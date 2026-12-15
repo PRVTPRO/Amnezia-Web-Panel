@@ -5533,6 +5533,8 @@ done < "$BW"
         """Strict VPN networks from the actual Address line (no defaults)."""
         try:
             config = self._get_server_config(protocol_type)
+        except (SSHBusy, SSHBackoff, TimeoutError):
+            raise
         except Exception as exc:
             raise ConnMonitorError('invalid_peer_network', 'network') from exc
         address = None
@@ -5741,14 +5743,67 @@ done < "$BW"
 
     @staticmethod
     def _parse_handshake_age(text):
-        """'1 minute, 51 seconds ago' -> 111. None when there was no handshake."""
-        if not text or 'ago' not in text:
+        """'1 minute, 51 seconds ago' -> 111. None for anything malformed."""
+        if not isinstance(text, str):
+            return None
+        text = text.strip()
+        if not re.fullmatch(
+                r'\d+ (?:second|minute|hour|day)s?'
+                r'(?:, \d+ (?:second|minute|hour|day)s?)* ago', text):
             return None
         total = 0
-        for value, unit in re.findall(r'(\d+)\s+(second|minute|hour|day)', text):
+        for value, unit in re.findall(
+                r'(\d+) (second|minute|hour|day)s?', text):
             total += int(value) * {'second': 1, 'minute': 60,
                                    'hour': 3600, 'day': 86400}[unit]
         return total
+
+    @staticmethod
+    def _classify_transport_error(ssh, err, code):
+        """Busy/timeout/interrupted code for a failed SSH tuple, else None."""
+        if code is None or code >= 0:
+            return None
+        kind = None
+        getter = getattr(ssh, 'last_transport_kind', None)
+        if callable(getter):
+            try:
+                kind = getter()
+            except Exception:
+                kind = None
+        err_text = str(err or '')
+        if kind == 'busy' or 'still busy' in err_text:
+            return 'ssh_busy'
+        if 'backing off' in err_text or 'recently failed' in err_text:
+            return 'ssh_backoff'
+        if (kind == 'timeout' or 'timed out' in err_text.lower()
+                or 'no exit status after' in err_text.lower()):
+            return 'ssh_timeout'
+        return 'ssh_interrupted'
+
+    def _liveness_lookup(self, protocol_type):
+        """('ok', live_set) | ('busy', code) | ('unavailable', None)."""
+        container = self._container_name(protocol_type)
+        try:
+            out, err, code = self.ssh.run_sudo_command(
+                f'docker exec -i {container} sh -c "awg show 2>/dev/null || wg show 2>/dev/null"'
+            )
+        except SSHBackoff:
+            return 'busy', 'ssh_backoff'
+        except SSHBusy:
+            return 'busy', 'ssh_busy'
+        except TimeoutError:
+            return 'busy', 'ssh_timeout'
+        except Exception:
+            return 'busy', 'ssh_interrupted'
+        busy_code = self._classify_transport_error(self.ssh, err, code)
+        if busy_code:
+            return 'busy', busy_code
+        if code != 0 or not (out or '').strip():
+            return 'unavailable', None
+        live = self._parse_awg_show_live_ips(out)
+        if live is None:
+            return 'unavailable', None
+        return 'ok', live
 
     def _connected_peer_ips(self, protocol_type):
         """IPs of peers whose latest handshake is recent (awg show, in-container).
@@ -5756,13 +5811,8 @@ done < "$BW"
         Returns canonical addresses of all allowed ips of live peers, or None
         when liveness cannot be proven (tool missing, malformed output).
         """
-        container = self._container_name(protocol_type)
-        out, err, code = self.ssh.run_sudo_command(
-            f'docker exec -i {container} sh -c "awg show 2>/dev/null || wg show 2>/dev/null"'
-        )
-        if code != 0 or not (out or '').strip():
-            return None
-        return self._parse_awg_show_live_ips(out)
+        kind, value = self._liveness_lookup(protocol_type)
+        return value if kind == 'ok' else None
 
     def _run_collect_script(self, protocol_type, dual, fallback_only,
                             attempted):
@@ -5791,24 +5841,8 @@ done < "$BW"
                 status='busy', error_code='ssh_interrupted',
                 error_stage='transport', attempted_at=attempted,
                 retry_pending=True)
-        if code is None or code < 0:
-            kind = None
-            getter = getattr(self.ssh, 'last_transport_kind', None)
-            if callable(getter):
-                try:
-                    kind = getter()
-                except Exception:
-                    kind = None
-            err_text = str(err or '')
-            if kind == 'busy' or 'still busy' in err_text:
-                error_code = 'ssh_busy'
-            elif 'backing off' in err_text or 'recently failed' in err_text:
-                error_code = 'ssh_backoff'
-            elif (kind == 'timeout' or 'timed out' in err_text.lower()
-                  or 'no exit status after' in err_text.lower()):
-                error_code = 'ssh_timeout'
-            else:
-                error_code = 'ssh_interrupted'
+        error_code = self._classify_transport_error(self.ssh, err, code)
+        if error_code:
             return None, None, ConnCountResult(
                 status='busy', error_code=error_code, error_stage='transport',
                 attempted_at=attempted, retry_pending=True)
@@ -5844,6 +5878,21 @@ done < "$BW"
         attempted = int(time.time())
         try:
             net4, net6 = self._peer_networks_strict(protocol_type)
+        except SSHBackoff:
+            return ConnCountResult(
+                status='busy', error_code='ssh_backoff',
+                error_stage='network', attempted_at=attempted,
+                retry_pending=True)
+        except SSHBusy:
+            return ConnCountResult(
+                status='busy', error_code='ssh_busy',
+                error_stage='network', attempted_at=attempted,
+                retry_pending=True)
+        except TimeoutError:
+            return ConnCountResult(
+                status='busy', error_code='ssh_timeout',
+                error_stage='network', attempted_at=attempted,
+                retry_pending=True)
         except ConnMonitorError as exc:
             return ConnCountResult(
                 status='degraded', error_code=exc.code,
@@ -5871,8 +5920,13 @@ done < "$BW"
                     status='degraded', error_code=exc.code,
                     error_stage='PROC', attempted_at=attempted)
             if counts:
-                live = self._connected_peer_ips(protocol_type)
-                if live is None:
+                kind, live = self._liveness_lookup(protocol_type)
+                if kind == 'busy':
+                    return ConnCountResult(
+                        status='busy', error_code=live,
+                        error_stage='liveness', attempted_at=attempted,
+                        retry_pending=True)
+                if kind != 'ok':
                     return ConnCountResult(
                         status='degraded', error_code='liveness_unavailable',
                         error_stage='liveness', attempted_at=attempted)
@@ -5938,8 +5992,12 @@ done < "$BW"
         for ip, cnt in v6_counts.items():
             combined[ip] = combined.get(ip, 0) + cnt
         if combined:
-            live = self._connected_peer_ips(protocol_type)
-            if live is None:
+            kind, live = self._liveness_lookup(protocol_type)
+            if kind == 'busy':
+                return ConnCountResult(
+                    status='busy', error_code=live, error_stage='liveness',
+                    attempted_at=attempted, retry_pending=True)
+            if kind != 'ok':
                 if v6_failed:
                     return ConnCountResult(
                         status='degraded',

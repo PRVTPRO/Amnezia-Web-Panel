@@ -73,6 +73,7 @@ class FakeSSH:
         self.v6_rc = 0
         self.show_out = SHOW_LIVE
         self.show_rc = 0
+        self.show_err = ''
         self.files = {}
         self.host_files = {}
         self.temp_files = {}
@@ -173,7 +174,7 @@ class FakeSSH:
             self.script_calls.append(command)
             return self._snapshot_reply(command)
         if 'show' in command and ('awg show' in command or 'wg show' in command):
-            return self.show_out, '', self.show_rc
+            return self.show_out, self.show_err, self.show_rc
         if command.startswith('docker cp '):
             kind = self._kind_from_text(command)
             if kind and self.fail_cp.get(kind):
@@ -442,6 +443,59 @@ class ProducerParserTests(unittest.TestCase):
         self.assertEqual(result.error_code, 'ssh_timeout')
         self.assertNotEqual(result.error_code, 'conntrack_timeout')
 
+    def test_liveness_ssh_busy_is_transient_busy_not_degraded(self):
+        ssh = FakeSSH()
+        ssh.show_rc = -1
+        ssh.show_err = ('SSH to 203.0.113.5 is still busy with a previous '
+                        'command')
+        result = manager(ssh)._collect_conn_count_result('awg')
+        self.assertEqual(result.status, 'busy')
+        self.assertEqual(result.error_code, 'ssh_busy')
+        self.assertTrue(result.retry_pending)
+
+    def test_liveness_ssh_backoff_exception_is_busy_not_raised(self):
+        ssh = FakeSSH()
+        original = ssh.run_sudo_command
+
+        def sudo(command, timeout=60):
+            if 'awg show' in command:
+                raise awg_module.SSHBackoff('SSH recently failed, backing off')
+            return original(command, timeout)
+
+        ssh.run_sudo_command = sudo
+        result = manager(ssh)._collect_conn_count_result('awg')
+        self.assertEqual(result.status, 'busy')
+        self.assertEqual(result.error_code, 'ssh_backoff')
+        self.assertTrue(result.retry_pending)
+
+    def test_liveness_transport_timeout_and_interrupt_are_busy(self):
+        cases = (
+            ('SSH command timed out after 60s', 'ssh_timeout'),
+            ('SSH connection lost while running the command', 'ssh_interrupted'),
+        )
+        for err, code in cases:
+            with self.subTest(code=code):
+                reset_state()
+                ssh = FakeSSH()
+                ssh.show_rc = -1
+                ssh.show_err = err
+                result = manager(ssh)._collect_conn_count_result('awg')
+                self.assertEqual(result.status, 'busy')
+                self.assertEqual(result.error_code, code)
+                self.assertTrue(result.retry_pending)
+
+    def test_cli_liveness_ssh_busy_is_busy_not_degraded(self):
+        ssh = FakeSSH()
+        ssh.proc_rc = 1
+        ssh.proc_out = ''
+        ssh.config = CONFIG_V4
+        ssh.show_rc = -1
+        ssh.show_err = 'SSH to 203.0.113.5 is still busy with a previous command'
+        result = manager(ssh)._collect_conn_count_result('awg')
+        self.assertEqual(result.status, 'busy')
+        self.assertEqual(result.error_code, 'ssh_busy')
+        self.assertTrue(result.retry_pending)
+
     def test_producer_rc_priority_and_write_error_is_last(self):
         ssh = FakeSSH()
         ssh.proc_rc = 1
@@ -543,6 +597,17 @@ class NetworkLivenessTests(unittest.TestCase):
         result = manager(ssh)._collect_conn_count_result('awg')
         self.assertEqual(result.status, 'ok')
         self.assertEqual(result.counts, {})
+
+    def test_malformed_handshake_age_is_not_live(self):
+        for bad in ('ago', 'soon 1 minute ago', '1 minute ago garbage',
+                    '5 bananas ago', 'no handshake'):
+            with self.subTest(bad=bad):
+                self.assertIsNone(AWGManager._parse_handshake_age(bad))
+        ssh = FakeSSH()
+        ssh.show_out = SHOW_LIVE.replace('45 seconds ago', 'ago')
+        result = manager(ssh)._collect_conn_count_result('awg')
+        self.assertEqual(result.status, 'degraded')
+        self.assertEqual(result.error_code, 'liveness_unavailable')
 
     def test_handshake_boundary_300_seconds(self):
         ssh = FakeSSH()
