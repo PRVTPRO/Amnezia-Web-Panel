@@ -15483,7 +15483,8 @@ def api_nginx_site_save(request: Request, server_id: int, req: NginxSiteSaveRequ
 def api_get_connections(request: Request, server_id: int, protocol: str = Query(default='awg')):
     if not protocol:
         protocol = 'awg'
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    if not actor:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -15493,7 +15494,12 @@ def api_get_connections(request: Request, server_id: int, protocol: str = Query(
         ssh = get_ssh(server)
         ssh.connect()
         manager = get_protocol_manager(ssh, protocol)
-        clients = _manager_call(manager, 'get_clients', protocol)
+        conn_monitor = None
+        if isinstance(manager, AWGManager):
+            clients, conn_monitor = manager.get_clients_with_conn_monitor(
+                protocol, allow_refresh=(actor.get('role') == 'admin'))
+        else:
+            clients = _manager_call(manager, 'get_clients', protocol)
         ssh.disconnect()
 
         # Enrich with user info from user_connections
@@ -15510,12 +15516,17 @@ def api_get_connections(request: Request, server_id: int, protocol: str = Query(
                         client['assigned_user'] = u['username']
                         client['assigned_user_id'] = uid
                     break
+        # Один базовый ответ до торрент-ветвления: conn_monitor присутствует
+        # и без плагина, и при пустом clients.
+        response = {'clients': clients}
+        if conn_monitor is not None:
+            response['conn_monitor'] = conn_monitor
         # Плагин «Защита от торрентов»: метки, режим и здоровье фильтра
         # добавляются только когда он установлен на этом сервере. Иначе в
         # ответе нет ни одного торрент-поля — ядро не отдаёт данные фичи,
         # которой на сервере нет.
         if not torrent_plugin.installed(server):
-            return {'clients': clients}
+            return response
         buckets = torrent_plugin.peer_buckets(server, protocol)
         torrent_mode = torrent_plugin.mode_of(server, protocol)
         for client in clients:
@@ -15537,8 +15548,9 @@ def api_get_connections(request: Request, server_id: int, protocol: str = Query(
                 client['torrentEvents'] = events
                 client['torrentIp'] = ip
             client['torrentGuard'] = torrent_mode
-        return {'clients': clients, 'torrent_guard': torrent_mode,
-                'torrent_guard_health': torrent_plugin.health_for(server)}
+        response['torrent_guard'] = torrent_mode
+        response['torrent_guard_health'] = torrent_plugin.health_for(server)
+        return response
     except Exception as e:
         logger.exception("Error getting connections")
         return JSONResponse({'error': str(e)}, status_code=500)

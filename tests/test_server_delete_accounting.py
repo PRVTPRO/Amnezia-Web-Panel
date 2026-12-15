@@ -38,9 +38,10 @@ class ServerDeleteAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.data_file.write_bytes(json.dumps(self.data).encode())
         self.stack = []
         self.addCleanup(lambda: [p.stop() for p in reversed(self.stack)])
-        self.patch('_check_admin', lambda request: True)
+        actor = {'id': 'admin', 'role': 'admin'}
+        self.patch('_check_admin', lambda request: actor)
         self.patch('load_data', lambda: copy.deepcopy(self.data))
-        self.patch('get_current_user', lambda request: {'id': 'admin', 'role': 'admin'})
+        self.patch('get_current_user', lambda request: actor)
         self.patch('DATA_FILE', str(self.data_file))
         self.patch('save_data', Mock(side_effect=lambda value: self.saved.append(copy.deepcopy(value))))
         self.patch('commit_finalize', Mock(side_effect=self._commit))
@@ -50,7 +51,10 @@ class ServerDeleteAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.exit.detach_entries_for_exit = AsyncMock(return_value=[])
         self.exit.forget_entry_peers = AsyncMock(return_value=[])
         self.patch('exit_link_svc', self.exit)
-        self.request = SimpleNamespace(cookies={}, headers={})
+        self.request = SimpleNamespace(
+            cookies={}, headers={'host': 'localhost', 'origin': 'http://localhost'},
+            base_url='http://localhost/', client=None,
+        )
 
     def patch(self, name, value):
         p = patch.object(panel, name, value)

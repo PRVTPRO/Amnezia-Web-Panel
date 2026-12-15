@@ -22,7 +22,9 @@ import uuid
 import functools
 import threading
 from contextlib import nullcontext
+from dataclasses import dataclass, field
 from managers.torrent_guard import TorrentGuard
+from managers.ssh_manager import SSHBusy, SSHBackoff
 
 from managers.awg_junk import (
     DEFAULT_I1 as _DEFAULT_I1,
@@ -53,6 +55,103 @@ def _parse_marked_output(out, marker):
         elif not line.startswith(marker):
             buffer.append(line)
     return sections, codes
+
+CONN_PAYLOAD_LIMIT = 4 * 1024 * 1024
+CONN_LOCK_WAIT_SECONDS = 2.0
+CONN_REFRESH_BACKOFF_SECONDS = 60
+CONN_STATUS_MAX_AGE = 2 * 600
+CONN_STATUS_FUTURE_SKEW = 60
+CONN_SNAPSHOT_PATHS = {
+    'counts': '/opt/amnezia/awg/conn_counts.json',
+    'warnings': '/opt/amnezia/awg/conn_warnings.json',
+    'status': '/opt/amnezia/awg/conn_monitor_status.json',
+}
+CONN_BUSY_CODES = ('ssh_busy', 'ssh_backoff', 'ssh_timeout', 'ssh_interrupted')
+
+_CONN_MONITOR_REGISTRY_GUARD = threading.Lock()
+_CONN_MONITOR_LOCKS = {}
+_CONN_REFRESH_STATE = {}
+
+
+def _conn_monitor_lock(host, container):
+    """Per-container monitoring lock, independent from the clients-table lock."""
+    key = (str(host or ''), str(container or ''))
+    with _CONN_MONITOR_REGISTRY_GUARD:
+        lock = _CONN_MONITOR_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CONN_MONITOR_LOCKS[key] = lock
+        return lock
+
+
+class ConnMonitorError(Exception):
+    """Structured connection-monitor failure (stable code + stage)."""
+
+    def __init__(self, code, stage=None, result=None):
+        super().__init__(code)
+        self.code = code
+        self.stage = stage
+        self.result = result
+
+
+@dataclass
+class ConnCountResult:
+    status: str = 'degraded'
+    counts: dict = None
+    source: str = None
+    error_code: str = None
+    error_stage: str = None
+    attempted_at: int = 0
+    last_success_at: int = None
+    families: list = field(default_factory=list)
+    retry_pending: bool = False
+    secondary_error_code: str = None
+    secondary_error_stage: str = None
+    force_stale: bool = False
+
+
+@dataclass
+class ConnSnapshot:
+    present: bool = False
+    valid: bool = False
+    data: dict = None
+    stale: bool = True
+    reason: str = None
+    status: dict = None
+    warnings: dict = None
+    warnings_present: bool = False
+
+
+def _parse_conn_sections(out, marker, allowed):
+    """Strict wrapper around _parse_marked_output for the UUID sections."""
+    sections, codes = _parse_marked_output(out, marker)
+    names = []
+    malformed = False
+    unknown = False
+    duplicate = False
+    lines = (out or '').splitlines()
+    last_term = -1
+    for index, line in enumerate(lines):
+        if line.startswith(marker + '!'):
+            rest = line[len(marker) + 1:]
+            name, _, raw = rest.partition(' ')
+            name = name.strip()
+            raw = raw.strip()
+            if not name or not re.fullmatch(r'-?\d+', raw or ''):
+                malformed = True
+            if name in names:
+                duplicate = True
+            names.append(name)
+            if name not in allowed:
+                unknown = True
+            last_term = index
+        elif line.startswith(marker):
+            unknown = True
+    trailing = any(line.strip() for line in lines[last_term + 1:])
+    if malformed or unknown or duplicate or trailing:
+        return {}, {}, 'conntrack_output_truncated'
+    return sections, codes, None
+
 
 def _awg_batch_lock_of(obj):
     """Return a usable context manager for the AWG batch lock,
@@ -5264,7 +5363,7 @@ done < "$BW"
                 ud['allowedIps'] = f'{ip6}/128'
         return clients_table
 
-    def get_clients(self, protocol_type):
+    def _build_clients(self, protocol_type):
         """Display data with cache fallbacks; accounting uses get_traffic_snapshot."""
         clients_table = self._get_clients_table(protocol_type)
 
@@ -5332,32 +5431,99 @@ done < "$BW"
             f"conf peers total={len(conf_peers)}, "
             f"conf-only External appended={external_added}")
 
-        # Connection flood monitoring: attach the latest snapshot written by
-        # the background collector (collect_conn_stats). Only if the snapshot
-        # does not exist yet (fresh install / right after upgrade) fall back
-        # to a one-off live count so the UI is not empty for the first minute.
+        return clients_table
+
+    def _legacy_conn_state(self, protocol_type):
+        """Read-only state for the old get_clients contract (no writes)."""
+        overridden = (
+            '_load_conn_counts' in self.__dict__
+            or type(self)._load_conn_counts is not AWGManager._load_conn_counts
+            or '_load_conn_warnings' in self.__dict__
+            or type(self)._load_conn_warnings is not AWGManager._load_conn_warnings)
+        if overridden:
+            counts = self._load_conn_counts(protocol_type)
+            warnings = self._load_conn_warnings(protocol_type)
+            if not counts:
+                try:
+                    counts = self._count_connections_by_ip(protocol_type)
+                except ConnMonitorError:
+                    counts = None
+            return {'status': 'ok' if counts is not None else 'degraded'}, \
+                counts, warnings
+        snap = self._load_conn_snapshot(protocol_type)
+        warnings = dict(snap.warnings or {})
+        if snap.valid and snap.status and not snap.stale:
+            return (self._monitor_from_snapshot(snap),
+                    dict(snap.data or {}), warnings)
+        result = self._collect_conn_count_result(protocol_type)
+        if result.status == 'ok':
+            return self._monitor_from_result(result, snap.status), \
+                dict(result.counts or {}), warnings
+        return (self._monitor_from_result(result, snap.status), None, warnings)
+
+    def _attach_conn_monitor(self, clients_table, monitor, counts,
+                             warnings):
+        full_ok = (monitor or {}).get('status') == 'ok' and counts is not None
+        warnings = warnings or {}
+        for client in clients_table:
+            user_data = client.get('userData', {})
+            addresses = self._client_addresses(client)
+            if not user_data.get('clientIp') and addresses:
+                user_data['clientIp'] = addresses[0]
+            if full_ok:
+                user_data['connCount'] = sum(
+                    int(counts.get(addr, 0)) for addr in addresses)
+            else:
+                user_data['connCount'] = None
+            events = []
+            address_set = set(addresses)
+            seen_keys = set()
+            for key, value in warnings.items():
+                try:
+                    canonical = str(ipaddress.ip_address(key))
+                except ValueError:
+                    canonical = key
+                if canonical in address_set and canonical not in seen_keys:
+                    seen_keys.add(canonical)
+                    events.extend(value or [])
+            events.sort(key=lambda ev: int(ev.get('ts', 0)))
+            if events:
+                user_data['connWarnings'] = events
+            else:
+                user_data.pop('connWarnings', None)
+            client['userData'] = user_data
+        return clients_table
+
+    def get_clients(self, protocol_type):
+        """List contract for recovery/torrent/Telegram; never raises monitor."""
+        clients_table = self._build_clients(protocol_type)
         try:
-            conn_counts = self._load_conn_counts(protocol_type)
-            if not conn_counts:
-                conn_counts = self._count_connections_by_ip(protocol_type)
-            conn_warnings = self._load_conn_warnings(protocol_type)
-            for client in clients_table:
-                user_data = client.get('userData', {})
-                ip = user_data.get('clientIp', '')
-                if not ip:
-                    m = re.search(r'(\d+\.\d+\.\d+\.\d+)', user_data.get('allowedIps', '') or '')
-                    ip = m.group(1) if m else ''
-                if not ip:
-                    continue
-                user_data['clientIp'] = ip
-                user_data['connCount'] = conn_counts.get(ip, 0)
-                if ip in conn_warnings:
-                    user_data['connWarnings'] = conn_warnings[ip]
-                client['userData'] = user_data
+            monitor, counts, warnings = self._legacy_conn_state(protocol_type)
+            self._attach_conn_monitor(
+                clients_table, monitor, counts, warnings)
         except Exception as e:
             logger.warning(f'get_clients: conn monitoring failed: {e}')
-
         return clients_table
+
+    def get_clients_with_conn_monitor(self, protocol_type,
+                                      allow_refresh=True):
+        """(clients, conn_monitor) for /connections only."""
+        clients_table = self._build_clients(protocol_type)
+        try:
+            monitor, counts, warnings = self._conn_monitor_state_for_api(
+                protocol_type, allow_refresh=allow_refresh)
+        except Exception as e:
+            logger.warning(f'get_clients: conn monitor state failed: {e}')
+            monitor = {
+                'status': 'unknown', 'error_code': 'monitor_not_run',
+                'error_stage': None, 'attempted_at': None,
+                'last_success_at': None, 'last_source': None,
+                'families': [], 'retry_pending': False,
+            }
+            counts, warnings = None, {}
+        self._attach_conn_monitor(
+            clients_table, monitor, counts, warnings)
+        return clients_table, monitor
 
     def _parse_bytes(self, size_str):
         """Parse human readable size string like '1.50 MiB' into bytes."""
@@ -5377,172 +5543,1159 @@ done < "$BW"
         return '/opt/amnezia/awg/conn_warnings.json'
 
     def _count_connections_by_ip(self, protocol_type):
-        """Count conntrack entries per peer IP.
+        """Low-level compatibility wrapper: counts or ConnMonitorError."""
+        result = self._collect_conn_count_result(protocol_type)
+        if result.status != 'ok':
+            raise ConnMonitorError(result.error_code or 'conntrack_unavailable',
+                                   result.error_stage, result)
+        return dict(result.counts or {})
 
-        Aggregates /proc/net/nf_conntrack INSIDE the instance container
-        (NAT for the VPN subnet happens in the container's netns, so the
-        host table only shows the container's own IP) and transfers only
-        the compact "count ip" summary instead of the multi-megabyte raw
-        table.
-        Returns {ip: count}; empty dict if conntrack is unavailable.
-        """
+    def _peer_networks_strict(self, protocol_type):
+        """Strict VPN networks from the actual Address line (no defaults)."""
         try:
-            subnet_ip = self._get_subnet_ip(protocol_type)
-            cidr = int(self._get_subnet_cidr(protocol_type))
-            network = ipaddress.ip_network(f'{subnet_ip}/{cidr}', strict=False)
-        except Exception:
-            return {}
+            config = self._get_server_config(protocol_type)
+        except (SSHBusy, SSHBackoff, TimeoutError):
+            raise
+        except Exception as exc:
+            raise ConnMonitorError('invalid_peer_network', 'network') from exc
+        address = None
+        for line in (config or '').split('\n'):
+            stripped = line.strip()
+            if stripped.startswith('Address'):
+                _, sep, value = stripped.partition('=')
+                if sep:
+                    address = value.strip()
+                    break
+        if not address:
+            raise ConnMonitorError('invalid_peer_network', 'network')
+        parts = [p.strip() for p in address.split(',')]
+        if not parts or not parts[0]:
+            raise ConnMonitorError('invalid_peer_network', 'network')
+        try:
+            if '/' not in parts[0]:
+                raise ValueError('missing prefix')
+            net4 = ipaddress.ip_network(parts[0], strict=False)
+            if net4.version != 4:
+                raise ValueError('not IPv4')
+        except ValueError as exc:
+            raise ConnMonitorError('invalid_peer_network', 'network') from exc
+        net6 = None
+        if len(parts) > 1 and parts[1]:
+            if len([p for p in parts[2:] if p]):
+                raise ConnMonitorError('invalid_peer_network', 'network')
+            try:
+                if '/' not in parts[1] or ':' not in parts[1]:
+                    raise ValueError('missing IPv6 prefix')
+                net6 = ipaddress.ip_network(parts[1], strict=False)
+                if net6.version != 6:
+                    raise ValueError('not IPv6')
+            except ValueError as exc:
+                raise ConnMonitorError('invalid_peer_network', 'network') from exc
+        elif len(parts) > 2 and any(parts[2:]):
+            raise ConnMonitorError('invalid_peer_network', 'network')
+        return net4, net6
 
-        container = self._container_name(protocol_type)
-        # tr/grep/cut pipeline instead of awk: the command travels through a
-        # double remote shell (ssh + sh -c "..."), which mangles awk's $i
-        # fields no matter how they are escaped. Each conntrack line has two
-        # src= tokens (peer + external); the subnet filter below keeps only
-        # peer IPs, so counts match the awk version.
-        count_cmd = ("tr ' ' '\\n' < /proc/net/nf_conntrack 2>/dev/null "
-                     "| grep '^src=' | cut -d= -f2 | sort | uniq -c")
-        out, err, code = self.ssh.run_sudo_command(
-            f'docker exec -i {container} sh -c "{count_cmd}"'
-        )
-        if code != 0 or not out.strip():
-            return {}
+    @staticmethod
+    def _conn_section_snippet(name, marker, uid, family):
+        prefix = f'/tmp/.awp_conn_{uid}_{name}'
+        rf = f'{prefix}.producer'
+        trf = f'{prefix}.tr'
+        gf = f'{prefix}.grep'
+        cutf = f'{prefix}.cut'
+        sortf = f'{prefix}.sort'
+        uniqf = f'{prefix}.uniq'
+        if family == 'proc':
+            guard = ''
+            producer = 'cat /proc/net/nf_conntrack 2>/dev/null'
+            timeout_setup = ''
+            tmo_init = 'tmo=""; '
+        else:
+            guard = 'if command -v conntrack >/dev/null 2>&1; then '
+            producer = f'$tmo conntrack -L -f {family} 2>/dev/null'
+            timeout_setup = (
+                'tmo=""; if command -v timeout >/dev/null 2>&1; '
+                'then tmo="timeout 55"; fi')
+            tmo_init = ''
+        all_rc = ('"$rf" "$trf" "$gf" "$cutf" "$sortf" "$uniqf"')
+        lines = []
+        if guard:
+            lines.append(guard)
+        if timeout_setup:
+            lines.append(timeout_setup)
+        lines.extend([
+            f'{tmo_init}rf="{rf}"; trf="{trf}"; gf="{gf}"; '
+            f'cutf="{cutf}"; sortf="{sortf}"; uniqf="{uniqf}"; rc=0',
+            f'rm -f {all_rc} >/dev/null 2>&1',
+            f'{{ ( {producer}; echo $? > "$rf" ) '
+            '| { tr " " "\\n"; echo $? > "$trf"; } '
+            '| { grep "^src="; echo $? > "$gf"; } '
+            '| { cut -d= -f2; echo $? > "$cutf"; } '
+            '| { sort; echo $? > "$sortf"; } '
+            '| { uniq -c; echo $? > "$uniqf"; }; }',
+            'prc=$(cat "$rf" 2>/dev/null); trc=$(cat "$trf" 2>/dev/null); '
+            'grc=$(cat "$gf" 2>/dev/null); cutrc=$(cat "$cutf" 2>/dev/null); '
+            'sortrc=$(cat "$sortf" 2>/dev/null); '
+            'uniqrc=$(cat "$uniqf" 2>/dev/null)',
+            '[ -n "$prc" ] || prc=1; [ -n "$trc" ] || trc=1; '
+            '[ -n "$grc" ] || grc=1; [ -n "$cutrc" ] || cutrc=1; '
+            '[ -n "$sortrc" ] || sortrc=1; [ -n "$uniqrc" ] || uniqrc=1',
+            'if [ "$prc" = "124" ] && [ -z "$tmo" ]; then prc=1; fi',
+            'if [ "$grc" = "1" ]; then grc=0; fi',
+            'if [ "$prc" != "0" ]; then rc=$prc; '
+            'elif [ "$trc" != "0" ]; then rc=$trc; '
+            'elif [ "$grc" != "0" ]; then rc=$grc; '
+            'elif [ "$cutrc" != "0" ]; then rc=$cutrc; '
+            'elif [ "$sortrc" != "0" ]; then rc=$sortrc; '
+            'elif [ "$uniqrc" != "0" ]; then rc=$uniqrc; else rc=0; fi',
+            f'if ! rm -f {all_rc} >/dev/null 2>&1; then '
+            'if [ "$rc" = "0" ]; then rc=1; fi; fi',
+        ])
+        if guard:
+            lines.append('else rc=127; fi')
+        lines.append(f'echo "$p!{name} $rc"')
+        return '\n'.join(lines)
 
+    def _build_conn_collect_script(self, container, marker, uid, dual,
+                                   fallback_only=False):
+        p = f'p="{marker}"'
+        sections = []
+        if not fallback_only:
+            sections.append(self._conn_section_snippet(
+                'PROC', marker, uid, 'proc'))
+            sections.append('if [ "$rc" != "0" ]; then')
+        sections.append(self._conn_section_snippet('V4', marker, uid, 'ipv4'))
+        if dual:
+            sections.append(self._conn_section_snippet('V6', marker, uid, 'ipv6'))
+        if not fallback_only:
+            sections.append('fi')
+        inner = '\n'.join([p] + sections + ['exit 0'])
+        return f'docker exec -i {shlex.quote(container)} sh -c {shlex.quote(inner)}'
+
+    @staticmethod
+    def _parse_conn_payload(payload, net4, net6=None):
+        """One strict parser for compact `count ip` payloads."""
+        if len((payload or '').encode('utf-8')) > CONN_PAYLOAD_LIMIT:
+            raise ConnMonitorError('conntrack_output_too_large', 'parser')
         counts = {}
-        for line in out.split('\n'):
+        for raw_line in (payload or '').splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
             parts = line.split()
             if len(parts) != 2:
-                continue
-            cnt_s, ip = parts
+                raise ConnMonitorError('conntrack_parse_error', 'parser')
+            cnt_s, ip_s = parts
+            if not cnt_s.isdigit():
+                raise ConnMonitorError('conntrack_parse_error', 'parser')
             try:
-                if ipaddress.ip_address(ip) in network:
-                    counts[ip] = int(cnt_s)
+                addr = ipaddress.ip_address(ip_s)
             except ValueError:
                 continue
+            if addr.version == 4:
+                if net4 is None or addr not in net4:
+                    continue
+            else:
+                if net6 is None or addr not in net6:
+                    continue
+            key = str(addr)
+            counts[key] = counts.get(key, 0) + int(cnt_s)
+        return counts
 
-        # Conntack keeps flows for hours/days after the peer disconnects, so
-        # a raw per-IP count attributes stale entries to offline peers and
-        # floods the UI with phantom warnings. Only peers with a fresh
-        # handshake can actually be opening connections right now.
-        live_ips = self._connected_peer_ips(protocol_type)
-        if live_ips is None:
-            return {}
-        return {ip: cnt for ip, cnt in counts.items() if ip in live_ips}
+    def _parse_awg_show_live_ips(self, out):
+        """Strict awg/wg show parser: set of live peer IPs or None if malformed."""
+        allowed_keys = {
+            'public key', 'private key', 'listening port', 'fwmark',
+            'address', 'endpoint', 'allowed ips', 'latest handshake',
+            'transfer', 'persistent keepalive', 'preshared key',
+            'protocol version', 'junk packet count', 'junk packet min size',
+            'junk packet max size', 'init packet junk size',
+            'response packet junk size', 'cookie reply packet junk size',
+            'transport packet junk size', 'init packet magic header',
+            'response packet magic header', 'underload packet magic header',
+            'transport packet magic header',
+        }
+        seen_interface = False
+        live = set()
+        current = None
+
+        def finish_peer():
+            if current is None:
+                return True
+            if not current['allowed']:
+                return False
+            age = current['age']
+            if age is not None and age <= CONN_LIVE_HANDSHAKE_SECONDS:
+                live.update(current['allowed'])
+            return True
+
+        for raw in (out or '').splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if raw[:1] not in (' ', '\t'):
+                if line.startswith('interface:'):
+                    if seen_interface or current is not None:
+                        return None
+                    name = line.split(':', 1)[1].strip()
+                    if not name:
+                        return None
+                    seen_interface = True
+                    continue
+                if line.startswith('peer:'):
+                    if not seen_interface:
+                        return None
+                    if not finish_peer():
+                        return None
+                    key = line.split(':', 1)[1].strip()
+                    if not key:
+                        return None
+                    current = {'allowed': set(), 'age': None,
+                               'handshake_seen': False}
+                    continue
+                return None
+            if current is None:
+                key, sep, value = line.partition(':')
+                if not sep or key.strip() not in allowed_keys:
+                    return None
+                continue
+            key, sep, value = line.partition(':')
+            key = key.strip()
+            value = value.strip()
+            if not sep or key not in allowed_keys:
+                return None
+            if key == 'allowed ips':
+                if current['allowed'] or not value:
+                    return None
+                for token in value.split(','):
+                    token = token.strip()
+                    if not token:
+                        return None
+                    try:
+                        addr = ipaddress.ip_interface(token).ip
+                    except ValueError:
+                        return None
+                    current['allowed'].add(str(addr))
+            elif key == 'latest handshake':
+                if current['handshake_seen']:
+                    return None
+                current['handshake_seen'] = True
+                age = self._parse_handshake_age(value)
+                if age is None:
+                    return None
+                current['age'] = age
+        if not seen_interface:
+            return None
+        if not finish_peer():
+            return None
+        return live
 
     @staticmethod
     def _parse_handshake_age(text):
-        """'1 minute, 51 seconds ago' -> 111. None when there was no handshake."""
-        if not text or 'ago' not in text:
+        """'1 minute, 51 seconds ago' -> 111. None for anything malformed."""
+        if not isinstance(text, str):
+            return None
+        text = text.strip()
+        if not re.fullmatch(
+                r'\d+ (?:second|minute|hour|day)s?'
+                r'(?:, \d+ (?:second|minute|hour|day)s?)* ago', text):
             return None
         total = 0
-        for value, unit in re.findall(r'(\d+)\s+(second|minute|hour|day)', text):
+        for value, unit in re.findall(
+                r'(\d+) (second|minute|hour|day)s?', text):
             total += int(value) * {'second': 1, 'minute': 60,
                                    'hour': 3600, 'day': 86400}[unit]
         return total
 
+    @staticmethod
+    def _classify_transport_error(ssh, err, code):
+        """Busy/timeout/interrupted code for a failed SSH tuple, else None."""
+        if code is None or code >= 0:
+            return None
+        kind = None
+        getter = getattr(ssh, 'last_transport_kind', None)
+        if callable(getter):
+            try:
+                kind = getter()
+            except Exception:
+                kind = None
+        err_text = str(err or '')
+        if kind == 'busy' or 'still busy' in err_text:
+            return 'ssh_busy'
+        if 'backing off' in err_text or 'recently failed' in err_text:
+            return 'ssh_backoff'
+        if (kind == 'timeout' or 'timed out' in err_text.lower()
+                or 'no exit status after' in err_text.lower()):
+            return 'ssh_timeout'
+        return 'ssh_interrupted'
+
+    def _liveness_lookup(self, protocol_type):
+        """('ok', live_set) | ('busy', code) | ('unavailable', None)."""
+        container = self._container_name(protocol_type)
+        try:
+            out, err, code = self.ssh.run_sudo_command(
+                f'docker exec -i {container} sh -c "awg show 2>/dev/null || wg show 2>/dev/null"'
+            )
+        except SSHBackoff:
+            return 'busy', 'ssh_backoff'
+        except SSHBusy:
+            return 'busy', 'ssh_busy'
+        except TimeoutError:
+            return 'busy', 'ssh_timeout'
+        except Exception:
+            return 'busy', 'ssh_interrupted'
+        busy_code = self._classify_transport_error(self.ssh, err, code)
+        if busy_code:
+            return 'busy', busy_code
+        if code != 0 or not (out or '').strip():
+            return 'unavailable', None
+        live = self._parse_awg_show_live_ips(out)
+        if live is None:
+            return 'unavailable', None
+        return 'ok', live
+
     def _connected_peer_ips(self, protocol_type):
         """IPs of peers whose latest handshake is recent (awg show, in-container).
 
-        Returns a set of IPv4 addresses, or None when liveness cannot be
-        determined (tool missing, empty output) so callers skip counting
-        instead of trusting stale data.
+        Returns canonical addresses of all allowed ips of live peers, or None
+        when liveness cannot be proven (tool missing, malformed output).
         """
+        kind, value = self._liveness_lookup(protocol_type)
+        return value if kind == 'ok' else None
+
+    def _run_collect_script(self, protocol_type, dual, fallback_only,
+                            attempted):
+        from managers.ssh_manager import SSHBusy, SSHBackoff
         container = self._container_name(protocol_type)
-        out, err, code = self.ssh.run_sudo_command(
-            f'docker exec -i {container} sh -c "awg show 2>/dev/null || wg show 2>/dev/null"'
-        )
-        if code != 0 or not out.strip():
-            return None
-        live = set()
-        current_ip = None
-        for line in out.split('\n'):
-            line = line.strip()
-            if line.startswith('peer:'):
-                current_ip = None
-            elif line.startswith('allowed ips:'):
-                first = line.split(':', 1)[1].split(',')[0].strip()
-                current_ip = first.split('/')[0].strip()
-            elif line.startswith('latest handshake:') and current_ip:
-                age = self._parse_handshake_age(line.split(':', 1)[1].strip())
-                if age is not None and age <= CONN_LIVE_HANDSHAKE_SECONDS:
-                    live.add(current_ip)
-        return live
+        marker = '@@CONN1_' + uuid.uuid4().hex + '@@'
+        uid = uuid.uuid4().hex[:12]
+        script = self._build_conn_collect_script(
+            container, marker, uid, dual, fallback_only=fallback_only)
+        try:
+            out, err, code = self._run_script(script, timeout=60)
+        except SSHBackoff as exc:
+            return None, None, ConnCountResult(
+                status='busy', error_code='ssh_backoff', error_stage='transport',
+                attempted_at=attempted, retry_pending=True)
+        except SSHBusy:
+            return None, None, ConnCountResult(
+                status='busy', error_code='ssh_busy', error_stage='transport',
+                attempted_at=attempted, retry_pending=True)
+        except TimeoutError:
+            return None, None, ConnCountResult(
+                status='busy', error_code='ssh_timeout', error_stage='transport',
+                attempted_at=attempted, retry_pending=True)
+        except Exception:
+            return None, None, ConnCountResult(
+                status='busy', error_code='ssh_interrupted',
+                error_stage='transport', attempted_at=attempted,
+                retry_pending=True)
+        error_code = self._classify_transport_error(self.ssh, err, code)
+        if error_code:
+            return None, None, ConnCountResult(
+                status='busy', error_code=error_code, error_stage='transport',
+                attempted_at=attempted, retry_pending=True)
+        allowed = {'V4', 'V6'} if fallback_only else {'PROC', 'V4', 'V6'}
+        sections, codes, problem = _parse_conn_sections(out, marker, allowed)
+        if problem:
+            return None, None, ConnCountResult(
+                status='degraded', error_code=problem,
+                error_stage='V4' if fallback_only else 'PROC',
+                attempted_at=attempted)
+        required = ['V4'] if fallback_only else ['PROC']
+        if dual and fallback_only:
+            required.append('V6')
+        if not codes:
+            if code != 0:
+                return None, None, ConnCountResult(
+                    status='degraded', error_code='conntrack_unavailable',
+                    error_stage='V4' if fallback_only else 'PROC',
+                    attempted_at=attempted)
+            return None, None, ConnCountResult(
+                status='degraded', error_code='conntrack_output_truncated',
+                error_stage='V4' if fallback_only else 'PROC',
+                attempted_at=attempted)
+        missing = [name for name in required if name not in codes]
+        if missing:
+            return None, None, ConnCountResult(
+                status='degraded', error_code='conntrack_output_truncated',
+                error_stage=missing[0], attempted_at=attempted)
+        return sections, codes, None
+
+    def _collect_conn_count_result(self, protocol_type):
+        """Non-raising structured per-peer count collection."""
+        attempted = int(time.time())
+        try:
+            net4, net6 = self._peer_networks_strict(protocol_type)
+        except SSHBackoff:
+            return ConnCountResult(
+                status='busy', error_code='ssh_backoff',
+                error_stage='network', attempted_at=attempted,
+                retry_pending=True)
+        except SSHBusy:
+            return ConnCountResult(
+                status='busy', error_code='ssh_busy',
+                error_stage='network', attempted_at=attempted,
+                retry_pending=True)
+        except TimeoutError:
+            return ConnCountResult(
+                status='busy', error_code='ssh_timeout',
+                error_stage='network', attempted_at=attempted,
+                retry_pending=True)
+        except ConnMonitorError as exc:
+            return ConnCountResult(
+                status='degraded', error_code=exc.code,
+                error_stage=exc.stage, attempted_at=attempted)
+        dual = net6 is not None
+        sections, codes, failed = self._run_collect_script(
+            protocol_type, dual, False, attempted)
+        if failed is not None:
+            return failed
+        if codes.get('PROC') == 0:
+            try:
+                counts = self._parse_conn_payload(
+                    sections.get('PROC', ''), net4, net6)
+            except ConnMonitorError:
+                fb_attempted = int(time.time())
+                fb_sections, fb_codes, fb_failed = self._run_collect_script(
+                    protocol_type, dual, True, fb_attempted)
+                if fb_failed is not None:
+                    return fb_failed
+                return self._finish_cli_result(
+                    fb_sections, fb_codes, net4, net6, fb_attempted,
+                    protocol_type)
+            has_ipv6_records = any(
+                ipaddress.ip_address(ip).version == 6 for ip in counts)
+            raw_nonempty = bool(counts)
+            if counts:
+                kind, live = self._liveness_lookup(protocol_type)
+                if kind == 'busy':
+                    return ConnCountResult(
+                        status='busy', error_code=live,
+                        error_stage='liveness', attempted_at=attempted,
+                        retry_pending=True)
+                if kind != 'ok':
+                    return ConnCountResult(
+                        status='degraded', error_code='liveness_unavailable',
+                        error_stage='liveness', attempted_at=attempted)
+                counts = {ip: cnt for ip, cnt in counts.items()
+                          if ip in live}
+            if dual and raw_nonempty and not has_ipv6_records:
+                return ConnCountResult(
+                    status='partial', counts=counts, source='procfs',
+                    error_code='ipv6_unavailable', error_stage='V6',
+                    attempted_at=attempted, families=['ipv4'])
+            families = ['ipv4'] + (['ipv6'] if dual else [])
+            return ConnCountResult(
+                status='ok', counts=counts, source='procfs',
+                attempted_at=attempted, families=families)
+        if 'V4' not in codes:
+            return ConnCountResult(
+                status='degraded', error_code='conntrack_output_truncated',
+                error_stage='V4', attempted_at=attempted)
+        return self._finish_cli_result(
+            sections, codes, net4, net6, attempted, protocol_type)
+
+    @staticmethod
+    def _producer_rc_code(rc, family):
+        if rc == 127:
+            return 'conntrack_missing' if family == 'V4' else 'ipv6_unavailable'
+        if rc == 124:
+            return 'conntrack_timeout' if family == 'V4' else 'ipv6_unavailable'
+        if rc in (1, 2):
+            return 'conntrack_unavailable' if family == 'V4' else 'ipv6_unavailable'
+        return 'conntrack_unavailable' if family == 'V4' else 'ipv6_unavailable'
+
+    def _finish_cli_result(self, sections, codes, net4, net6, attempted,
+                           protocol_type):
+        v4_rc = codes.get('V4', 1)
+        if v4_rc != 0:
+            return ConnCountResult(
+                status='degraded',
+                error_code=self._producer_rc_code(v4_rc, 'V4'),
+                error_stage='V4', attempted_at=attempted)
+        try:
+            v4_counts = self._parse_conn_payload(
+                sections.get('V4', ''), net4, None)
+        except ConnMonitorError as exc:
+            return ConnCountResult(
+                status='degraded', error_code=exc.code,
+                error_stage='V4', attempted_at=attempted)
+        v6_failed = False
+        v6_error_code = None
+        v6_counts = {}
+        if net6 is not None:
+            if 'V6' not in codes:
+                return ConnCountResult(
+                    status='degraded',
+                    error_code='conntrack_output_truncated',
+                    error_stage='V6', attempted_at=attempted)
+            v6_rc = codes.get('V6', 1)
+            if v6_rc != 0:
+                v6_failed = True
+                v6_error_code = 'ipv6_unavailable'
+            else:
+                try:
+                    v6_counts = self._parse_conn_payload(
+                        sections.get('V6', ''), None, net6)
+                except ConnMonitorError as exc:
+                    v6_failed = True
+                    v6_error_code = exc.code
+        combined = dict(v4_counts)
+        for ip, cnt in v6_counts.items():
+            combined[ip] = combined.get(ip, 0) + cnt
+        if combined:
+            kind, live = self._liveness_lookup(protocol_type)
+            if kind == 'busy':
+                return ConnCountResult(
+                    status='busy', error_code=live, error_stage='liveness',
+                    attempted_at=attempted, retry_pending=True)
+            if kind != 'ok':
+                if v6_failed:
+                    return ConnCountResult(
+                        status='degraded',
+                        error_code=v6_error_code or 'ipv6_unavailable',
+                        error_stage='V6', attempted_at=attempted)
+                return ConnCountResult(
+                    status='degraded', error_code='liveness_unavailable',
+                    error_stage='liveness', attempted_at=attempted)
+            combined = {ip: cnt for ip, cnt in combined.items()
+                        if ip in live}
+        if v6_failed:
+            return ConnCountResult(
+                status='partial', counts=combined, source='conntrack',
+                error_code=v6_error_code or 'ipv6_unavailable',
+                error_stage='V6', attempted_at=attempted, families=['ipv4'])
+        families = ['ipv4'] + (['ipv6'] if net6 is not None else [])
+        return ConnCountResult(
+            status='ok', counts=combined, source='conntrack',
+            attempted_at=attempted, families=families)
 
     def _conn_counts_path(self):
         """Path inside container with the latest per-IP connection counts."""
         return '/opt/amnezia/awg/conn_counts.json'
 
-    def _load_conn_counts(self, protocol_type):
-        """Load latest {ip: count} snapshot written by the collector."""
-        container_name = self._container_name(protocol_type)
-        out, err, code = self.ssh.run_sudo_command(
-            f"docker exec -i {container_name} cat {self._conn_counts_path()} 2>/dev/null"
-        )
-        if code != 0 or not out.strip():
-            return {}
+    def _conn_status_path(self):
+        return CONN_SNAPSHOT_PATHS['status']
+
+    def _read_conn_snapshots(self, protocol_type):
+        """One UUID-marked composite read of counts/warnings/status."""
+        container = self._container_name(protocol_type)
+        marker = '@@CONNSNAP_' + uuid.uuid4().hex + '@@'
+        lines = [f'p="{marker}"']
+        for name, kind in (('COUNTS', 'counts'), ('WARNINGS', 'warnings'),
+                           ('STATUS', 'status')):
+            path = CONN_SNAPSHOT_PATHS[kind]
+            lines.append(
+                f'cat {path} 2>/dev/null; rc=$?; echo ""; '
+                f'echo "$p!{name} $rc"')
+        inner = '\n'.join(lines + ['exit 0'])
+        script = (f'docker exec -i {shlex.quote(container)} '
+                  f'sh -c {shlex.quote(inner)}')
         try:
-            data = json.loads(out)
-            return {k: int(v) for k, v in data.items()} if isinstance(data, dict) else {}
-        except (json.JSONDecodeError, ValueError, TypeError):
-            return {}
+            out, err, code = self._run_script(script, timeout=30)
+        except Exception:
+            return {}, {}
+        if code is None or code < 0:
+            return {}, {}
+        sections, codes, problem = _parse_conn_sections(
+            out, marker, {'COUNTS', 'WARNINGS', 'STATUS'})
+        if problem:
+            return {}, {}
+        return sections, codes
+
+    @staticmethod
+    def _validate_counts_json(text):
+        try:
+            data = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        clean = {}
+        for key, value in data.items():
+            if not isinstance(key, str):
+                return None
+            try:
+                addr = ipaddress.ip_address(key)
+            except ValueError:
+                return None
+            if isinstance(value, bool) or not isinstance(value, int):
+                return None
+            if value < 0:
+                return None
+            clean[str(addr)] = value
+        return clean
+
+    @staticmethod
+    def _validate_status_json(text):
+        try:
+            data = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(data, dict) or data.get('version') != 1:
+            return None
+        if data.get('status') not in ('ok', 'partial', 'degraded'):
+            return None
+        for key in ('attempted_at', 'last_success_at'):
+            value = data.get(key)
+            if value is not None and (isinstance(value, bool)
+                                      or not isinstance(value, int)):
+                return None
+        if data.get('last_source') not in (None, 'procfs', 'conntrack'):
+            return None
+        families = data.get('families')
+        if not isinstance(families, list) or any(
+                not isinstance(f, str) for f in families):
+            return None
+        if data.get('error_code') is not None and not isinstance(
+                data.get('error_code'), str):
+            return None
+        if data.get('error_stage') is not None and not isinstance(
+                data.get('error_stage'), str):
+            return None
+        return data
+
+    def _snapshot_dual_stack(self, protocol_type):
+        """Actual tunnel dual-stack flag, or None when config is unreadable."""
+        try:
+            _net4, net6 = self._peer_networks_strict(protocol_type)
+            return net6 is not None
+        except Exception:
+            return None
+
+    def _load_conn_snapshot(self, protocol_type):
+        """Tri-state loader: present/valid/data/stale/reason + status/warnings."""
+        sections, codes = self._read_conn_snapshots(protocol_type)
+        snap = ConnSnapshot(warnings={})
+        counts_present = codes.get('COUNTS') == 0
+        snap.present = counts_present
+        if counts_present:
+            raw = sections.get('COUNTS', '').strip()
+            clean = self._validate_counts_json(raw) if raw else None
+            if clean is None:
+                snap.valid = False
+                snap.reason = 'invalid_counts'
+            else:
+                snap.data = clean
+                snap.valid = True
+        if codes.get('STATUS') == 0:
+            raw = sections.get('STATUS', '').strip()
+            status = self._validate_status_json(raw) if raw else None
+            if status is None:
+                snap.valid = False
+                snap.reason = snap.reason or 'invalid_status'
+                snap.stale = True
+            else:
+                snap.status = status
+        if codes.get('WARNINGS') == 0:
+            try:
+                parsed = json.loads(sections.get('WARNINGS', '').strip())
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                snap.warnings = parsed
+                snap.warnings_present = True
+        if not snap.valid:
+            snap.stale = True
+            if not snap.reason:
+                snap.reason = 'counts_missing' if not counts_present else 'invalid'
+            return snap
+        status = snap.status
+        if status is None:
+            snap.stale = True
+            snap.reason = 'status_missing'
+            return snap
+        if status.get('status') == 'degraded':
+            snap.stale = True
+            snap.reason = 'degraded'
+            return snap
+        if status.get('status') == 'partial':
+            if not counts_present:
+                snap.valid = False
+                snap.data = None
+                snap.reason = 'counts_missing'
+            snap.stale = True
+            snap.reason = snap.reason or 'partial'
+            return snap
+        families_incomplete = False
+        if status.get('status') == 'ok' and counts_present:
+            dual = self._snapshot_dual_stack(protocol_type)
+            if dual and 'ipv6' not in (status.get('families') or []):
+                status = dict(status)
+                status.update(status='partial',
+                              error_code='ipv6_unavailable',
+                              error_stage='V6')
+                snap.status = status
+                families_incomplete = True
+        if not counts_present:
+            snap.valid = False
+            snap.data = None
+            snap.stale = True
+            snap.reason = 'counts_missing'
+            return snap
+        now = int(time.time())
+        last_success = status.get('last_success_at')
+        attempted = status.get('attempted_at')
+        if last_success is None:
+            snap.stale = True
+            snap.reason = 'no_success'
+        elif (last_success > now + CONN_STATUS_FUTURE_SKEW
+              or (attempted is not None
+                  and attempted > now + CONN_STATUS_FUTURE_SKEW)):
+            snap.stale = True
+            snap.reason = 'future_timestamp'
+        elif now - last_success > CONN_STATUS_MAX_AGE:
+            snap.stale = True
+            snap.reason = 'expired'
+        else:
+            snap.stale = False
+            snap.reason = 'families_partial' if families_incomplete else None
+        return snap
+
+    def _load_conn_counts(self, protocol_type):
+        """Compatibility: latest valid {ip: count} snapshot or {}."""
+        snap = self._load_conn_snapshot(protocol_type)
+        if snap.valid and snap.data is not None:
+            return dict(snap.data)
+        return {}
+
+    @staticmethod
+    def _write_transport_busy(exc):
+        """Busy ConnMonitorError for a transport exception, else None."""
+        if isinstance(exc, SSHBackoff):
+            return ConnMonitorError('ssh_backoff', 'transport')
+        if isinstance(exc, SSHBusy):
+            return ConnMonitorError('ssh_busy', 'transport')
+        if isinstance(exc, TimeoutError):
+            return ConnMonitorError('ssh_timeout', 'transport')
+        text = str(exc or '')
+        if 'still busy' in text:
+            return ConnMonitorError('ssh_busy', 'transport')
+        if 'backing off' in text or 'recently failed' in text:
+            return ConnMonitorError('ssh_backoff', 'transport')
+        return None
+
+    def _write_transport_failure(self, ssh, err, code, kind):
+        busy = self._classify_transport_error(ssh, err, code)
+        if busy:
+            return ConnMonitorError(busy, 'transport')
+        return ConnMonitorError('snapshot_write_failed', kind)
+
+    def _write_container_json(self, protocol_type, kind, content):
+        """Checked unique-temp write: upload -> cp -> mv -> finally rm."""
+        target = CONN_SNAPSHOT_PATHS[kind]
+        container = self._container_name(protocol_type)
+        base = target.rsplit('/', 1)[-1]
+        uid = uuid.uuid4().hex
+        host_tmp = f'/tmp/_amnz_{kind}_{uid}.json'
+        cont_tmp = f'/opt/amnezia/awg/.{base}.{uid}.tmp'
+        primary = None
+        try:
+            try:
+                uploaded = self.ssh.upload_file(content, host_tmp)
+            except Exception as exc:
+                busy = self._write_transport_busy(exc)
+                if busy:
+                    raise busy from exc
+                raise ConnMonitorError(
+                    'snapshot_write_failed', kind) from exc
+            if uploaded is not True:
+                raise ConnMonitorError('snapshot_write_failed', kind)
+            try:
+                _out, cp_err, cp_rc = self.ssh.run_sudo_command(
+                    f'docker cp {shlex.quote(host_tmp)} '
+                    f'{shlex.quote(container + ":" + cont_tmp)}')
+            except Exception as exc:
+                busy = self._write_transport_busy(exc)
+                if busy:
+                    raise busy from exc
+                raise ConnMonitorError(
+                    'snapshot_write_failed', kind) from exc
+            if cp_rc != 0:
+                raise self._write_transport_failure(
+                    self.ssh, cp_err, cp_rc, kind)
+            try:
+                _out, mv_err, mv_rc = self.ssh.run_sudo_command(
+                    f'docker exec -i {shlex.quote(container)} mv '
+                    f'{shlex.quote(cont_tmp)} {shlex.quote(target)}')
+            except Exception as exc:
+                busy = self._write_transport_busy(exc)
+                if busy:
+                    raise busy from exc
+                raise ConnMonitorError(
+                    'snapshot_write_failed', kind) from exc
+            if mv_rc != 0:
+                raise self._write_transport_failure(
+                    self.ssh, mv_err, mv_rc, kind)
+        except ConnMonitorError as exc:
+            primary = exc
+        cleanup_failed = False
+        try:
+            _out, _err, rm_rc = self.ssh.run_command(
+                f'rm -f {shlex.quote(host_tmp)}')
+            cleanup_failed = rm_rc != 0
+        except Exception:
+            cleanup_failed = True
+        if primary is not None:
+            raise primary
+        if cleanup_failed:
+            raise ConnMonitorError(
+                'snapshot_cleanup_failed', f'{kind}_cleanup')
+
+    def _invalidate_conn_status(self, protocol_type):
+        """Remove the persisted status so a failed update cannot look fresh."""
+        container = self._container_name(protocol_type)
+        target = CONN_SNAPSHOT_PATHS['status']
+        try:
+            _out, _err, rc = self.ssh.run_sudo_command(
+                f'docker exec -i {shlex.quote(container)} rm -f '
+                f'{shlex.quote(target)}')
+            return rc == 0
+        except Exception:
+            return False
+
+    def _write_status_checked(self, protocol_type, result, previous_status):
+        """Write status; on any failure invalidate the old persisted one."""
+        try:
+            self._save_conn_status(protocol_type, result, previous_status)
+            return None
+        except ConnMonitorError as exc:
+            if not self._invalidate_conn_status(protocol_type):
+                logger.warning(
+                    'conn monitor %s %s: status invalidation failed after '
+                    '%s/%s; forcing stale state',
+                    protocol_type, self._container_name(protocol_type),
+                    exc.code, exc.stage)
+            return exc
 
     def _save_conn_counts(self, protocol_type, counts):
-        """Persist the {ip: count} snapshot into the container."""
-        container_name = self._container_name(protocol_type)
-        self.ssh.upload_file(json.dumps(counts), "/tmp/_amnz_conncount.json")
-        self.ssh.run_sudo_command(
-            f"docker cp /tmp/_amnz_conncount.json {container_name}:{self._conn_counts_path()}"
-        )
-        self.ssh.run_command("rm -f /tmp/_amnz_conncount.json")
+        self._write_container_json(
+            protocol_type, 'counts', json.dumps(counts))
+
+    @staticmethod
+    def _build_status_payload(result, previous_status):
+        prev = previous_status or {}
+        if result.status == 'ok':
+            last_success = result.attempted_at
+            last_source = result.source
+        else:
+            last_success = prev.get('last_success_at')
+            last_source = prev.get('last_source')
+        return {
+            'version': 1,
+            'status': result.status,
+            'error_code': result.error_code,
+            'error_stage': result.error_stage,
+            'attempted_at': result.attempted_at,
+            'last_success_at': last_success,
+            'last_source': last_source,
+            'families': list(result.families or []),
+        }
+
+    def _save_conn_status(self, protocol_type, result, previous_status):
+        payload = self._build_status_payload(result, previous_status)
+        self._write_container_json(
+            protocol_type, 'status', json.dumps(payload))
+
+    def _monitor_lock(self, protocol_type):
+        return _conn_monitor_lock(
+            getattr(self.ssh, 'host', '') or '',
+            self._container_name(protocol_type))
+
+    def _refresh_state(self, protocol_type):
+        key = (getattr(self.ssh, 'host', '') or '',
+               self._container_name(protocol_type))
+        with _CONN_MONITOR_REGISTRY_GUARD:
+            return dict(_CONN_REFRESH_STATE.get(key) or {})
+
+    def _record_refresh_state(self, protocol_type, **values):
+        key = (getattr(self.ssh, 'host', '') or '',
+               self._container_name(protocol_type))
+        with _CONN_MONITOR_REGISTRY_GUARD:
+            entry = dict(_CONN_REFRESH_STATE.get(key) or {})
+            entry.update(values)
+            _CONN_REFRESH_STATE[key] = entry
+
+    @staticmethod
+    def _monitor_from_snapshot(snap, retry_pending=False):
+        status = snap.status
+        if not status:
+            return {
+                'status': 'unknown', 'error_code': 'monitor_not_run',
+                'error_stage': None, 'attempted_at': None,
+                'last_success_at': None, 'last_source': None,
+                'families': [], 'retry_pending': bool(retry_pending),
+            }
+        return {
+            'status': status.get('status'),
+            'error_code': status.get('error_code'),
+            'error_stage': status.get('error_stage'),
+            'attempted_at': status.get('attempted_at'),
+            'last_success_at': status.get('last_success_at'),
+            'last_source': status.get('last_source'),
+            'families': list(status.get('families') or []),
+            'retry_pending': bool(retry_pending),
+        }
+
+    @staticmethod
+    def _monitor_from_result(result, previous_status):
+        prev = previous_status or {}
+        last_success = (result.attempted_at if result.status == 'ok'
+                        else prev.get('last_success_at'))
+        last_source = (result.source if result.status == 'ok'
+                       else prev.get('last_source'))
+        return {
+            'status': result.status,
+            'error_code': result.error_code,
+            'error_stage': result.error_stage,
+            'attempted_at': result.attempted_at,
+            'last_success_at': last_success,
+            'last_source': last_source,
+            'families': list(result.families or []),
+            'retry_pending': bool(result.retry_pending),
+        }
+
+    def _log_conn_result(self, protocol_type, result):
+        state = self._refresh_state(protocol_type)
+        signature = (result.status, result.error_code, result.error_stage)
+        now = int(time.time())
+        if (state.get('logged_signature') == signature
+                and now - int(state.get('logged_at') or 0) < 600):
+            return
+        self._record_refresh_state(
+            protocol_type, logged_signature=signature, logged_at=now)
+        message = (f"conn monitor {protocol_type} "
+                   f"{self._container_name(protocol_type)}: "
+                   f"status={result.status} code={result.error_code} "
+                   f"stage={result.error_stage}")
+        if result.status == 'busy':
+            logger.info('%s (attempt deferred)', message)
+        elif result.status == 'ok':
+            logger.info('%s source=%s', message, result.source)
+        else:
+            logger.warning(message)
+
+    def _conn_monitor_state_for_api(self, protocol_type, allow_refresh=True):
+        """Return (conn_monitor dict, counts_when_full_ok, warnings)."""
+        lock = self._monitor_lock(protocol_type)
+        if not lock.acquire(timeout=CONN_LOCK_WAIT_SECONDS):
+            return ({
+                'status': 'busy', 'error_code': 'monitor_not_run',
+                'error_stage': 'lock', 'attempted_at': None,
+                'last_success_at': None, 'last_source': None,
+                'families': [], 'retry_pending': True,
+            }, None, {})
+        try:
+            snap = self._load_conn_snapshot(protocol_type)
+            warnings = dict(snap.warnings or {})
+            state = self._refresh_state(protocol_type)
+            force_stale = bool(state.get('force_stale'))
+            stale = snap.stale or force_stale
+            if not stale:
+                monitor = self._monitor_from_snapshot(snap)
+                counts = (dict(snap.data or {})
+                          if monitor.get('status') == 'ok' else None)
+                return monitor, counts, warnings
+            if not allow_refresh:
+                monitor = self._monitor_from_snapshot(snap)
+                if ((force_stale or snap.stale or not snap.valid)
+                        and monitor.get('status') == 'ok'):
+                    monitor = dict(monitor)
+                    monitor.update({
+                        'status': 'unknown',
+                        'error_code': ('snapshot_write_failed' if force_stale
+                                       else 'monitor_not_run'),
+                        'error_stage': 'status' if force_stale else None,
+                        'retry_pending': False,
+                    })
+                return monitor, None, warnings
+            now = int(time.time())
+            last_attempt = int(state.get('attempted_at') or 0)
+            if last_attempt and now - last_attempt < CONN_REFRESH_BACKOFF_SECONDS:
+                monitor = self._monitor_from_snapshot(snap, retry_pending=True)
+                if force_stale or monitor['status'] in ('unknown', 'ok'):
+                    prev = snap.status or {}
+                    monitor = {
+                        'status': 'busy',
+                        'error_code': ('snapshot_write_failed' if force_stale
+                                       else 'ssh_backoff'),
+                        'error_stage': 'status' if force_stale else 'transport',
+                        'attempted_at': last_attempt,
+                        'last_success_at': prev.get('last_success_at'),
+                        'last_source': prev.get('last_source'),
+                        'families': [], 'retry_pending': True,
+                    }
+                return monitor, None, warnings
+            result = self._refresh_conn_monitor_locked(protocol_type, snap, now)
+            self._record_refresh_state(
+                protocol_type, attempted_at=now,
+                force_stale=self._result_force_stale(result))
+            self._log_conn_result(protocol_type, result)
+            counts = (dict(result.counts or {})
+                      if result.status == 'ok' else None)
+            return (self._monitor_from_result(result, snap.status), counts,
+                    warnings)
+        finally:
+            lock.release()
 
     def collect_conn_stats(self, protocol_type):
-        """Background collector: one cheap SSH roundtrip per instance.
-
-        Counts conntrack entries per peer IP inside the container (compact
-        awk summary, no raw table transfer), saves the snapshot and records
-        flood warnings. Called by the panel's background monitor so that
-        detection runs 24/7 even when nobody has the UI open.
-        """
-        counts = self._count_connections_by_ip(protocol_type)
-        if not counts:
+        """Background collector under the per-container monitor lock."""
+        lock = self._monitor_lock(protocol_type)
+        if not lock.acquire(timeout=CONN_LOCK_WAIT_SECONDS):
             return False
         try:
-            self._save_conn_counts(protocol_type, counts)
-        except Exception as e:
-            logger.warning(f'failed to save conn counts: {e}')
-        self._update_conn_warnings(protocol_type, counts)
-        return True
+            snap = self._load_conn_snapshot(protocol_type)
+            state = self._refresh_state(protocol_type)
+            now = int(time.time())
+            last_attempt = int(state.get('attempted_at') or 0)
+            if last_attempt and now - last_attempt < CONN_REFRESH_BACKOFF_SECONDS:
+                return False
+            result = self._refresh_conn_monitor_locked(protocol_type, snap, now)
+            self._record_refresh_state(
+                protocol_type, attempted_at=now,
+                force_stale=self._result_force_stale(result))
+            self._log_conn_result(protocol_type, result)
+            return result.status in ('ok', 'partial')
+        finally:
+            lock.release()
+
+    @staticmethod
+    def _write_failure_result(exc, attempted, counts=None, source=None,
+                              families=None, partial=False):
+        return ConnCountResult(
+            status='partial' if partial else 'degraded',
+            counts=counts if partial else None, source=source,
+            error_code=exc.code, error_stage=exc.stage,
+            attempted_at=attempted, families=list(families or []))
+
+    @staticmethod
+    def _busy_result(protocol_type, code, attempted, stage='transport'):
+        return ConnCountResult(
+            status='busy', error_code=code, error_stage=stage,
+            attempted_at=attempted, retry_pending=True)
+
+    @staticmethod
+    def _result_force_stale(result):
+        return bool(getattr(result, 'force_stale', False)) or (
+            result.error_stage in ('status', 'status_cleanup')
+            and result.error_code in (
+                'snapshot_write_failed', 'snapshot_cleanup_failed'))
+
+    def _write_secondary_status(self, protocol_type, failed, previous_status):
+        """Write failure status; log/attach a secondary status write error."""
+        exc = self._write_status_checked(protocol_type, failed, previous_status)
+        if exc is not None:
+            failed.force_stale = True
+            failed.secondary_error_code = exc.code
+            failed.secondary_error_stage = exc.stage
+            logger.warning(
+                'conn monitor %s %s: secondary status write failed: '
+                '%s/%s (primary %s/%s)',
+                protocol_type, self._container_name(protocol_type),
+                exc.code, exc.stage,
+                failed.error_code, failed.error_stage)
+        return exc
+
+    def _refresh_conn_monitor_locked(self, protocol_type, snapshot, now):
+        result = self._collect_conn_count_result(protocol_type)
+        if result.status == 'busy':
+            return result
+        previous_status = snapshot.status
+        attempted = result.attempted_at
+        if result.status == 'degraded':
+            exc = self._write_status_checked(
+                protocol_type, result, previous_status)
+            if exc:
+                if exc.code in CONN_BUSY_CODES:
+                    busy = self._busy_result(
+                        protocol_type, exc.code, attempted, exc.stage)
+                    busy.force_stale = True
+                    return busy
+                failed = self._write_failure_result(exc, attempted)
+                failed.force_stale = True
+                return failed
+            return result
+        if result.status == 'partial':
+            try:
+                self._save_conn_counts(protocol_type, result.counts or {})
+            except ConnMonitorError as exc:
+                if exc.code in CONN_BUSY_CODES:
+                    return self._busy_result(
+                        protocol_type, exc.code, attempted, exc.stage)
+                failed = self._write_failure_result(
+                    exc, attempted, counts=result.counts,
+                    source=result.source, families=result.families,
+                    partial=(exc.code == 'snapshot_cleanup_failed'))
+                self._write_secondary_status(
+                    protocol_type, failed, previous_status)
+                return failed
+            exc = self._write_status_checked(
+                protocol_type, result, previous_status)
+            if exc:
+                if exc.code in CONN_BUSY_CODES:
+                    busy = self._busy_result(
+                        protocol_type, exc.code, attempted, exc.stage)
+                    busy.force_stale = True
+                    return busy
+                failed = self._write_failure_result(exc, attempted)
+                failed.force_stale = True
+                return failed
+            return result
+        try:
+            self._save_conn_counts(protocol_type, result.counts or {})
+        except ConnMonitorError as exc:
+            if exc.code in CONN_BUSY_CODES:
+                return self._busy_result(
+                    protocol_type, exc.code, attempted, exc.stage)
+            failed = self._write_failure_result(
+                exc, attempted, counts=result.counts,
+                source=result.source, families=result.families,
+                partial=(exc.code == 'snapshot_cleanup_failed'))
+            self._write_secondary_status(
+                protocol_type, failed, previous_status)
+            return failed
+        warnings = dict(snapshot.warnings or {})
+        updated, changed = self._compute_warning_events(
+            warnings, result.counts or {}, now)
+        if changed:
+            try:
+                self._save_conn_warnings(protocol_type, updated)
+            except ConnMonitorError as exc:
+                if exc.code in CONN_BUSY_CODES:
+                    return self._busy_result(
+                        protocol_type, exc.code, attempted, exc.stage)
+                failed = self._write_failure_result(
+                    exc, attempted, counts=result.counts,
+                    source=result.source, families=result.families,
+                    partial=True)
+                self._write_secondary_status(
+                    protocol_type, failed, previous_status)
+                return failed
+        exc = self._write_status_checked(
+            protocol_type, result, previous_status)
+        if exc:
+            if exc.code in CONN_BUSY_CODES:
+                busy = self._busy_result(
+                    protocol_type, exc.code, attempted, exc.stage)
+                busy.force_stale = True
+                return busy
+            failed = self._write_failure_result(exc, attempted)
+            failed.force_stale = True
+            return failed
+        return result
 
     def _load_conn_warnings(self, protocol_type):
         """Load recorded warnings {ip: [{ts, count}, ...]} from the container."""
-        container_name = self._container_name(protocol_type)
-        out, err, code = self.ssh.run_sudo_command(
-            f"docker exec -i {container_name} cat {self._conn_warnings_path()} 2>/dev/null"
-        )
-        if code != 0 or not out.strip():
-            return {}
-        try:
-            data = json.loads(out)
-            return data if isinstance(data, dict) else {}
-        except json.JSONDecodeError:
-            return {}
+        snap = self._load_conn_snapshot(protocol_type)
+        return dict(snap.warnings or {})
 
     def _save_conn_warnings(self, protocol_type, warnings):
-        """Persist warnings into the container (same pattern as clientsTable)."""
-        container_name = self._container_name(protocol_type)
-        self.ssh.upload_file(json.dumps(warnings), "/tmp/_amnz_connwarn.json")
-        self.ssh.run_sudo_command(
-            f"docker cp /tmp/_amnz_connwarn.json {container_name}:{self._conn_warnings_path()}"
-        )
-        self.ssh.run_command("rm -f /tmp/_amnz_connwarn.json")
+        self._write_container_json(
+            protocol_type, 'warnings', json.dumps(warnings))
 
-    def _update_conn_warnings(self, protocol_type, counts):
-        """Record a warning for every peer above CONN_WARN_THRESHOLD.
-
-        At most one warning per peer per CONN_WARN_COOLDOWN seconds; only the
-        last CONN_WARN_MAX_EVENTS are kept. Returns {ip: [{ts, count}, ...]}.
-        """
-        warnings = self._load_conn_warnings(protocol_type)
-        now = int(time.time())
+    @staticmethod
+    def _compute_warning_events(warnings, counts, now=None):
+        now = int(time.time()) if now is None else int(now)
         changed = False
         for ip, count in counts.items():
             if count < CONN_WARN_THRESHOLD:
@@ -5553,31 +6706,72 @@ done < "$BW"
             events.append({'ts': now, 'count': count})
             warnings[ip] = events[-CONN_WARN_MAX_EVENTS:]
             changed = True
+        return warnings, changed
+
+    def _update_conn_warnings_checked(self, protocol_type, counts,
+                                      warnings=None):
+        if warnings is None:
+            warnings = self._load_conn_warnings(protocol_type)
+        warnings, changed = self._compute_warning_events(warnings, counts)
         if changed:
-            try:
-                self._save_conn_warnings(protocol_type, warnings)
-            except Exception as e:
-                logger.warning(f'failed to save conn warnings: {e}')
+            self._save_conn_warnings(protocol_type, warnings)
         return warnings
+
+    def _update_conn_warnings(self, protocol_type, counts):
+        """Compatibility wrapper: log a write error instead of raising."""
+        try:
+            return self._update_conn_warnings_checked(protocol_type, counts)
+        except Exception as exc:
+            logger.warning('failed to save conn warnings: %s', exc)
+            return {}
+
+    @staticmethod
+    def _client_addresses(client):
+        """Canonical unique addresses from clientIp/clientIpv6/allowedIps."""
+        user_data = (client or {}).get('userData', {}) or {}
+        raw = [user_data.get('clientIp'), user_data.get('clientIpv6')]
+        raw.extend(str(user_data.get('allowedIps') or '').split(','))
+        result = []
+        for token in raw:
+            token = str(token or '').strip().split('/')[0].strip()
+            if not token:
+                continue
+            try:
+                canonical = str(ipaddress.ip_address(token))
+            except ValueError:
+                continue
+            if canonical not in result:
+                result.append(canonical)
+        return result
 
     def clear_conn_warnings(self, protocol_type, client_id):
         """Clear all recorded connection-flood warnings for one peer."""
-        clients_table = self._get_clients_table(protocol_type)
-        client = next((c for c in clients_table if c.get('clientId') == client_id), None)
-        ip = None
-        if client:
-            ud = client.get('userData', {}) or {}
-            ip = ud.get('clientIp')
-            if not ip:
-                m = re.search(r'(\d+\.\d+\.\d+\.\d+)', ud.get('allowedIps', '') or '')
-                ip = m.group(1) if m else None
-        if not ip:
-            raise RuntimeError('Client IP not found')
-        warnings = self._load_conn_warnings(protocol_type)
-        if ip in warnings:
-            warnings.pop(ip, None)
-            self._save_conn_warnings(protocol_type, warnings)
-        return {'status': 'success', 'cleared_ip': ip}
+        lock = self._monitor_lock(protocol_type)
+        if not lock.acquire(timeout=CONN_LOCK_WAIT_SECONDS):
+            raise RuntimeError('Connection monitor is busy')
+        try:
+            clients_table = self._get_clients_table(protocol_type)
+            client = next((c for c in clients_table
+                           if c.get('clientId') == client_id), None)
+            addresses = self._client_addresses(client)
+            if not addresses:
+                raise RuntimeError('Client IP not found')
+            remove = set(addresses)
+            warnings = self._load_conn_warnings(protocol_type)
+            changed = False
+            for key in list(warnings):
+                try:
+                    canonical = str(ipaddress.ip_address(key))
+                except ValueError:
+                    canonical = key
+                if key in remove or canonical in remove:
+                    warnings.pop(key, None)
+                    changed = True
+            if changed:
+                self._save_conn_warnings(protocol_type, warnings)
+            return {'status': 'success', 'cleared_ip': addresses[0]}
+        finally:
+            lock.release()
 
     # ---- Torrent guard: DPI-сигнатуры торрентов на интерфейсе туннеля ----
 

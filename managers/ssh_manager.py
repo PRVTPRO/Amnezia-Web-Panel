@@ -39,6 +39,15 @@ _LOCK_WAIT_MAXIMUM = 5.0
 # paramiko's per-transport channel_timeout, which defaults to one hour.
 _CHANNEL_OPEN_TIMEOUT = 30.0
 
+# Typed outcome of the last command in this thread: ok | busy | timeout |
+# interrupted. Callers that need to distinguish "nothing was executed" from
+# a lost reply read it through last_transport_kind() instead of parsing text.
+_TRANSPORT_KIND = threading.local()
+
+
+def _set_transport_kind(kind):
+    _TRANSPORT_KIND.value = kind
+
 
 class SSHBusy(ConnectionError):
     """The server is busy with another SSH operation; nothing was executed.
@@ -507,6 +516,7 @@ class SSHManager:
         check_remote_fence(self.server_scope)
         with self._exec_slot(timeout) as slot:
             if not slot:
+                _set_transport_kind('busy')
                 logger.error(
                     f"SSH to {self.host} is still busy with a previous command; "
                     f"refusing to queue another request thread")
@@ -514,6 +524,10 @@ class SSHManager:
                             f"command"), -1
             with _conn_lock_of(self):
                 return self._run_command_locked(command, timeout, _retried, stdin_input)
+
+    def last_transport_kind(self):
+        """Typed outcome of the last command run in this thread."""
+        return getattr(_TRANSPORT_KIND, 'value', None)
 
     @staticmethod
     def _reason(exc):
@@ -610,9 +624,11 @@ class SSHManager:
                 try:
                     self.connect(force=forced)
                 except Exception as ce:
+                    _set_transport_kind('interrupted')
                     logger.error(f"reconnect failed: {ce}")
                     return "", self._reason(ce), -1
                 return self.run_command(command, timeout=timeout, _retried=True, stdin_input=stdin_input)
+            _set_transport_kind('interrupted')
             logger.error(f"exec failed after retry: {e}")
             return "", self._reason(e), -1
 
@@ -672,9 +688,11 @@ class SSHManager:
                     if dead:
                         self._drop_transport()
                     if isinstance(e, TimeoutError):
+                        _set_transport_kind('timeout')
                         err = (f"SSH command timed out after {timeout:g}s "
                                f"({self._reason(e)})")
                     else:
+                        _set_transport_kind('interrupted')
                         err = ("SSH connection lost while running the command "
                                f"({self._reason(e)})")
                     out, exit_code = "", -1
@@ -683,10 +701,13 @@ class SSHManager:
                     # send exit-signal, which paramiko does not decode: the status
                     # stays -1 on a perfectly healthy transport. Keep the output.
                     if exit_code < 0:
+                        _set_transport_kind('interrupted')
                         err = (err or 'remote command was killed before reporting '
                                        'an exit status')
                         logger.warning(
                             f"Command on {self.host} ended without an exit status: {err}")
+                    else:
+                        _set_transport_kind('ok')
 
             if exit_code != 0:
                 logger.warning(f"Command exited with code {exit_code}: {err}")
@@ -826,6 +847,7 @@ class SSHManager:
                 f.write(content)
         finally:
             sftp.close()
+        return True
 
     def upload_file_sudo(self, content, remote_path, mode=None):
         """
