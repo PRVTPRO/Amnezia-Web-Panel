@@ -6508,8 +6508,6 @@ done < "$BW"
         try:
             snap = self._load_conn_snapshot(protocol_type)
             state = self._refresh_state(protocol_type)
-            if not snap.stale and not state.get('force_stale'):
-                return True
             now = int(time.time())
             last_attempt = int(state.get('attempted_at') or 0)
             if last_attempt and now - last_attempt < CONN_REFRESH_BACKOFF_SECONDS:

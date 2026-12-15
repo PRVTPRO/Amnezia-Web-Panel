@@ -268,6 +268,43 @@ class ConnectionsApiTests(ApiBase):
         self.assertEqual(payload['conn_monitor']['status'], 'partial')
         self.assertIsNone(payload['clients'][0]['userData']['connCount'])
 
+    def test_background_collector_refreshes_fresh_snapshot_on_schedule(self):
+        now = int(time.time())
+        self.ssh.files['counts'] = json.dumps({'10.8.1.17': 1})
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': now - 600,
+            'last_success_at': now - 600, 'last_source': 'procfs',
+            'families': ['ipv4', 'ipv6']})
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        self.ssh.proc_out = '  7 10.8.1.17\n'
+        self.ssh.show_out = fb.SHOW_LIVE
+        with mock.patch.object(awg_module.time, 'time', return_value=now):
+            changed = self.mgr.collect_conn_stats('awg3')
+        self.assertTrue(changed)
+        self.assertIn('proc', self.ssh.producer_calls)
+        self.assertEqual(json.loads(self.ssh.files['counts']),
+                         {'10.8.1.17': 7})
+
+    def test_background_collector_respects_backoff_after_recent_attempt(self):
+        now = int(time.time())
+        self.ssh.files['counts'] = json.dumps({'10.8.1.17': 1})
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': now - 600,
+            'last_success_at': now - 600, 'last_source': 'procfs',
+            'families': ['ipv4', 'ipv6']})
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        key = (self.ssh.host, 'amnezia-awg3')
+        awg_module._CONN_REFRESH_STATE[key] = {
+            'attempted_at': now - 5}
+        with mock.patch.object(awg_module.time, 'time', return_value=now):
+            changed = self.mgr.collect_conn_stats('awg3')
+        self.assertFalse(changed)
+        self.assertEqual(self.ssh.producer_calls, [])
+
     def test_legacy_snapshot_refreshes_once_not_every_poll(self):
         self.ssh.files['counts'] = json.dumps({'10.8.1.17': 1})
         with mock.patch.object(awg_module.time, 'time',
