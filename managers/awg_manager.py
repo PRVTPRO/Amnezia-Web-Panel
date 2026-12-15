@@ -5587,16 +5587,24 @@ done < "$BW"
         if family == 'proc':
             guard = ''
             producer = 'cat /proc/net/nf_conntrack 2>/dev/null'
+            timeout_setup = ''
+            tmo_init = 'tmo=""; '
         else:
             guard = 'if command -v conntrack >/dev/null 2>&1; then '
-            producer = f'conntrack -L -f {family} 2>/dev/null'
+            producer = f'$tmo conntrack -L -f {family} 2>/dev/null'
+            timeout_setup = (
+                'tmo=""; if command -v timeout >/dev/null 2>&1; '
+                'then tmo="timeout 55"; fi')
+            tmo_init = ''
         all_rc = ('"$rf" "$trf" "$gf" "$cutf" "$sortf" "$uniqf"')
         lines = []
         if guard:
             lines.append(guard)
+        if timeout_setup:
+            lines.append(timeout_setup)
         lines.extend([
-            f'rf="{rf}"; trf="{trf}"; gf="{gf}"; cutf="{cutf}"; '
-            f'sortf="{sortf}"; uniqf="{uniqf}"; rc=0',
+            f'{tmo_init}rf="{rf}"; trf="{trf}"; gf="{gf}"; '
+            f'cutf="{cutf}"; sortf="{sortf}"; uniqf="{uniqf}"; rc=0',
             f'rm -f {all_rc} >/dev/null 2>&1',
             f'{{ ( {producer}; echo $? > "$rf" ) '
             '| { tr " " "\\n"; echo $? > "$trf"; } '
@@ -5611,6 +5619,7 @@ done < "$BW"
             '[ -n "$prc" ] || prc=1; [ -n "$trc" ] || trc=1; '
             '[ -n "$grc" ] || grc=1; [ -n "$cutrc" ] || cutrc=1; '
             '[ -n "$sortrc" ] || sortrc=1; [ -n "$uniqrc" ] || uniqrc=1',
+            'if [ "$prc" = "124" ] && [ -z "$tmo" ]; then prc=1; fi',
             'if [ "$grc" = "1" ]; then grc=0; fi',
             'if [ "$prc" != "0" ]; then rc=$prc; '
             'elif [ "$trc" != "0" ]; then rc=$trc; '

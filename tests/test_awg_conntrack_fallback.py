@@ -434,6 +434,26 @@ class ProducerParserTests(unittest.TestCase):
                 self.assertEqual(result.error_stage, 'V4')
                 self.assertIsNone(result.counts)
 
+    def test_conntrack_producer_wrapped_in_timeout(self):
+        for family in ('ipv4', 'ipv6'):
+            snippet = AWGManager._conn_section_snippet(
+                'V4', '@@m@@', 'uid', family)
+            self.assertIn('command -v timeout', snippet)
+            self.assertIn('timeout 55', snippet)
+            self.assertIn('$tmo conntrack -L -f ' + family, snippet)
+
+    def test_remote_timeout_rc_is_conntrack_timeout(self):
+        ssh = FakeSSH()
+        ssh.proc_rc = 1
+        ssh.proc_out = ''
+        ssh.config = CONFIG_V4
+        ssh.v4_rc = 124
+        ssh.v4_out = ''
+        result = manager(ssh)._collect_conn_count_result('awg')
+        self.assertEqual(result.status, 'degraded')
+        self.assertEqual(result.error_code, 'conntrack_timeout')
+        self.assertEqual(result.error_stage, 'V4')
+
     def test_pipeline_stage_rc_is_captured_for_all_stages(self):
         snippet = AWGManager._conn_section_snippet(
             'PROC', '@@m@@', 'uid', 'proc')
