@@ -361,6 +361,36 @@ class ConnectionsApiTests(ApiBase):
         self.assertEqual(payload['conn_monitor']['error_stage'], 'counts')
         self.assertNotIn('counts', self.ssh.files)
 
+    def test_clear_conn_warnings_uses_per_container_lock(self):
+        self.ssh.files['warnings'] = json.dumps({
+            '10.8.1.17': [{'ts': 1, 'count': 950}]})
+        lock = awg_module._conn_monitor_lock(
+            self.ssh.host, 'amnezia-awg3')
+        entered = threading.Event()
+        release = threading.Event()
+
+        def holder():
+            with lock:
+                entered.set()
+                release.wait(5)
+
+        thread = threading.Thread(target=holder, daemon=True)
+        thread.start()
+        self.assertTrue(entered.wait(2))
+        original_wait = awg_module.CONN_LOCK_WAIT_SECONDS
+        awg_module.CONN_LOCK_WAIT_SECONDS = 0.05
+        try:
+            with self.assertRaises(RuntimeError):
+                self.mgr.clear_conn_warnings('awg3', 'K1')
+        finally:
+            awg_module.CONN_LOCK_WAIT_SECONDS = original_wait
+            release.set()
+            thread.join(2)
+        self.assertIn('10.8.1.17', json.loads(self.ssh.files['warnings']))
+        result = self.mgr.clear_conn_warnings('awg3', 'K1')
+        self.assertEqual(result['status'], 'success')
+        self.assertEqual(json.loads(self.ssh.files['warnings']), {})
+
     def test_client_warnings_merge_all_addresses_and_clear_removes_all(self):
         self.ssh.files['counts'] = json.dumps({})
         now = int(time.time())

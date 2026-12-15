@@ -6655,26 +6655,32 @@ done < "$BW"
 
     def clear_conn_warnings(self, protocol_type, client_id):
         """Clear all recorded connection-flood warnings for one peer."""
-        clients_table = self._get_clients_table(protocol_type)
-        client = next((c for c in clients_table
-                       if c.get('clientId') == client_id), None)
-        addresses = self._client_addresses(client)
-        if not addresses:
-            raise RuntimeError('Client IP not found')
-        remove = set(addresses)
-        warnings = self._load_conn_warnings(protocol_type)
-        changed = False
-        for key in list(warnings):
-            try:
-                canonical = str(ipaddress.ip_address(key))
-            except ValueError:
-                canonical = key
-            if key in remove or canonical in remove:
-                warnings.pop(key, None)
-                changed = True
-        if changed:
-            self._save_conn_warnings(protocol_type, warnings)
-        return {'status': 'success', 'cleared_ip': addresses[0]}
+        lock = self._monitor_lock(protocol_type)
+        if not lock.acquire(timeout=CONN_LOCK_WAIT_SECONDS):
+            raise RuntimeError('Connection monitor is busy')
+        try:
+            clients_table = self._get_clients_table(protocol_type)
+            client = next((c for c in clients_table
+                           if c.get('clientId') == client_id), None)
+            addresses = self._client_addresses(client)
+            if not addresses:
+                raise RuntimeError('Client IP not found')
+            remove = set(addresses)
+            warnings = self._load_conn_warnings(protocol_type)
+            changed = False
+            for key in list(warnings):
+                try:
+                    canonical = str(ipaddress.ip_address(key))
+                except ValueError:
+                    canonical = key
+                if key in remove or canonical in remove:
+                    warnings.pop(key, None)
+                    changed = True
+            if changed:
+                self._save_conn_warnings(protocol_type, warnings)
+            return {'status': 'success', 'cleared_ip': addresses[0]}
+        finally:
+            lock.release()
 
     # ---- Torrent guard: DPI-сигнатуры торрентов на интерфейсе туннеля ----
 
