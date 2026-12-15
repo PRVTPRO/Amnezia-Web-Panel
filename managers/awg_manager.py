@@ -105,6 +105,8 @@ class ConnCountResult:
     last_success_at: int = None
     families: list = field(default_factory=list)
     retry_pending: bool = False
+    secondary_error_code: str = None
+    secondary_error_stage: str = None
 
 
 @dataclass
@@ -6548,6 +6550,20 @@ done < "$BW"
             status='busy', error_code=code, error_stage=stage,
             attempted_at=attempted, retry_pending=True)
 
+    def _write_secondary_status(self, protocol_type, failed, previous_status):
+        """Write failure status; log/attach a secondary status write error."""
+        exc = self._write_status_checked(protocol_type, failed, previous_status)
+        if exc is not None:
+            failed.secondary_error_code = exc.code
+            failed.secondary_error_stage = exc.stage
+            logger.warning(
+                'conn monitor %s %s: secondary status write failed: '
+                '%s/%s (primary %s/%s)',
+                protocol_type, self._container_name(protocol_type),
+                exc.code, exc.stage,
+                failed.error_code, failed.error_stage)
+        return exc
+
     def _refresh_conn_monitor_locked(self, protocol_type, snapshot, now):
         result = self._collect_conn_count_result(protocol_type)
         if result.status == 'busy':
@@ -6570,8 +6586,11 @@ done < "$BW"
                 if exc.code in CONN_BUSY_CODES:
                     return self._busy_result(
                         protocol_type, exc.code, attempted, exc.stage)
-                failed = self._write_failure_result(exc, attempted)
-                self._write_status_checked(
+                failed = self._write_failure_result(
+                    exc, attempted, counts=result.counts,
+                    source=result.source, families=result.families,
+                    partial=(exc.code == 'snapshot_cleanup_failed'))
+                self._write_secondary_status(
                     protocol_type, failed, previous_status)
                 return failed
             exc = self._write_status_checked(
@@ -6592,7 +6611,8 @@ done < "$BW"
                 exc, attempted, counts=result.counts,
                 source=result.source, families=result.families,
                 partial=(exc.code == 'snapshot_cleanup_failed'))
-            self._write_status_checked(protocol_type, failed, previous_status)
+            self._write_secondary_status(
+                protocol_type, failed, previous_status)
             return failed
         warnings = dict(snapshot.warnings or {})
         updated, changed = self._compute_warning_events(
@@ -6608,7 +6628,7 @@ done < "$BW"
                     exc, attempted, counts=result.counts,
                     source=result.source, families=result.families,
                     partial=True)
-                self._write_status_checked(
+                self._write_secondary_status(
                     protocol_type, failed, previous_status)
                 return failed
         exc = self._write_status_checked(

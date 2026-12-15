@@ -414,6 +414,47 @@ class ConnectionsApiTests(ApiBase):
                 self.assertTrue(payload['conn_monitor']['retry_pending'])
                 self.assertEqual(self.ssh.files, {})
 
+    def test_partial_counts_cleanup_failure_stays_partial(self):
+        self.ssh.config = fb.CONFIG_DUAL
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_DUAL)
+        self.ssh.proc_rc = 1
+        self.ssh.proc_out = ''
+        self.ssh.v4_out = fb.V4_OK
+        self.ssh.v4_rc = 0
+        self.ssh.v6_rc = 1
+        self.ssh.v6_out = ''
+        self.ssh.show_out = fb.SHOW_LIVE
+        self.ssh.fail_rm['counts'] = True
+        with TestClient(panel.app) as client:
+            self.login(client)
+            payload = self.get_connections(client).json()
+        self.assertEqual(payload['conn_monitor']['status'], 'partial')
+        self.assertEqual(payload['conn_monitor']['error_code'],
+                         'snapshot_cleanup_failed')
+        self.assertEqual(payload['conn_monitor']['error_stage'],
+                         'counts_cleanup')
+        self.assertIsNone(payload['clients'][0]['userData']['connCount'])
+        self.assertIn('counts', self.ssh.files)
+
+    def test_secondary_status_write_error_is_logged_primary_kept(self):
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        self.ssh.proc_out = fb.PROC_OK
+        self.ssh.show_out = fb.SHOW_LIVE
+        self.ssh.fail_mv['counts'] = True
+        self.ssh.fail_mv['status'] = True
+        with mock.patch.object(awg_module.logger, 'warning') as warn:
+            with TestClient(panel.app) as client:
+                self.login(client)
+                payload = self.get_connections(client).json()
+        self.assertEqual(payload['conn_monitor']['status'], 'degraded')
+        self.assertEqual(payload['conn_monitor']['error_code'],
+                         'snapshot_write_failed')
+        self.assertEqual(payload['conn_monitor']['error_stage'], 'counts')
+        secondary = [c for c in warn.call_args_list
+                     if 'secondary' in ' '.join(str(a) for a in c.args)]
+        self.assertTrue(secondary, warn.call_args_list)
+
     def test_counts_write_failure_is_not_fresh_success(self):
         self.ssh.fail_mv['counts'] = True
         self.ssh.show_out = fb.SHOW_V6
