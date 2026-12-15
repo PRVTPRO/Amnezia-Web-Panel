@@ -5,11 +5,22 @@ hours/days, so a raw per-IP conntrack count attributes stale flows to
 offline peers and the flood warning fires for users who are not even
 connected. _count_connections_by_ip must only count peers with a fresh
 handshake.
+
+Issue #482: the fixture now understands the UUID-marked composite script and
+journal actual producer calls, and a degraded liveness read is an explicit
+ConnMonitorError instead of a silent empty dict.
 """
+import re
 import unittest
 from unittest import mock
 
-from managers.awg_manager import AWGManager
+from managers import awg_manager as awg_module
+from managers.awg_manager import AWGManager, ConnMonitorError
+
+CONFIG = """[Interface]
+Address = 10.8.1.1/24
+ListenPort = 55424
+"""
 
 AWG_SHOW = """interface: awg0
   public key: SERVERPUB
@@ -17,7 +28,7 @@ AWG_SHOW = """interface: awg0
   listening port: 55424
 
 peer: KEY_LIVE
-  endpoint: 37.0.0.1:5000
+  endpoint: 203.0.113.10:5000
   allowed ips: 10.8.1.17/32
   latest handshake: 45 seconds ago
   transfer: 1.2 MiB received, 3.4 MiB sent
@@ -35,32 +46,76 @@ peer: KEY_OFFLINE
 CONNTRACK_COUNTS = """    897 10.8.1.17
      42 10.8.1.4
     905 10.8.1.20
-     11 34.225.159.174
+     11 198.51.100.8
 """
 
 
-def fake_ssh(conntrack_out=CONNTRACK_COUNTS, show_out=AWG_SHOW, show_code=0):
-    ssh = mock.Mock()
+class FakeSSH:
+    """Recognises UUID-marked PROC/V4/V6/show sections and journals producers."""
 
-    def sudo(command, timeout=60):
-        if 'nf_conntrack' in command:
-            return conntrack_out, '', 0
+    def __init__(self, conntrack_out=CONNTRACK_COUNTS, show_out=AWG_SHOW,
+                 show_code=0, proc_rc=0):
+        self.host = '203.0.113.5'
+        self._is_root = True
+        self.conntrack_out = conntrack_out
+        self.show_out = show_out
+        self.show_code = show_code
+        self.proc_rc = proc_rc
+        self.producer_calls = []
+        self.commands = []
+        self.files = {}
+
+    def run_sudo_command(self, command, timeout=60):
+        self.commands.append(command)
+        if '@@CONN1_' in command:
+            marker = re.search(r'@@CONN1_[0-9a-f]+@@', command).group(0)
+            self.producer_calls.append('proc')
+            out = self.conntrack_out
+            if out and not out.endswith('\n'):
+                out += '\n'
+            return out + f'{marker}!PROC {self.proc_rc}', '', 0
+        if '@@CONNSNAP_' in command:
+            marker = re.search(r'@@CONNSNAP_[0-9a-f]+@@', command).group(0)
+            parts = []
+            for name, key in (('COUNTS', 'counts'), ('WARNINGS', 'warnings'),
+                              ('STATUS', 'status')):
+                value = self.files.get(key)
+                if value is None:
+                    parts.append(f'{marker}!{name} 1')
+                else:
+                    parts.append(value.rstrip('\n'))
+                    parts.append(f'{marker}!{name} 0')
+            return '\n'.join(parts), '', 0
         if 'awg show' in command:
-            return show_out, '', show_code
+            return self.show_out, '', self.show_code
         return '', '', 1
 
-    ssh.run_sudo_command = sudo
-    return ssh
+    def run_command(self, command, timeout=60):
+        return self.run_sudo_command(command, timeout)
+
+    def upload_file(self, content, path):
+        return True
+
+
+def fake_ssh(conntrack_out=CONNTRACK_COUNTS, show_out=AWG_SHOW, show_code=0):
+    return FakeSSH(conntrack_out, show_out, show_code)
 
 
 def manager(ssh):
     mgr = AWGManager(ssh)
-    mgr._get_subnet_ip = mock.Mock(return_value='10.8.1.0')
-    mgr._get_subnet_cidr = mock.Mock(return_value='24')
+    mgr._get_server_config = mock.Mock(return_value=CONFIG)
+    mgr._get_clients_table = mock.Mock(return_value=[])
+    mgr._wg_show = mock.Mock(return_value={})
+    mgr._parse_peers_from_config = mock.Mock(return_value={})
     return mgr
 
 
 class ConnCountLivenessTests(unittest.TestCase):
+    def setUp(self):
+        with awg_module._CONN_MONITOR_REGISTRY_GUARD:
+            awg_module._CONN_MONITOR_LOCKS.clear()
+            awg_module._CONN_REFRESH_STATE.clear()
+
     def test_stale_entries_of_offline_peers_are_not_counted(self):
         counts = manager(fake_ssh())._count_connections_by_ip('awg')
         # 10.8.1.20 is in conntrack with 905 flows but has no live handshake;
@@ -69,12 +124,13 @@ class ConnCountLivenessTests(unittest.TestCase):
 
     def test_counts_empty_when_liveness_cannot_be_determined(self):
         ssh = fake_ssh(show_out='', show_code=1)
-        counts = manager(ssh)._count_connections_by_ip('awg')
-        self.assertEqual(counts, {})
+        with self.assertRaises(ConnMonitorError) as raised:
+            manager(ssh)._count_connections_by_ip('awg')
+        self.assertEqual(raised.exception.code, 'liveness_unavailable')
 
     def test_external_ips_never_counted(self):
         counts = manager(fake_ssh())._count_connections_by_ip('awg')
-        self.assertNotIn('34.225.159.174', counts)
+        self.assertNotIn('198.51.100.8', counts)
 
     def test_handshake_age_parsing(self):
         p = AWGManager._parse_handshake_age
@@ -88,6 +144,11 @@ class ConnCountLivenessTests(unittest.TestCase):
     def test_connected_peer_ips_parses_show_output(self):
         mgr = manager(fake_ssh())
         self.assertEqual(mgr._connected_peer_ips('awg'), {'10.8.1.17'})
+
+    def test_procfs_success_uses_no_cli_producer(self):
+        ssh = fake_ssh()
+        manager(ssh)._count_connections_by_ip('awg')
+        self.assertEqual(ssh.producer_calls, ['proc'])
 
 
 if __name__ == '__main__':
