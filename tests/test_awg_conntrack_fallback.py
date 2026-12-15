@@ -117,7 +117,7 @@ class FakeSSH:
         if has_proc:
             called.append('proc')
             parts.append((self.proc_out, 'PROC', self.proc_rc))
-        if has_proc and self.proc_rc != 0:
+        if (not has_proc) or self.proc_rc != 0:
             if has_v4:
                 called.append('v4')
                 parts.append((self.v4_out, 'V4', self.v4_rc))
@@ -380,9 +380,39 @@ class ProducerParserTests(unittest.TestCase):
     def test_garbage_compact_line_is_parse_error(self):
         ssh = FakeSSH()
         ssh.proc_out = 'garbage line\n'
+        ssh.config = CONFIG_V4
+        ssh.v4_out = 'garbage line\n'
+        ssh.v4_rc = 0
         result = manager(ssh)._collect_conn_count_result('awg')
         self.assertEqual(result.status, 'degraded')
         self.assertEqual(result.error_code, 'conntrack_parse_error')
+
+    def test_proc_parse_error_keeps_fallback_producer_rc_priority(self):
+        for rc, code in ((127, 'conntrack_missing'),
+                         (1, 'conntrack_unavailable')):
+            with self.subTest(rc=rc):
+                reset_state()
+                ssh = FakeSSH()
+                ssh.proc_out = 'garbage line\n'
+                ssh.config = CONFIG_V4
+                ssh.v4_rc = rc
+                ssh.v4_out = V4_OK
+                result = manager(ssh)._collect_conn_count_result('awg')
+                self.assertEqual(result.status, 'degraded')
+                self.assertEqual(result.error_code, code)
+                self.assertEqual(result.error_stage, 'V4')
+                self.assertIsNone(result.counts)
+
+    def test_pipeline_stage_rc_is_captured_for_all_stages(self):
+        snippet = AWGManager._conn_section_snippet(
+            'PROC', '@@m@@', 'uid', 'proc')
+        self.assertGreaterEqual(snippet.count('echo $? >'), 6)
+        for stage in ('tr ', 'grep ', 'cut ', 'sort', 'uniq'):
+            self.assertIn(stage, snippet)
+        self.assertIn('trf=', snippet)
+        self.assertIn('cutf=', snippet)
+        self.assertIn('sortf=', snippet)
+        self.assertIn('uniqf=', snippet)
 
     def test_records_without_src_and_invalid_ips_are_not_counted(self):
         ssh = FakeSSH()
@@ -396,6 +426,9 @@ class ProducerParserTests(unittest.TestCase):
         big = '  1 10.8.1.17\n' + (' ' * (4 * 1024 * 1024))
         proc_ssh = FakeSSH()
         proc_ssh.proc_out = big
+        proc_ssh.config = CONFIG_V4
+        proc_ssh.v4_out = big
+        proc_ssh.v4_rc = 0
         proc = manager(proc_ssh)._collect_conn_count_result('awg')
         self.assertEqual(proc.status, 'degraded')
         self.assertEqual(proc.error_code, 'conntrack_output_too_large')

@@ -5576,30 +5576,48 @@ done < "$BW"
 
     @staticmethod
     def _conn_section_snippet(name, marker, uid, family):
-        rf = f'/tmp/.awp_conn_{uid}_{name}.producer'
-        gf = f'/tmp/.awp_conn_{uid}_{name}.grep'
-        lower = name.lower()
+        prefix = f'/tmp/.awp_conn_{uid}_{name}'
+        rf = f'{prefix}.producer'
+        trf = f'{prefix}.tr'
+        gf = f'{prefix}.grep'
+        cutf = f'{prefix}.cut'
+        sortf = f'{prefix}.sort'
+        uniqf = f'{prefix}.uniq'
         if family == 'proc':
             guard = ''
             producer = 'cat /proc/net/nf_conntrack 2>/dev/null'
         else:
             guard = 'if command -v conntrack >/dev/null 2>&1; then '
             producer = f'conntrack -L -f {family} 2>/dev/null'
+        all_rc = ('"$rf" "$trf" "$gf" "$cutf" "$sortf" "$uniqf"')
         lines = []
         if guard:
             lines.append(guard)
         lines.extend([
-            f'rf="{rf}"; gf="{gf}"; rc=0',
-            'rm -f "$rf" "$gf" >/dev/null 2>&1',
-            f'{{ ( {producer}; echo $? > "$rf" ) | tr " " "\\n" '
+            f'rf="{rf}"; trf="{trf}"; gf="{gf}"; cutf="{cutf}"; '
+            f'sortf="{sortf}"; uniqf="{uniqf}"; rc=0',
+            f'rm -f {all_rc} >/dev/null 2>&1',
+            f'{{ ( {producer}; echo $? > "$rf" ) '
+            '| { tr " " "\\n"; echo $? > "$trf"; } '
             '| { grep "^src="; echo $? > "$gf"; } '
-            '| cut -d= -f2 | sort | uniq -c; }; src=$?',
-            f'prc=$(cat "$rf" 2>/dev/null); grc=$(cat "$gf" 2>/dev/null)',
-            '[ -n "$prc" ] || prc=1; [ -n "$grc" ] || grc=1',
+            '| { cut -d= -f2; echo $? > "$cutf"; } '
+            '| { sort; echo $? > "$sortf"; } '
+            '| { uniq -c; echo $? > "$uniqf"; }; }',
+            'prc=$(cat "$rf" 2>/dev/null); trc=$(cat "$trf" 2>/dev/null); '
+            'grc=$(cat "$gf" 2>/dev/null); cutrc=$(cat "$cutf" 2>/dev/null); '
+            'sortrc=$(cat "$sortf" 2>/dev/null); '
+            'uniqrc=$(cat "$uniqf" 2>/dev/null)',
+            '[ -n "$prc" ] || prc=1; [ -n "$trc" ] || trc=1; '
+            '[ -n "$grc" ] || grc=1; [ -n "$cutrc" ] || cutrc=1; '
+            '[ -n "$sortrc" ] || sortrc=1; [ -n "$uniqrc" ] || uniqrc=1',
             'if [ "$grc" = "1" ]; then grc=0; fi',
             'if [ "$prc" != "0" ]; then rc=$prc; '
-            'elif [ "$grc" != "0" ]; then rc=$grc; else rc=$src; fi',
-            'if ! rm -f "$rf" "$gf" >/dev/null 2>&1; then '
+            'elif [ "$trc" != "0" ]; then rc=$trc; '
+            'elif [ "$grc" != "0" ]; then rc=$grc; '
+            'elif [ "$cutrc" != "0" ]; then rc=$cutrc; '
+            'elif [ "$sortrc" != "0" ]; then rc=$sortrc; '
+            'elif [ "$uniqrc" != "0" ]; then rc=$uniqrc; else rc=0; fi',
+            f'if ! rm -f {all_rc} >/dev/null 2>&1; then '
             'if [ "$rc" = "0" ]; then rc=1; fi; fi',
         ])
         if guard:
@@ -5906,19 +5924,15 @@ done < "$BW"
             try:
                 counts = self._parse_conn_payload(
                     sections.get('PROC', ''), net4, net6)
-            except ConnMonitorError as exc:
+            except ConnMonitorError:
                 fb_attempted = int(time.time())
                 fb_sections, fb_codes, fb_failed = self._run_collect_script(
                     protocol_type, dual, True, fb_attempted)
-                if fb_failed is None:
-                    fb = self._finish_cli_result(
-                        fb_sections, fb_codes, net4, net6, fb_attempted,
-                        protocol_type)
-                    if fb.status in ('ok', 'partial'):
-                        return fb
-                return ConnCountResult(
-                    status='degraded', error_code=exc.code,
-                    error_stage='PROC', attempted_at=attempted)
+                if fb_failed is not None:
+                    return fb_failed
+                return self._finish_cli_result(
+                    fb_sections, fb_codes, net4, net6, fb_attempted,
+                    protocol_type)
             if counts:
                 kind, live = self._liveness_lookup(protocol_type)
                 if kind == 'busy':
