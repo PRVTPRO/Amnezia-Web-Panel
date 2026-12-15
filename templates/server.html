@@ -3142,6 +3142,7 @@
         </div>
     </div>
 
+    <div id="connMonitorStatus" class="conn-monitor-status hidden" role="status" aria-live="polite"></div>
     <div class="loading-overlay hidden" id="entityListLoading">
         <div class="loading-spinner"></div>
         <span>{{ _('loading_connections') }}</span>
@@ -7579,6 +7580,7 @@
         const section = document.getElementById('entityListSection');
         entityListKind = next;
         if (section) section.classList.toggle('hidden', next === 'none');
+        if (next !== 'vpn') clearConnMonitorStatus();
         if (next === 'none') return;
         renderEntityListHeader(next);
         if (next === 'proxy') {
@@ -10506,8 +10508,65 @@
         if (card) card.classList.add('active');
     }
 
+    // == CONN MONITOR STATUS START ==
+    let connMonitorRenderedProto = null;
+
+    function clearConnMonitorStatus() {
+        const block = document.getElementById('connMonitorStatus');
+        connMonitorRenderedProto = null;
+        if (!block) return;
+        block.classList.add('hidden');
+        block.classList.remove('is-partial', 'is-busy');
+        block.textContent = '';
+    }
+
+    function connMonitorLine(text) {
+        const line = document.createElement('div');
+        line.className = 'conn-monitor-line';
+        line.textContent = text;
+        return line;
+    }
+
+    function renderConnMonitorStatus(monitor, proto) {
+        const block = document.getElementById('connMonitorStatus');
+        if (!block) return;
+        const status = monitor && monitor.status;
+        if (!monitor || status === 'ok' || status === 'unknown') {
+            clearConnMonitorStatus();
+            return;
+        }
+        block.textContent = '';
+        block.classList.remove('hidden', 'is-partial', 'is-busy');
+        connMonitorRenderedProto = proto || null;
+        if (status === 'partial') {
+            block.classList.add('is-partial');
+            block.appendChild(connMonitorLine(_('conn_monitor_partial_ipv6')));
+        } else if (status === 'busy') {
+            block.classList.add('is-busy');
+            block.appendChild(connMonitorLine(_('conn_monitor_busy')));
+        } else {
+            block.appendChild(connMonitorLine(_('conn_monitor_degraded')));
+            if (monitor.last_success_at) {
+                const date = new Date(monitor.last_success_at * 1000);
+                const stamp = date.toLocaleDateString() + ' '
+                    + date.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+                block.appendChild(connMonitorLine(
+                    _('conn_monitor_degraded_last_success').replace('{date}', stamp)));
+            }
+        }
+    }
+    // == CONN MONITOR STATUS END ==
+
     async function loadConnections(isPoll, force) {
         const proto = document.getElementById('connProtoSelect').value;
+        if (!proto || entityListKind !== 'vpn'
+                || (connMonitorRenderedProto && connMonitorRenderedProto !== proto)) {
+            clearConnMonitorStatus();
+        }
+        if (!proto) {
+            document.getElementById('entityListLoading').classList.add('hidden');
+            return;
+        }
         // Snapshot the mutation counter before the request: a mutation accepted
         // while this response was in flight makes the whole list stale.
         const epoch = window.connMutationEpoch || 0;
@@ -10570,6 +10629,9 @@
             // re-rendering now would destroy it mid-typing.
             if (isPoll && !force && listEl.querySelector('.rename-editor')) return;
             loading.classList.add('hidden');
+            // Status block is rendered before the empty-clients early return:
+            // a degraded monitor is visible even when no peers are listed.
+            renderConnMonitorStatus(data.conn_monitor, proto);
             if (!data.clients || data.clients.length === 0) {
                 listEl.innerHTML = '';
                 emptyEl.classList.remove('hidden');
@@ -10710,6 +10772,7 @@
             }
         } catch (err) {
             loading.classList.add('hidden');
+            clearConnMonitorStatus();
             showToast(_('connections_load_error') + ': ' + err.message, 'error');
         } finally {
             window.connLoading = false;

@@ -400,6 +400,12 @@ CONFIG_NAME_KEYS = {
     'config_name_preview_file', 'config_name_hint', 'config_name_reset',
 }
 
+# Issue #482: connection monitor status block.
+CONN_MONITOR_KEYS = {
+    'conn_monitor_degraded', 'conn_monitor_degraded_last_success',
+    'conn_monitor_partial_ipv6', 'conn_monitor_busy',
+}
+
 # Xray egress through WARP (#398): a restored instance with a tunnel and no
 # identity, the address Cloudflare saw, and two job failures that used to
 # show as a generic error.
@@ -818,7 +824,8 @@ class TestC6Translations(unittest.TestCase):
                                     - IPV4_POLICY_KEYS - SRV_CARD_CONTAINER_KEYS
                                     - SELF_SERVICE_DELETE_KEYS - PROXY_KEYS
                                     - SRV_WARP_INSTANCE_KEYS - LAZY_EDITOR_KEYS
-                                    - XRAY_WARP_EGRESS_KEYS - CONFIG_NAME_KEYS))
+                                    - XRAY_WARP_EGRESS_KEYS - CONFIG_NAME_KEYS
+                                    - CONN_MONITOR_KEYS))
         self.assertEqual(hashlib.sha256(previous.encode('utf-8')).hexdigest(),
                          PRE_PANEL_ACCESS_KEYS_SHA256,
                          'Existing catalogue changed outside the declared additions')
@@ -836,7 +843,8 @@ class TestC6Translations(unittest.TestCase):
                         | LAZY_EDITOR_KEYS | SRV_CARD_CONTAINER_KEYS
                         | SRV_WARP_INSTANCE_KEYS | SRV_CARD_CONTAINER_KEYS
                         | SELF_SERVICE_DELETE_KEYS | PROXY_KEYS | LAZY_EDITOR_KEYS
-                        | XRAY_WARP_EGRESS_KEYS | CONFIG_NAME_KEYS):
+                        | XRAY_WARP_EGRESS_KEYS | CONFIG_NAME_KEYS
+                        | CONN_MONITOR_KEYS):
                 self.assertIn(key, data)
                 self.assertTrue(str(data[key]).strip(), "%s empty in %s" % (key, locale))
 
