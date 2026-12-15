@@ -37,7 +37,9 @@ class InstallHardeningTests(unittest.TestCase):
         manager.check_protocol_installed = lambda: False
         manager._config_dir = lambda: '/opt/amnezia/xray'
         manager.ssh.run_sudo_command = lambda *a, **k: ('', '', 0)
-        manager.ssh.run_command = lambda *a, **k: ('', '', 0)
+        manager.ssh.run_command = lambda *a, **k: (
+            ('x86_64\n', '', 0) if a and 'uname' in str(a[0])
+            else ('', '', 0))
         uploads = []
         manager.ssh.upload_file_sudo = lambda content, path, mode=None: uploads.append((content, path))
 
