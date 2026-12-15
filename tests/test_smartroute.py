@@ -59,6 +59,41 @@ class FakeSSH:
         self.forced_exit_text = ''
         self.forced_text = ''
         self._tempdir_seq = 0
+        # Canned host_status sections (T009: one marked compound command).
+        self.hs_status_text = ('{"prefixes_v4": 8000, "prefixes_v6": 300, '
+                                 '"source_v4": "ipdeny", '
+                                 '"updated_at": "2026-10-14T10:00:00", '
+                                 '"error": null}')
+        self.hs_status_rc = 0
+        self.hs_next_text = '2026-10-14 11:00:00\n'
+        self.hs_instances_text = 'amnezia-awg2\namnezia-awg3\n'
+        self.hs_stamp_text = '0\n1760000000\n'
+        self.hs_counts_rc = 0
+        self.hs_source_text = ''
+        self.hs_source_rc = 1
+        self.hs_installed = True
+
+    def _host_status_reply(self, cmd):
+        match = re.search(r'p="(@@SMARTR_[^"]+@@)"', cmd)
+        if not match:
+            return None
+        marker = match.group(1)
+        counts_body = self.counts_text if self.hs_counts_rc == 0 else ''
+        sections = [
+            ('STATUS', self.hs_status_text, self.hs_status_rc),
+            ('NEXT', self.hs_next_text.rstrip('\n'), 0),
+            ('INSTANCES', self.hs_instances_text.rstrip('\n'), 0),
+            ('STAMP', self.hs_stamp_text.rstrip('\n'), 0),
+            ('COUNTS', counts_body.rstrip('\n'), self.hs_counts_rc),
+            ('SOURCE', self.hs_source_text, self.hs_source_rc),
+            ('INSTALLED', 'yes' if self.hs_installed else '', 0),
+        ]
+        out = []
+        for name, text, rc in sections:
+            if text:
+                out.append(text)
+            out.append(f'{marker}!{name} {rc}')
+        return '\n'.join(out) + '\n', '', 0
 
     def upload_file(self, content, path):
         self.uploads.append((path, content))
@@ -67,6 +102,9 @@ class FakeSSH:
         self.commands.append(cmd)
         self.sudo_commands.append(cmd)
         self.sudo_timeouts.append(timeout)
+        reply = self._host_status_reply(cmd)
+        if reply is not None:
+            return reply
         if 'echo missing' in cmd and 'smartroute-update.sh' in cmd:
             return self.updater_state, '', 0
         if 'echo panel || echo foreign' in cmd:
@@ -844,21 +882,15 @@ class InstallRemoveScriptTests(unittest.TestCase):
 
 class AggregatorStatusTests(unittest.TestCase):
     def test_host_status_exposes_source_provenance_and_lkg(self):
-        class SourceStatusSSH(FakeSSH):
-            def run_sudo_command(self, cmd, timeout=60):
-                if 'source-status.json' in cmd:
-                    self.commands.append(cmd)
-                    self.sudo_commands.append(cmd)
-                    self.sudo_timeouts.append(timeout)
-                    return (json.dumps({
-                        'version': 1, 'fetched_at': '2026-11-29T23:00:00Z',
-                        'sources': {'a': {'status': 'ok'},
-                                    'b': {'status': 'lkg'},
-                                    'c': {'status': 'error'}},
-                    }), '', 0)
-                return super().run_sudo_command(cmd, timeout)
+        ssh = FakeSSH()
+        ssh.hs_source_text = json.dumps({
+            'version': 1, 'fetched_at': '2026-11-29T23:00:00Z',
+            'sources': {'a': {'status': 'ok'},
+                        'b': {'status': 'lkg'},
+                        'c': {'status': 'error'}}})
+        ssh.hs_source_rc = 0
 
-        status = SmartRouteManager(SourceStatusSSH()).host_status()
+        status = SmartRouteManager(ssh).host_status()
         aggregator = status['aggregator']
         self.assertTrue(aggregator['available'])
         self.assertEqual(aggregator['sources'], 3)
@@ -869,32 +901,25 @@ class AggregatorStatusTests(unittest.TestCase):
         self.assertTrue(any('no data' in reason for reason in status['degraded_reasons']))
 
     def test_aggregate_error_and_source_warnings_are_degraded(self):
-        class NightlyErrorSSH(FakeSSH):
-            def run_sudo_command(self, cmd, timeout=60):
-                if f'cat {SMARTR_STATUS} ' in cmd:
-                    self.commands.append(cmd)
-                    return (json.dumps({
-                        'prefixes_v4': 8000, 'merged_v4': 7000,
-                        'base_prefixes_v4': 8000,
-                        'aggregate_error': 'coverage guard: new base keeps only 0.40',
-                        'source_warnings': ['source bgp-tools has no LKG snapshot'],
-                    }), '', 0)
-                return super().run_sudo_command(cmd, timeout)
+        ssh = FakeSSH()
+        ssh.hs_status_text = json.dumps({
+            'prefixes_v4': 8000, 'merged_v4': 7000,
+            'base_prefixes_v4': 8000,
+            'aggregate_error': 'coverage guard: new base keeps only 0.40',
+            'source_warnings': ['source bgp-tools has no LKG snapshot'],
+        })
 
-        status = SmartRouteManager(NightlyErrorSSH()).host_status()
+        status = SmartRouteManager(ssh).host_status()
         reasons = status['degraded_reasons']
         self.assertTrue(any('coverage guard' in reason for reason in reasons))
         self.assertTrue(any('bgp-tools' in reason for reason in reasons))
 
     def test_host_status_survives_broken_source_status(self):
-        class BrokenSourceStatusSSH(FakeSSH):
-            def run_sudo_command(self, cmd, timeout=60):
-                if 'source-status.json' in cmd:
-                    self.commands.append(cmd)
-                    return 'not-json', '', 0
-                return super().run_sudo_command(cmd, timeout)
+        ssh = FakeSSH()
+        ssh.hs_source_text = 'not-json'
+        ssh.hs_source_rc = 0
 
-        status = SmartRouteManager(BrokenSourceStatusSSH()).host_status()
+        status = SmartRouteManager(ssh).host_status()
         self.assertFalse(status['aggregator']['available'])
         self.assertIn('not valid JSON', status['aggregator']['error'])
 
@@ -1046,14 +1071,10 @@ class ManagerFlowTests(unittest.TestCase):
     def test_host_status_reports_unarmed_timer(self):
         # An "active" timer with no next elapse (host-a 2026-11-19) must not look
         # healthy: the panel shows green otherwise while nothing re-applies.
-        class NoTimerSSH(FakeSSH):
-            def run_command(self, cmd, timeout=60):
-                if 'list-timers' in cmd:
-                    self.commands.append(cmd)
-                    return '', '', 0
-                return super().run_command(cmd, timeout)
+        ssh = FakeSSH()
+        ssh.hs_next_text = ''
 
-        status = SmartRouteManager(NoTimerSSH()).host_status()
+        status = SmartRouteManager(ssh).host_status()
         self.assertFalse(status['timer_armed'])
         self.assertEqual(status['next_run'], '')
 
@@ -1074,14 +1095,10 @@ class ManagerFlowTests(unittest.TestCase):
         self.assertNotIn('base RU list is not ready', status['degraded_reasons'])
 
     def test_host_status_count_read_error_is_unknown_not_zero(self):
-        class CountsErrorSSH(FakeSSH):
-            def run_sudo_command(self, cmd, timeout=60):
-                if 'for f in /etc/smartroute/ru_v4.cidr' in cmd:
-                    self.commands.append(cmd)
-                    return '', 'counts read failed', 1
-                return super().run_sudo_command(cmd, timeout)
+        ssh = FakeSSH()
+        ssh.hs_counts_rc = 1
 
-        status = SmartRouteManager(CountsErrorSSH()).host_status()
+        status = SmartRouteManager(ssh).host_status()
         self.assertTrue(status['counts_error'])
         self.assertIsNone(status['base_prefixes_v4'])
         self.assertIsNone(status['merged_v4'])
@@ -1102,7 +1119,14 @@ class ManagerFlowTests(unittest.TestCase):
 
         ssh = RootOnlySSH(updater_state='outdated', updater_owner='panel')
         mgr = SmartRouteManager(ssh)
+        before = len(ssh.commands)
         mgr.host_status()
+        # T009: host_status — ровно один вызов, и он привилегированный:
+        # root-only чтения (cat/wc) не должны уходить непривилегированно.
+        host_calls = ssh.commands[before:]
+        self.assertEqual(len(host_calls), 1, host_calls)
+        self.assertIn(host_calls[0], ssh.sudo_commands)
+        self.assertIn('systemctl list-timers', host_calls[0])
         self.assertTrue(mgr.list_ready())
         mgr.instance_route_check('amnezia-awg2', '/opt/amnezia/awg/awg0.conf',
                                  '10.8.0.0/24')
@@ -1114,7 +1138,8 @@ class ManagerFlowTests(unittest.TestCase):
                             for cmd in ssh.sudo_commands))
         timer_reads = [cmd for cmd in ssh.commands if 'systemctl list-timers' in cmd]
         self.assertTrue(timer_reads)
-        self.assertFalse(any(cmd in ssh.sudo_commands for cmd in timer_reads))
+        # list-timers теперь внутри того же sudo-compound, что и root-чтения.
+        self.assertTrue(all(cmd in ssh.sudo_commands for cmd in timer_reads))
 
     def test_counters_report_zero_throws_without_failing(self):
         # `grep -c` exits 1 on zero matches; a container recreated under a live

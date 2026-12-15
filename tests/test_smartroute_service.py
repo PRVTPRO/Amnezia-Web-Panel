@@ -5,6 +5,7 @@ SmartRouteManager; the service builds the latter itself, so the tests patch
 smartroute_service.SmartRouteManager."""
 
 import asyncio
+import re
 import threading
 import unittest
 from unittest import mock
@@ -1418,6 +1419,24 @@ class StatusJsonSSH:
         self._status_json = status_json
 
     def run_command(self, cmd, timeout=60):
+        match = re.search(r'p="(@@SMARTR_[^"]+@@)"', cmd)
+        if match:
+            marker = match.group(1)
+            sections = [
+                ('STATUS', self._status_json, 0),
+                ('NEXT', '2026-10-14 11:00:00', 0),
+                ('INSTANCES', '', 0),
+                ('STAMP', '0\n0', 0),
+                ('COUNTS', '0\n0\n0\n0', 0),
+                ('SOURCE', '', 1),
+                ('INSTALLED', 'yes', 0),
+            ]
+            out = []
+            for name, text, rc in sections:
+                if text:
+                    out.append(text)
+                out.append(f'{marker}!{name} {rc}')
+            return '\n'.join(out) + '\n', '', 0
         if 'cat /etc/smartroute/status.json' in cmd:
             return self._status_json, '', 0
         if 'systemctl list-timers' in cmd:

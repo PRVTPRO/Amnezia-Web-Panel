@@ -457,18 +457,17 @@ def _panel_access_denied(kind):
     return response
 
 
-@app.middleware("http")
-async def panel_access_middleware(request, call_next):
-    """IP allowlist and domain-only mode from the global settings.
+def _panel_access_gate(request):
+    """Denied response for panel-access settings, or None when allowed.
 
-    Registered after the other middlewares, so it runs first: a denied caller
-    never reaches auth, templates or static files. Loopback stays allowed so
-    the admin can always recover through an SSH tunnel; the managed fleet
-    hosts are allowed implicitly (data.json servers[].host).
+    Shared by panel_access_middleware and the /users snapshot pilot: the
+    snapshot middleware is registered last (outermost), so without this
+    check a denied caller would still trigger a full data.json read
+    before reaching the gate (review MEDIUM).
     """
     access = _PANEL_ACCESS
     if not access.get('ip_allowlist_enabled') and not access.get('domain_only'):
-        return await call_next(request)
+        return None
     client_ip = _request_client_ip(request)
     loopback = _is_loopback_ip(client_ip)
     if access.get('domain_only') and not loopback:
@@ -480,11 +479,36 @@ async def panel_access_middleware(request, call_next):
         entries = list(access.get('ip_allowlist') or []) + list(access.get('fleet_ips') or [])
         if not _ip_allowed(client_ip, entries):
             return _panel_access_denied('ip')
+    return None
+
+
+@app.middleware("http")
+async def panel_access_middleware(request, call_next):
+    """IP allowlist and domain-only mode from the global settings.
+
+    Registered after the other middlewares, so it runs first: a denied caller
+    never reaches auth, templates or static files. Loopback stays allowed so
+    the admin can always recover through an SSH tunnel; the managed fleet
+    hosts are allowed implicitly (data.json servers[].host).
+    """
+    denied = _panel_access_gate(request)
+    if denied is not None:
+        return denied
     return await call_next(request)
 
 
 # Sessions must wrap every other middleware: the auth middleware above
 # reads request.session, so SessionMiddleware has to sit outside it.
+# The display-snapshot pilot resolves the actor from the session, so it must
+# be registered BEFORE SessionMiddleware: Starlette inserts each middleware at
+# the front, so the session middleware added below ends up outside of it. The
+# panel access gate is re-checked by the pilot itself before any read.
+async def _users_snapshot_forward(request, call_next):
+    return await users_display_snapshot_middleware(request, call_next)
+
+
+app.middleware("http")(_users_snapshot_forward)
+
 app.add_middleware(SessionMiddleware, secret_key=os.environ.get('SECRET_KEY', secrets.token_hex(32)),
                    max_age=12 * 60 * 60, same_site='lax',
                    # Off by default for HTTP-only installs and the test client;
@@ -730,7 +754,8 @@ import peer_lifecycle_lock
 from peer_accounting import guard_user_deletions, ownership_rows
 from peer_recovery import (RecoveryStore, RecoveryError, PanelLease, STATE_FILE_LOCK,
                            GENERATION, digest as recovery_digest, orphan_scope, validate_backup,
-                           migrate_recovery_snapshots)
+                           migrate_recovery_snapshots, bump_display_generation,
+                           display_cache_get, display_cache_put, display_generation)
 from peer_recovery import verify_awg_peer_absent, check_create_journal, require_repair_target, DISASTER_HOLD
 from peer_finalization import (
     FinalizationError,
@@ -971,7 +996,8 @@ def load_data():
 
 def save_data(data):
     # Keep this writer self-contained for isolated handler/AST tests as well.
-    from peer_recovery import STATE_FILE_LOCK, GENERATION, RecoveryError, atomic_json
+    from peer_recovery import (STATE_FILE_LOCK, GENERATION, RecoveryError, atomic_json,
+                               bump_display_generation)
     with STATE_FILE_LOCK:
         if os.path.exists(DATA_FILE):
             with open(DATA_FILE, 'r', encoding='utf-8') as source:
@@ -984,6 +1010,9 @@ def save_data(data):
         from credential_store import CredentialStore, default_key_path
         CredentialStore(default_key_path(DATA_FILE)).seal_document(data)
         atomic_json(DATA_FILE, data)
+        # T016: invalidate display cache after the successful replace,
+        # still inside STATE_FILE_LOCK (before returning to callers).
+        bump_display_generation(DATA_FILE)
 
 
 async def save_data_async(data):
@@ -3801,8 +3830,68 @@ def public_servers(servers):
     return out
 
 
-def tpl(request, template, **kwargs):
+# T016 display cache is DISABLED for the /users snapshot by default:
+# on the production-size data.json (891 KB) a cache hit (deepcopy,
+# median 23.09 ms) measured slower than a fresh open+json.load
+# (median 17.24 ms), so the numbers do not justify the risk there
+# (see specs/002-code-audit-optimization/p2-t016-measurement.md).
+# load_display_data_cached() remains an opt-in API; flipping this flag
+# is the explicit opt-in for its single approved consumer.
+DISPLAY_CACHE_ENABLED = False
+
+
+def load_display_data_cached():
+    """Opt-in display-only read (T016): generation+mtime cached load_data.
+
+    ONLY for approved display consumers (currently the /users snapshot in
+    users_display_snapshot_middleware). load_data() keeps its semantics
+    for every other caller: auth, ownership, decision and commit paths
+    must never use this cache (design §5). Read errors propagate and are
+    never masked by a stale entry; a missing file returns load_data()'s
+    defaults and is never cached.
+
+    Guarantee boundary: (mtime_ns, size) equality only proves the
+    OBSERVABLE metadata did not change. A same-tick, same-size external
+    rewrite (e.g. with mtime restored via utime) is undetectable here;
+    in-process writers are covered by the generation bump instead.
+    """
+    path = os.path.abspath(DATA_FILE)
+    cached = display_cache_get(path)
+    if cached is not None:
+        return cached
+    # Capture BEFORE the read: a writer landing between load and put
+    # bumps the generation, and put must then refuse the stale document
+    # instead of storing it under the writer's new generation.
+    expected_generation = display_generation(path)
+    try:
+        before = os.stat(path)
+    except OSError:
+        return load_data()
     data = load_data()
+    try:
+        after = os.stat(path)
+    except OSError:
+        return data
+    if (after.st_mtime_ns, after.st_size) != (before.st_mtime_ns, before.st_size):
+        return data
+    display_cache_put(path, data, after.st_mtime_ns, after.st_size,
+                      expected_generation)
+    return data
+
+
+def _request_display_data(request):
+    """T015 pilot: the one display snapshot of this request, if attached.
+
+    Decision/auth/commit paths must NOT use this: they keep calling
+    load_data() fresh under their locks. Falls back to a fresh load when
+    no snapshot is attached (non-pilot routes, direct handler calls).
+    """
+    snapshot = getattr(getattr(request, 'state', None), 'display_data_snapshot', None)
+    return snapshot if isinstance(snapshot, dict) else load_data()
+
+
+def tpl(request, template, **kwargs):
+    data = _request_display_data(request)
     if 'servers' in kwargs:
         # Some templates serialize this list into browser-side JavaScript.
         kwargs['servers'] = [{k: v for k, v in server.items() if k != 'worker'}
@@ -3811,7 +3900,6 @@ def tpl(request, template, **kwargs):
     ctx = {
         'request': request,
         'static_v': static_version(),
-        'current_user': get_current_user(request),
         'protocol_display_name': protocol_display_name,
         'server_protocol_names': server_protocol_names,
         'server_protocol_labels': [server_protocol_names(s) for s in kwargs.get('servers', [])],
@@ -3840,6 +3928,18 @@ def tpl(request, template, **kwargs):
             and (data.get('settings', {}).get('telegram') or {}).get('token')
         ),
     }
+    # A caller that already resolved the actor fresh in this request may
+    # hand it over via kwargs; tpl then spends no second auth read. The
+    # actor is never cached across requests by this path. Only the exact
+    # object the handler marked on request.state (_actor) is trusted: an
+    # arbitrary current_user kwarg is discarded and resolved fresh
+    # (review LOW — caller-supplied identity must never render).
+    supplied_actor = kwargs.pop('current_user', None)
+    state_actor = getattr(getattr(request, 'state', None), '_actor', None)
+    if supplied_actor is not None and supplied_actor is state_actor:
+        ctx['current_user'] = supplied_actor
+    else:
+        ctx['current_user'] = get_current_user(request)
     ctx.update(kwargs)
     return templates.TemplateResponse(template, ctx)
 
@@ -5666,15 +5766,89 @@ async def worker_page(request: Request, server_id: int):
                worker_port=(server.get('worker') or {}).get('port', worker_client.DEFAULT_PORT))
 
 
+async def users_display_snapshot_middleware(request, call_next):
+    """T015 pilot: attach ONE display snapshot for GET /users only.
+
+    The snapshot lives on request.state, is never shared across requests,
+    and is destroyed when the response finishes. Auth, ownership and
+    commit paths ignore it and keep reading fresh state (design §2/§6).
+    """
+    scope = getattr(request, 'scope', None) or {}
+    raw_path = scope.get('path') or getattr(
+        getattr(request, 'url', None), 'path', '') or ''
+    root_path = scope.get('root_path', '') or ''
+    path = (raw_path[len(root_path):]
+            if root_path and raw_path.startswith(root_path + '/')
+            else raw_path)
+    if request.method != 'GET' or path != '/users':
+        return await call_next(request)
+    denied = _panel_access_gate(request)
+    if denied is not None:
+        return denied
+    # Authorize BEFORE reading: a display snapshot must not cost file work
+    # for a caller that is not allowed in. The actor resolved here is the
+    # request's single auth read and is handed to the page, so anonymous or
+    # non-privileged requests never touch data.json.
+    actor = await asyncio.to_thread(get_current_user, request)
+    state = getattr(request, 'state', None)
+    if state is not None:
+        try:
+            state._users_page_actor = actor
+            state._users_page_actor_resolved = True
+        except Exception:
+            pass
+    if actor is None or actor.get('role') not in ('admin', 'support'):
+        return await call_next(request)
+    try:
+        # The single approved T016 consumer: display-only /users snapshot.
+        # Sync file I/O + JSON parse must not block the event loop. Cache
+        # is disabled by default (DISPLAY_CACHE_ENABLED): prod-size
+        # measurement showed hits slower than a fresh parse.
+        reader = load_display_data_cached if DISPLAY_CACHE_ENABLED else load_data
+        request.state.display_data_snapshot = await asyncio.to_thread(reader)
+    except Exception:
+        # Fall back to the pre-pilot behaviour: handler/auth loads surface
+        # the same error they would have raised without the snapshot.
+        return await call_next(request)
+    try:
+        return await call_next(request)
+    finally:
+        state = getattr(request, 'state', None)
+        if state is not None:
+            try:
+                del state.display_data_snapshot
+            except Exception:
+                backing = getattr(state, '_state', None)
+                if isinstance(backing, dict):
+                    backing.pop('display_data_snapshot', None)
+
+
 @app.get('/users', response_class=HTMLResponse, tags=["System Templates"])
 def users_page(request: Request):
-    user = get_current_user(request)
+    # The middleware resolved the actor freshly before reading the display
+    # snapshot; reuse that exact object instead of a second auth read. A
+    # direct handler call (tests, other routers) still resolves it here.
+    state = getattr(request, 'state', None)
+    if state is not None and getattr(state, '_users_page_actor_resolved', False):
+        user = getattr(state, '_users_page_actor', None)
+    else:
+        user = get_current_user(request)
     if not user:
         return RedirectResponse(url='/login', status_code=302)
     if user['role'] not in ('admin', 'support'):
         return RedirectResponse(url='/my', status_code=302)
-    data = load_data()
-    users_list = data.get('users', [])
+    # Mark the fresh actor for tpl(): identity check there trusts only
+    # this exact object, never an arbitrary current_user kwarg.
+    state = getattr(request, 'state', None)
+    if state is not None:
+        try:
+            state._actor = user
+            state._actor_resolved = True
+        except Exception:
+            pass
+    data = _request_display_data(request)
+    # Enrich copies only: this snapshot may be shared with tpl() below.
+    users_list = [dict(u) for u in data.get('users', [])]
     # Count connections per user
     conns = data.get('user_connections', [])
     for u in users_list:
@@ -5682,8 +5856,10 @@ def users_page(request: Request):
     servers = data['servers']
     # Полный `servers` нужен циклам Jinja и хелперу подписей протоколов;
     # во встроенный JavaScript разрешён только `servers_public`.
+    # current_user is the actor resolved fresh just above: handing it to
+    # tpl saves its second auth read without caching auth anywhere.
     return tpl(request, 'users.html', users=users_list, servers=servers,
-               servers_public=public_servers(servers))
+               servers_public=public_servers(servers), current_user=user)
 
 
 @app.get('/my', response_class=HTMLResponse, tags=["System Templates"])
@@ -15307,7 +15483,8 @@ def api_nginx_site_save(request: Request, server_id: int, req: NginxSiteSaveRequ
 def api_get_connections(request: Request, server_id: int, protocol: str = Query(default='awg')):
     if not protocol:
         protocol = 'awg'
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    if not actor:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -15317,7 +15494,12 @@ def api_get_connections(request: Request, server_id: int, protocol: str = Query(
         ssh = get_ssh(server)
         ssh.connect()
         manager = get_protocol_manager(ssh, protocol)
-        clients = _manager_call(manager, 'get_clients', protocol)
+        conn_monitor = None
+        if isinstance(manager, AWGManager):
+            clients, conn_monitor = manager.get_clients_with_conn_monitor(
+                protocol, allow_refresh=(actor.get('role') == 'admin'))
+        else:
+            clients = _manager_call(manager, 'get_clients', protocol)
         ssh.disconnect()
 
         # Enrich with user info from user_connections
@@ -15334,12 +15516,17 @@ def api_get_connections(request: Request, server_id: int, protocol: str = Query(
                         client['assigned_user'] = u['username']
                         client['assigned_user_id'] = uid
                     break
+        # Один базовый ответ до торрент-ветвления: conn_monitor присутствует
+        # и без плагина, и при пустом clients.
+        response = {'clients': clients}
+        if conn_monitor is not None:
+            response['conn_monitor'] = conn_monitor
         # Плагин «Защита от торрентов»: метки, режим и здоровье фильтра
         # добавляются только когда он установлен на этом сервере. Иначе в
         # ответе нет ни одного торрент-поля — ядро не отдаёт данные фичи,
         # которой на сервере нет.
         if not torrent_plugin.installed(server):
-            return {'clients': clients}
+            return response
         buckets = torrent_plugin.peer_buckets(server, protocol)
         torrent_mode = torrent_plugin.mode_of(server, protocol)
         for client in clients:
@@ -15361,8 +15548,9 @@ def api_get_connections(request: Request, server_id: int, protocol: str = Query(
                 client['torrentEvents'] = events
                 client['torrentIp'] = ip
             client['torrentGuard'] = torrent_mode
-        return {'clients': clients, 'torrent_guard': torrent_mode,
-                'torrent_guard_health': torrent_plugin.health_for(server)}
+        response['torrent_guard'] = torrent_mode
+        response['torrent_guard_health'] = torrent_plugin.health_for(server)
+        return response
     except Exception as e:
         logger.exception("Error getting connections")
         return JSONResponse({'error': str(e)}, status_code=500)
