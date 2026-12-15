@@ -3,6 +3,7 @@
 The legacy remote-cleanup path stays fail-stop. The explicit panel-only path
 never contacts the host and archives leftover rows as unverified.
 """
+import asyncio
 import copy
 import json
 import tempfile
@@ -193,6 +194,92 @@ class ServerDeleteAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload['blocking'][0]['connection_id'], 'replaced')
         self.assertEqual(self.commits, [])
         self.assertEqual(self.saved, [])
+
+    async def test_archive_aborts_when_blocked_row_moves_server_after_probe(self):
+        # T017 characterization: ownership is re-read after the SSH probe;
+        # a blocked row that moved to another server in the meantime is no
+        # longer the probed scope, so the commit must be refused (409).
+        self.data['servers'].append(dict(uid='node-b', name='b', host='192.0.2.2', protocols={}))
+
+        def probe(server, conn):
+            self.data['user_connections'][0]['server_id'] = 1
+            return None, True
+
+        with patch.object(panel, '_probe_blocking_peer', side_effect=probe):
+            result = await self.delete(archive_blocking=True)
+        self.assertEqual(self.status(result), 409)
+        payload = self.body(result)
+        self.assertEqual(payload['code'], 'traffic_finalization_required')
+        self.assertEqual(self.commits, [])
+        self.assertEqual(self.saved, [])
+
+    async def test_archive_preserves_parallel_writer_changes_made_during_probe(self):
+        # T017 characterization: the probe awaits SSH outside DATA_LOCK.
+        # Independent changes landing during it (user fields, a connection
+        # on the surviving server, a rename) must be present in the fresh
+        # reload the archive commit is built from, with indices remapped.
+        self.data['servers'].append(dict(uid='node-b', name='b', host='192.0.2.2', protocols={}))
+        self.data['user_connections'].append(dict(
+            id='kept', user_id='u', server_id=1, protocol='awg3',
+            client_id='kept-peer', last_bytes=0))
+
+        def probe(server, conn):
+            self.data['users'][0]['traffic_used'] = 999
+            self.data['servers'][1]['name'] = 'b-renamed'
+            self.data['user_connections'].append(dict(
+                id='writer', user_id='u', server_id=1, protocol='awg3',
+                client_id='writer-peer', last_bytes=0))
+            return 25, True
+
+        with patch.object(panel, '_probe_blocking_peer', side_effect=probe):
+            result = await self.delete(archive_blocking=True)
+        self.assertEqual(self.status(result), 200)
+        self.assertEqual(len(self.commits), 1)
+        after = self.commits[0]['after']
+        self.assertEqual([s['uid'] for s in after['servers']], ['node-b'])
+        self.assertEqual(after['servers'][0]['name'], 'b-renamed')
+        # Writer value 999 survives; the archived delta (25-10) applies on top.
+        self.assertEqual(after['users'][0]['traffic_used'], 999 + 15)
+        self.assertEqual(after['users'][0]['traffic_total'], 715)
+        self.assertEqual({c['id']: c['server_id'] for c in after['user_connections']},
+                         {'kept': 0, 'writer': 0})
+        self.assertEqual(after['accounting_recoveries'][0]['operation'],
+                         'archive_blocking_absent')
+
+    async def test_panel_only_delete_preserves_writer_after_outer_snapshot(self):
+        # T017 characterization: the pre-delete load is only a guard read.
+        # A writer holding DATA_LOCK lands changes after that snapshot (and
+        # a new row on the server being panel-removed); the panel-only
+        # reload+commit must preserve the writer and archive both rows on
+        # the removed server instead of overwriting with the old snapshot.
+        self.data['servers'].append(dict(uid='node-b', name='b', host='192.0.2.2', protocols={}))
+        self.data['user_connections'].append(dict(
+            id='kept', user_id='u', server_id=1, protocol='awg3',
+            client_id='kept-peer', last_bytes=0))
+        async with panel.DATA_LOCK:
+            task = asyncio.create_task(self.delete(panel_only=True))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            self.data['users'][0]['traffic_used'] = 321
+            self.data['servers'][1]['name'] = 'b-renamed'
+            self.data['user_connections'].append(dict(
+                id='late', user_id='u', server_id=0, protocol='awg3',
+                client_id='late-peer', last_bytes=0))
+            self.data['user_connections'].append(dict(
+                id='writer', user_id='u', server_id=1, protocol='awg3',
+                client_id='writer-peer', last_bytes=0))
+        result = await asyncio.wait_for(task, 5)
+        self.assertEqual(self.status(result), 200)
+        self.assertEqual(self.body(result)['archived'], 2)
+        self.assertEqual(len(self.commits), 1)
+        after = self.commits[0]['after']
+        self.assertEqual([s['uid'] for s in after['servers']], ['node-b'])
+        self.assertEqual(after['servers'][0]['name'], 'b-renamed')
+        self.assertEqual(after['users'][0]['traffic_used'], 321)
+        self.assertEqual({c['id']: c['server_id'] for c in after['user_connections']},
+                         {'kept': 0, 'writer': 0})
+        self.assertEqual(len(after['accounting_recoveries']), 2)
 
     async def test_non_admin_cannot_archive(self):
         self.patch('_check_admin', lambda request: False)
