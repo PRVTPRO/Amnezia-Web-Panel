@@ -405,6 +405,53 @@ class ConnectionsApiTests(ApiBase):
         self.assertGreater(len(self.ssh.producer_calls), before)
         self.assertEqual(payload['conn_monitor']['status'], 'ok')
 
+    def test_status_busy_after_counts_does_not_show_old_ok(self):
+        for fail_invalidate in (False, True):
+            with self.subTest(fail_invalidate=fail_invalidate):
+                reset_state()
+                self.ssh = fb.FakeSSH()
+                self.ssh.config = fb.CONFIG_V4
+                self.mgr = AWGManager(self.ssh)
+                self.mgr._get_server_config = mock.Mock(
+                    return_value=fb.CONFIG_V4)
+                self.mgr._wg_show = mock.Mock(return_value={})
+                self.mgr._parse_peers_from_config = mock.Mock(return_value={})
+                self.mgr._get_clients_table = mock.Mock(
+                    return_value=self.clients)
+                now = int(time.time())
+                self.ssh.files = {
+                    'counts': json.dumps({'10.8.1.17': 1}),
+                    'status': json.dumps({
+                        'version': 1, 'status': 'ok', 'error_code': None,
+                        'error_stage': None, 'attempted_at': now,
+                        'last_success_at': now, 'last_source': 'procfs',
+                        'families': ['ipv4', 'ipv6']}),
+                }
+                self.ssh.proc_out = fb.PROC_OK
+                self.ssh.show_out = fb.SHOW_LIVE
+                self.ssh.busy_mv['status'] = 'ssh_busy'
+                self.ssh.fail_invalidate_status = fail_invalidate
+                with mock.patch.object(awg_module.logger, 'warning') as warn:
+                    changed = self.mgr.collect_conn_stats('awg3')
+                self.assertFalse(changed)
+                self.assertEqual(json.loads(self.ssh.files['counts']),
+                                 {'10.8.1.17': 897})
+                if fail_invalidate:
+                    invalidation_logs = [
+                        c for c in warn.call_args_list
+                        if 'invalidat' in ' '.join(str(a) for a in c.args)]
+                    self.assertTrue(invalidation_logs, warn.call_args_list)
+                else:
+                    self.assertNotIn('status', self.ssh.files)
+                monitor, counts, _ = self.mgr._conn_monitor_state_for_api(
+                    'awg3', allow_refresh=True)
+                self.assertNotEqual(monitor['status'], 'ok')
+                self.assertIsNone(counts)
+                smonitor, scounts, _ = self.mgr._conn_monitor_state_for_api(
+                    'awg3', allow_refresh=False)
+                self.assertNotEqual(smonitor['status'], 'ok')
+                self.assertIsNone(scounts)
+
     def test_snapshot_write_ssh_busy_is_transient_and_preserves_state(self):
         for stage, mode in (('upload', 'ssh_busy'),
                             ('upload', 'ssh_backoff'),

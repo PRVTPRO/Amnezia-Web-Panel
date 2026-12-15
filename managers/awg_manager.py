@@ -107,6 +107,7 @@ class ConnCountResult:
     retry_pending: bool = False
     secondary_error_code: str = None
     secondary_error_stage: str = None
+    force_stale: bool = False
 
 
 @dataclass
@@ -6337,13 +6338,17 @@ done < "$BW"
             return False
 
     def _write_status_checked(self, protocol_type, result, previous_status):
-        """Write status; on failure invalidate the old one, never on busy."""
+        """Write status; on any failure invalidate the old persisted one."""
         try:
             self._save_conn_status(protocol_type, result, previous_status)
             return None
         except ConnMonitorError as exc:
-            if exc.code not in CONN_BUSY_CODES:
-                self._invalidate_conn_status(protocol_type)
+            if not self._invalidate_conn_status(protocol_type):
+                logger.warning(
+                    'conn monitor %s %s: status invalidation failed after '
+                    '%s/%s; forcing stale state',
+                    protocol_type, self._container_name(protocol_type),
+                    exc.code, exc.stage)
             return exc
 
     def _save_conn_counts(self, protocol_type, counts):
@@ -6507,10 +6512,7 @@ done < "$BW"
             result = self._refresh_conn_monitor_locked(protocol_type, snap, now)
             self._record_refresh_state(
                 protocol_type, attempted_at=now,
-                force_stale=(result.error_stage in ('status', 'status_cleanup')
-                             and result.error_code in (
-                                 'snapshot_write_failed',
-                                 'snapshot_cleanup_failed')))
+                force_stale=self._result_force_stale(result))
             self._log_conn_result(protocol_type, result)
             counts = (dict(result.counts or {})
                       if result.status == 'ok' else None)
@@ -6534,10 +6536,7 @@ done < "$BW"
             result = self._refresh_conn_monitor_locked(protocol_type, snap, now)
             self._record_refresh_state(
                 protocol_type, attempted_at=now,
-                force_stale=(result.error_stage in ('status', 'status_cleanup')
-                             and result.error_code in (
-                                 'snapshot_write_failed',
-                                 'snapshot_cleanup_failed')))
+                force_stale=self._result_force_stale(result))
             self._log_conn_result(protocol_type, result)
             return result.status in ('ok', 'partial')
         finally:
@@ -6558,10 +6557,18 @@ done < "$BW"
             status='busy', error_code=code, error_stage=stage,
             attempted_at=attempted, retry_pending=True)
 
+    @staticmethod
+    def _result_force_stale(result):
+        return bool(getattr(result, 'force_stale', False)) or (
+            result.error_stage in ('status', 'status_cleanup')
+            and result.error_code in (
+                'snapshot_write_failed', 'snapshot_cleanup_failed'))
+
     def _write_secondary_status(self, protocol_type, failed, previous_status):
         """Write failure status; log/attach a secondary status write error."""
         exc = self._write_status_checked(protocol_type, failed, previous_status)
         if exc is not None:
+            failed.force_stale = True
             failed.secondary_error_code = exc.code
             failed.secondary_error_stage = exc.stage
             logger.warning(
@@ -6583,9 +6590,13 @@ done < "$BW"
                 protocol_type, result, previous_status)
             if exc:
                 if exc.code in CONN_BUSY_CODES:
-                    return self._busy_result(
+                    busy = self._busy_result(
                         protocol_type, exc.code, attempted, exc.stage)
-                return self._write_failure_result(exc, attempted)
+                    busy.force_stale = True
+                    return busy
+                failed = self._write_failure_result(exc, attempted)
+                failed.force_stale = True
+                return failed
             return result
         if result.status == 'partial':
             try:
@@ -6605,9 +6616,13 @@ done < "$BW"
                 protocol_type, result, previous_status)
             if exc:
                 if exc.code in CONN_BUSY_CODES:
-                    return self._busy_result(
+                    busy = self._busy_result(
                         protocol_type, exc.code, attempted, exc.stage)
-                return self._write_failure_result(exc, attempted)
+                    busy.force_stale = True
+                    return busy
+                failed = self._write_failure_result(exc, attempted)
+                failed.force_stale = True
+                return failed
             return result
         try:
             self._save_conn_counts(protocol_type, result.counts or {})
@@ -6643,9 +6658,13 @@ done < "$BW"
             protocol_type, result, previous_status)
         if exc:
             if exc.code in CONN_BUSY_CODES:
-                return self._busy_result(
+                busy = self._busy_result(
                     protocol_type, exc.code, attempted, exc.stage)
-            return self._write_failure_result(exc, attempted)
+                busy.force_stale = True
+                return busy
+            failed = self._write_failure_result(exc, attempted)
+            failed.force_stale = True
+            return failed
         return result
 
     def _load_conn_warnings(self, protocol_type):
