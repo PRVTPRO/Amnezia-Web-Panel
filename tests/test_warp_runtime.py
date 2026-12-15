@@ -8,6 +8,7 @@ state transitions without touching a real server.
 import asyncio
 import concurrent.futures
 import copy
+import hashlib
 import json
 import os
 import shutil
@@ -17,6 +18,7 @@ import unittest
 from unittest import mock
 
 import warp_service as ws
+import warp_runtime as warp_module
 from warp_runtime import WarpRuntime
 
 
@@ -73,15 +75,27 @@ class FakeSSH:
             return self.machine + '\n', '', 0
         if 'curl -fsSL' in command:
             return '', '', self.download_code
+        if 'test -s' in command:
+            complete = self.account_present and self.conf_present
+            return '', '', 0 if complete else 1
         if 'test -f' in command:
             if 'account.toml' in command:
                 return '', '', 0 if self.account_present else 1
             if 'warp0.conf' in command:
                 return '', '', 0 if self.conf_present else 1
         if 'wgcf register' in command:
+            if self.register_code == 0:
+                # A real registration leaves account.toml behind; the fake
+                # must too, or the cascade cannot read the new identity.
+                self.account_present = True
             return '', '', self.register_code
         if 'wgcf generate' in command:
+            if self.generate_code == 0:
+                self.conf_present = True
             return '', '', self.generate_code
+        if 'cat ' in command and 'account.toml' in command:
+            return ('account = "body"\n' if self.account_present else '',
+                    '', 0 if self.account_present else 1)
         if 'cat ' in command and 'warp0.conf' in command:
             return self.profile, '', 0
         if 'sha256sum' in command:
@@ -91,6 +105,10 @@ class FakeSSH:
 
     def run_sudo_script(self, script, timeout=120):
         self.scripts.append(script)
+        if 'account.toml' in script:
+            self.account_present = True
+        if 'warp0.conf' in script:
+            self.conf_present = True
         return '', '', 0
 
     def docker_container_state(self, name):
@@ -174,6 +192,14 @@ class WarpRuntimeHarness(unittest.TestCase):
             state_store=self.state_store,
             job_end=lambda uid, job_id: self.jobs.append((uid, job_id)),
         )
+        # The cascade requires a live handshake proof for every path. The fake
+        # SSH cannot complete one, so the probe is stubbed to a timestamp;
+        # tests that exercise a failed proof override it themselves.
+        proof = mock.patch.object(
+            warp_module.WarpRuntime, '_profile_proof',
+            lambda self, manager, protocol, timeout=None: ws.now_ts())
+        proof.start()
+        self.addCleanup(proof.stop)
 
     def _load_data(self):
         return copy.deepcopy(self.data)
@@ -308,8 +334,9 @@ class WarpRuntimeHarness(unittest.TestCase):
         first.join(5)
         second.join(5)
         self.assertEqual(len(calls), 1)
-        self.assertEqual(sorted(results),
-                         ['ok', 'srv_warp_quota_exhausted'])
+        # The loser of the reservation race reuses the account the winner has
+        # just created instead of registering a second one.
+        self.assertEqual(sorted(results), ['ok', 'ok'])
         self.assertEqual(len(self.registrations()), 3)
 
     def test_a_newer_state_file_blocks_jobs_before_ssh(self):
@@ -531,27 +558,24 @@ class WarpRuntimeHarness(unittest.TestCase):
             rec['warp_link'] = {'active': True}
 
         self.state_store.mutate(seed_sibling)
-        self.ssh.conf_present = False
         sources = []
 
         def source(self, manager, protocol, reuse=True, uid=None,
-                   source_name='import_source'):
+                   source_name='import_source', allow_register=False,
+                   timeout=60, deadline=None):
             sources.append(protocol)
-            return 'account body', 'profile body'
-
-        def write(self, manager, protocol, account, profile):
-            return 'copied-hash'
+            return 'account body', SAMPLE_PROFILE
 
         async def up(self, manager, protocol, attempts=5, delay=2.0):
             return {'up': True, 'facts': {}, 'detail': ''}
 
-        with mock.patch.object(type(self.runtime), '_warp_dataplane',
-                               lambda self, manager, protocol:
+        with mock.patch.object(type(self.runtime), '_conf_present',
+                               lambda self, manager, proto: proto == 'awg'), \
+             mock.patch.object(type(self.runtime), '_warp_dataplane',
+                               lambda self, manager, protocol, timeout=60, deadline=None:
                                {'up': True, 'facts': {}, 'detail': ''}), \
              mock.patch.object(type(self.runtime), '_wait_warp_dataplane', up), \
-             mock.patch.object(type(self.runtime), '_source_profile', source), \
-             mock.patch.object(type(self.runtime), '_write_imported_profile',
-                               write):
+             mock.patch.object(type(self.runtime), '_source_profile', source):
             run_coro(self.runtime.link(0, 'srv-1', 'awg2',
                                        job_id='job-link-copy'))
 
@@ -560,38 +584,53 @@ class WarpRuntimeHarness(unittest.TestCase):
         self.assertEqual(sources, ['awg'])
         rec = self.record('awg2')
         self.assertTrue(rec['warp']['registered'])
-        self.assertEqual(rec['warp']['conf_hash'], 'copied-hash')
-        self.assertEqual(rec['warp']['imported_from_protocol'], 'awg')
+        expected = hashlib.sha256(
+            (ws.sanitize_warp_profile(SAMPLE_PROFILE).rstrip('\n') + '\n')
+            .encode()).hexdigest()
+        self.assertEqual(rec['warp']['conf_hash'], expected)
+        self.assertEqual(rec['warp']['profile_origin']['kind'], 'sibling')
+        self.assertEqual(rec['warp']['profile_origin']['source_protocol'],
+                         'awg')
         self.assertIsNotNone(ws.warp_link(rec))
         self.assertTrue(self.manager.uploads[-1]['warp_ctx']['active'])
 
-    def test_link_registers_when_sibling_dataplane_is_down(self):
+    def test_link_copies_an_inactive_sibling_after_proving_it(self):
+        # An inactive pair is a valid donor (host install relies on it), but it
+        # is only trusted after the handshake probe on the target.
         def seed_sibling(state):
             rec = ws.proto_record(state, 'srv-1', 'awg')
             rec['warp']['registered'] = True
-            rec['warp_link'] = {'active': True}
 
         self.state_store.mutate(seed_sibling)
-        self.ssh.conf_present = False
+
+        def bundle(self, manager, protocol, uid=''):
+            if protocol == 'awg':
+                return {'account': 'account body', 'profile': SAMPLE_PROFILE,
+                        'client_id': '', 'conf_hash': 'sibling-hash',
+                        'source_uid': '', 'source_protocol': 'awg',
+                        'kind': ''}
+            return None
 
         async def up(self, manager, protocol, attempts=5, delay=2.0):
             return {'up': True, 'facts': {}, 'detail': ''}
 
-        with mock.patch.object(type(self.runtime), '_warp_dataplane',
-                               lambda self, manager, protocol:
+        with mock.patch.object(type(self.runtime), '_conf_present',
+                               lambda self, manager, proto: False), \
+             mock.patch.object(type(self.runtime), '_read_identity_bundle',
+                               bundle), \
+             mock.patch.object(type(self.runtime), '_warp_dataplane',
+                               lambda self, manager, protocol, timeout=60, deadline=None:
                                {'up': False, 'facts': {}, 'detail': ''}), \
              mock.patch.object(type(self.runtime), '_wait_warp_dataplane', up):
             run_coro(self.runtime.link(0, 'srv-1', 'awg2',
                                        job_id='job-link-register'))
 
-        self.assertIn('wgcf register --accept-tos',
-                      '\n'.join(self.ssh.commands))
+        self.assertNotIn('wgcf register --accept-tos',
+                         '\n'.join(self.ssh.commands))
         rec = self.record('awg2')
         self.assertTrue(rec['warp']['registered'])
-        self.assertNotIn('imported_from_protocol', rec['warp'])
-        registers = self.registrations()
-        self.assertEqual(len(registers), 1)
-        self.assertEqual(registers[0]['source'], 'link')
+        self.assertEqual(rec['warp']['profile_origin']['kind'], 'sibling')
+        self.assertEqual(self.registrations(), [])
 
     def test_link_skips_sibling_without_a_complete_profile(self):
         def seed_sibling(state):
@@ -601,30 +640,31 @@ class WarpRuntimeHarness(unittest.TestCase):
 
         self.state_store.mutate(seed_sibling)
         self.ssh.conf_present = False
-        sourced = []
+        original_bundle = warp_module.WarpRuntime._read_identity_bundle
 
         async def up(self, manager, protocol, attempts=5, delay=2.0):
             return {'up': True, 'facts': {}, 'detail': ''}
 
-        def source(self, manager, protocol, reuse=True, uid=None,
-                   source_name='import_source'):
-            sourced.append(protocol)
-            return 'account', 'profile'
+        def bundle(self, manager, protocol, uid=''):
+            # The sibling has a broken pair; the target's own (just written)
+            # identity is read normally.
+            if protocol == 'awg':
+                return None
+            return original_bundle(self, manager, protocol, uid)
 
         with mock.patch.object(type(self.runtime), '_warp_dataplane',
-                               lambda self, manager, protocol:
+                               lambda self, manager, protocol, timeout=60, deadline=None:
                                {'up': True, 'facts': {}, 'detail': ''}), \
-             mock.patch.object(type(self.runtime), '_has_profile',
-                               lambda self, manager, protocol: False), \
-             mock.patch.object(type(self.runtime), '_wait_warp_dataplane', up), \
-             mock.patch.object(type(self.runtime), '_source_profile', source):
+             mock.patch.object(type(self.runtime), '_read_identity_bundle',
+                               bundle), \
+             mock.patch.object(type(self.runtime), '_wait_warp_dataplane', up):
             run_coro(self.runtime.link(0, 'srv-1', 'awg2',
                                        job_id='job-link-no-source'))
 
-        self.assertEqual(sourced, [])
         self.assertIn('wgcf register --accept-tos',
                       '\n'.join(self.ssh.commands))
         self.assertTrue(self.record('awg2')['warp']['registered'])
+        self.assertEqual(self.registrations()[0]['source'], 'link')
 
     def test_repair_records_a_real_registration(self):
         self.seed_state(registered=True, link={'active': True})

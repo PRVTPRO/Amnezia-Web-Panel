@@ -92,6 +92,20 @@ class WarpImportApiTests(unittest.TestCase):
 
     # ----- guards ----------------------------------------------------------
 
+    def test_active_source_is_reported_as_an_operation_error(self):
+        self.write_data()
+
+        async def refuse(*args, **kwargs):
+            raise panel.SrvWarpError('srv_warp_source_in_use', 409)
+        with mock.patch.object(panel.warp_runtime, 'import_profile', refuse):
+            response = self.post({'server_uid': 'target-uid',
+                                  'source_server_uid': 'source-uid',
+                                  'accept_tos': True})
+            self.assertEqual(response.status_code, 200, response.text)
+            op = self.wait_op(response.json()['operation_id'])
+        self.assertEqual(op['state'], 'error')
+        self.assertEqual(op['error']['code'], 'srv_warp_source_in_use')
+
     def test_import_from_self_is_rejected(self):
         response = self.post({'server_uid': 'target-uid',
                               'source_server_uid': 'target-uid',
@@ -254,6 +268,50 @@ class WarpImportSecretsTests(unittest.TestCase):
         self.assertTrue(any('chmod 600' in s or 'chmod 700' in s
                             for s in manager.ssh.scripts + manager.ssh.commands))
 
+    def test_root_write_stages_the_script_instead_of_the_command_line(self):
+        runtime = panel.warp_runtime
+
+        class FakeSSH:
+            def __init__(self):
+                self.commands = []
+                self.uploads = []
+
+            def _make_private_temp_dir(self):
+                return '/tmp/amnezia-private.ABCDEFGHIJ'
+
+            def upload_file(self, content, remote_path):
+                self.uploads.append((content, remote_path))
+                return True
+
+            def run_sudo_command(self, command, timeout=60):
+                self.commands.append(command)
+                return '', '', 0
+
+            def run_command(self, command, timeout=60):
+                self.commands.append(command)
+                return '', '', 0
+
+        class FakeManager:
+            ssh = FakeSSH()
+
+            def _container_name(self, protocol):
+                return 'amnezia-awg3'
+
+        profile = ("[Interface]\nPrivateKey = ROOT-PRIVATE-KEY\n"
+                   "Address = 172.16.0.2\n[Peer]\nPublicKey = PUB\n"
+                   "Endpoint = engage.cloudflareclient.com:2408\n")
+        manager = FakeManager()
+        runtime._write_warp_profile(manager, 'awg3', profile)
+
+        joined = '\n'.join(manager.ssh.commands)
+        self.assertNotIn('ROOT-PRIVATE-KEY', joined)
+        self.assertTrue(any('ROOT-PRIVATE-KEY' in content
+                            for content, _path in manager.ssh.uploads))
+        self.assertTrue(any(path.endswith('/script.sh')
+                            for _content, path in manager.ssh.uploads))
+        self.assertTrue(any('bash ' in command and 'script.sh' in command
+                            for command in manager.ssh.commands))
+
 
 class WarpSourceProbeTests(unittest.TestCase):
     """Which servers can donate a profile, and why the others cannot."""
@@ -277,10 +335,24 @@ class WarpSourceProbeTests(unittest.TestCase):
     def install(self, *, running=True, profile=False, api=True):
         """Point the runtime at one fake host with the given capability."""
 
+        profile_body = (
+            "[Interface]\nPrivateKey = a==\nAddress = 172.16.0.2/32\n"
+            "DNS = 1.1.1.1\nMTU = 1280\n\n[Peer]\nPublicKey = b==\n"
+            "AllowedIPs = 0.0.0.0/0, ::/0\n"
+            "Endpoint = engage.cloudflareclient.com:2408\n")
+
         class FakeSSH:
             def run_sudo_command(self, command, timeout=60):
-                if 'test -s' in command:
+                if 'test -s' in command or 'test -f' in command:
                     return '', '', 0 if profile else 1
+                if 'cat ' in command and 'account.toml' in command:
+                    return ('account = "body"\n' if profile else '',
+                            '', 0 if profile else 1)
+                if 'cat ' in command and 'warp0.conf' in command:
+                    return (profile_body if profile else ''), '', 0
+                if 'WARP_IF=' in command:
+                    return ('WARP_IF=down\nWARP_ROUTE=missing\n'
+                            'WARP_RULE=missing\nWARP_MARKER=missing\n'), '', 0
                 if 'api.cloudflareclient.com' in command:
                     if api is None:
                         return '', 'curl: not found', 127
@@ -441,18 +513,24 @@ class WarpImportHandshakeCleanupTests(unittest.TestCase):
             server_record('source-uid', 'Open', {'awg3': {}}),
         ]}
         manager = mock.MagicMock()
-        remove = mock.MagicMock()
+        restore = mock.MagicMock(return_value=True)
+        snapshot = {'account.toml': 'OLD-ACC', 'warp0.conf': 'OLD-PROFILE',
+                    'client_id': ''}
         patches = (
             ('load_data', lambda: data),
             ('get_ssh', lambda server: object()),
             ('awg_manager_factory', lambda ssh: manager),
             ('_container_running', lambda m, p: True),
             ('_source_profile',
-             lambda m, p, reuse=True, uid=None, source='import_source':
-             ('ACC', 'PROFILE')),
-            ('_write_imported_profile', lambda m, p, a, pf: 'deadbeef'),
-            ('_handshake_probe', lambda m, p: None),
-            ('_remove_imported_profile', remove),
+             lambda m, p, reuse=True, uid=None, source='import_source',
+             allow_register=False,
+             timeout=60, deadline=None: ('ACC', 'PROFILE')),
+            ('_write_imported_profile', lambda m, p, a, pf, client='': 'deadbeef'),
+            ('_profile_proof', lambda m, p: None),
+            ('_donor_live_state', lambda uid, p, m: 'inactive'),
+            ('_read_warp_file', lambda m, p, name: snapshot.get(name, '')),
+            ('_snapshot_target', lambda m, p: dict(snapshot)),
+            ('_restore_target', restore),
             ('job_end', mock.MagicMock()),
         )
         for name, replacement in patches:
@@ -465,7 +543,8 @@ class WarpImportHandshakeCleanupTests(unittest.TestCase):
                 0, 'target-uid', 'source-uid', protocol='awg3'))
 
         self.assertEqual(ctx.exception.code, 'srv_warp_handshake_failed')
-        remove.assert_called_once_with(manager, 'awg3')
+        # The old identity is put back byte for byte instead of being deleted.
+        restore.assert_called_once_with(manager, 'awg3', snapshot)
         server_state = (store.load().get('servers') or {}).get('target-uid') or {}
         rec = (server_state.get('protocols') or {}).get('awg3') or {}
         self.assertFalse((rec.get('warp') or {}).get('registered', False))
@@ -473,7 +552,7 @@ class WarpImportHandshakeCleanupTests(unittest.TestCase):
 
 
 class WarpImportAccountingTests(unittest.TestCase):
-    """One import entry, in the store; ``installed`` stays in data.json."""
+    """A plain copy spends no registration quota on the target."""
 
     def _runtime_with_store(self):
         runtime = panel.warp_runtime
@@ -491,7 +570,11 @@ class WarpImportAccountingTests(unittest.TestCase):
             'get_ssh': lambda server: object(),
             'awg_manager_factory': lambda ssh: mock.MagicMock(),
             '_container_running': lambda m, p: True,
-            '_write_imported_profile': lambda m, p, a, pf: 'deadbeef',
+            '_write_imported_profile': lambda m, p, a, pf, client='': 'deadbeef',
+            '_snapshot_target': lambda m, p: {
+                'account.toml': None, 'warp0.conf': None, 'client_id': None},
+            '_donor_live_state': lambda uid, p, m: 'inactive',
+            '_read_warp_file': lambda m, p, name: '',
             'job_end': mock.MagicMock(),
         }
         base.update(replacements)
@@ -500,7 +583,7 @@ class WarpImportAccountingTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_successful_import_records_one_entry_and_keeps_installed(self):
+    def test_successful_import_records_no_quota_and_keeps_installed(self):
         runtime, store = self._runtime_with_store()
         data = {'servers': [
             server_record('target-uid', 'Blocked', {'awg3': {}}),
@@ -509,21 +592,26 @@ class WarpImportAccountingTests(unittest.TestCase):
         self._patch(
             runtime, data,
             _source_profile=lambda m, p, reuse=True, uid=None,
-            source='import_source': ('ACC', 'PROFILE'),
-            _handshake_probe=lambda m, p: 12345,
+            source='import_source', allow_register=False,
+             timeout=60, deadline=None: ('ACC', 'PROFILE'),
+            _profile_proof=lambda m, p: 12345,
         )
         asyncio.run(runtime.import_profile(
             0, 'target-uid', 'source-uid', protocol='awg3'))
 
         registers = (store.load()['servers']['target-uid']
                      .get('registers_ts') or [])
-        self.assertEqual(len(registers), 1)
-        self.assertEqual(registers[0]['source'], 'import')
-        self.assertEqual(registers[0]['protocol'], 'awg3')
-        self.assertEqual(registers[0]['source_uid'], 'source-uid')
+        # A copy creates no Cloudflare account: only a real registration is
+        # charged, and it stays on the server that ran wgcf.
+        self.assertEqual(registers, [])
         warp = data['servers'][0]['warp']
         self.assertTrue(warp['installed'])
         self.assertNotIn('registers_ts', warp)
+        rec = (store.load()['servers']['target-uid']['protocols']['awg3'])
+        self.assertTrue(rec['warp']['registered'])
+        self.assertEqual(rec['warp']['profile_origin']['kind'], 'import')
+        self.assertEqual(rec['warp']['profile_origin']['source_uid'],
+                         'source-uid')
 
     def test_source_quota_is_not_disguised_as_a_register_failure(self):
         runtime, _store = self._runtime_with_store()
@@ -532,7 +620,8 @@ class WarpImportAccountingTests(unittest.TestCase):
             server_record('source-uid', 'Open', {'awg3': {}}),
         ]}
 
-        def quota(m, p, reuse=True, uid=None, source='import_source'):
+        def quota(m, p, reuse=True, uid=None, source='import_source',
+                  allow_register=False):
             raise panel.SrvWarpError('srv_warp_quota_exhausted', 409)
 
         self._patch(runtime, data, _source_profile=quota)
@@ -540,6 +629,128 @@ class WarpImportAccountingTests(unittest.TestCase):
             asyncio.run(runtime.import_profile(
                 0, 'target-uid', 'source-uid', protocol='awg3'))
         self.assertEqual(ctx.exception.code, 'srv_warp_quota_exhausted')
+
+
+class WarpImportActiveTargetTests(unittest.TestCase):
+    """A manual import must not rewrite the identity of a linked target."""
+
+    def test_import_of_a_linked_target_is_refused_before_any_write(self):
+        runtime = panel.warp_runtime
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        store = WarpStateStore(os.path.join(tmp, 'warp_state.json'))
+        old_store = runtime.state_store
+        runtime.state_store = store
+        self.addCleanup(setattr, runtime, 'state_store', old_store)
+
+        def seed(state):
+            record = panel.proto_record(state, 'target-uid', 'awg3')
+            record['warp_link'] = {'active': True}
+        store.mutate(seed)
+
+        data = {'servers': [
+            server_record('target-uid', 'Blocked', {'awg3': {}}),
+            server_record('source-uid', 'Open', {'awg3': {}}),
+        ]}
+        write = mock.MagicMock(return_value='deadbeef')
+        patches = (
+            ('load_data', lambda: data),
+            ('get_ssh', lambda server: object()),
+            ('awg_manager_factory', lambda ssh: mock.MagicMock()),
+            ('_container_running', lambda m, p: True),
+            ('_donor_live_state', lambda uid, p, m: 'inactive'),
+            ('_source_profile',
+             lambda m, p, reuse=True, uid=None, source='import_source',
+             allow_register=False,
+             timeout=60, deadline=None: ('ACC', 'PROFILE')),
+            ('_read_warp_file', lambda m, p, name: ''),
+            ('_write_imported_profile', write),
+            ('job_end', mock.MagicMock()),
+        )
+        for name, replacement in patches:
+            patcher = mock.patch.object(runtime, name, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        with self.assertRaises(panel.SrvWarpError) as ctx:
+            asyncio.run(runtime.import_profile(
+                0, 'target-uid', 'source-uid', protocol='awg3'))
+        self.assertEqual(ctx.exception.code,
+                         'srv_warp_registered_unlink_first')
+        write.assert_not_called()
+
+
+class WarpImportIdentityGuardTests(unittest.TestCase):
+    """The manual import follows the same one-identity rule as the cascade."""
+
+    def setUp(self):
+        self.runtime = panel.warp_runtime
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.store = WarpStateStore(os.path.join(self.tmp, 'warp_state.json'))
+        self.old_store = self.runtime.state_store
+        self.runtime.state_store = self.store
+        self.addCleanup(setattr, self.runtime, 'state_store', self.old_store)
+        self.data = {'servers': [
+            server_record('target-uid', 'Blocked', {'awg3': {}}),
+            server_record('source-uid', 'Open', {'awg3': {}}),
+        ]}
+        self.write = mock.MagicMock(return_value='deadbeef')
+        patches = (
+            ('load_data', lambda: self.data),
+            ('get_ssh', lambda server: object()),
+            ('awg_manager_factory', lambda ssh: mock.MagicMock()),
+            ('_container_running', lambda m, p: True),
+            ('_source_profile',
+             lambda m, p, reuse=True, uid=None, source='import_source',
+             allow_register=False, timeout=60, deadline=None: ('ACC',
+                                                              'PROFILE')),
+            ('_read_warp_file', lambda m, p, name, timeout=60: ''),
+            ('_snapshot_target', lambda m, p: {
+                'account.toml': None, 'warp0.conf': None, 'client_id': None}),
+            ('_write_imported_profile', self.write),
+            ('_profile_proof', lambda m, p: 1),
+            ('job_end', mock.MagicMock()),
+        )
+        for name, replacement in patches:
+            patcher = mock.patch.object(self.runtime, name, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def digest(self):
+        return self.runtime._identity_hash('PROFILE')
+
+    def test_active_identity_on_a_third_server_refuses_the_import(self):
+        def seed(state):
+            record = panel.proto_record(state, 'other-uid', 'awg3')
+            record['warp']['conf_hash'] = self.digest()
+            record['warp_link'] = {'active': True}
+        self.store.mutate(seed)
+        patcher = mock.patch.object(
+            self.runtime, '_donor_live_state',
+            lambda uid, p, m, timeout=60, deadline=None: 'inactive')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with self.assertRaises(panel.SrvWarpError) as ctx:
+            asyncio.run(self.runtime.import_profile(
+                0, 'target-uid', 'source-uid', protocol='awg3'))
+        self.assertEqual(ctx.exception.code, 'srv_warp_identity_in_use')
+        self.write.assert_not_called()
+
+    def test_donor_linked_between_the_checks_refuses_the_import(self):
+        calls = {'n': 0}
+
+        def live(uid, p, m, timeout=60, deadline=None):
+            calls['n'] += 1
+            return 'inactive' if calls['n'] == 1 else 'active'
+        patcher = mock.patch.object(self.runtime, '_donor_live_state', live)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with self.assertRaises(panel.SrvWarpError) as ctx:
+            asyncio.run(self.runtime.import_profile(
+                0, 'target-uid', 'source-uid', protocol='awg3'))
+        self.assertEqual(ctx.exception.code, 'srv_warp_source_in_use')
+        self.write.assert_not_called()
 
 
 if __name__ == '__main__':

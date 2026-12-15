@@ -125,6 +125,18 @@ SRV_WARP_KEYS = {
     'srv_warp_err_source_register',
     'srv_warp_err_handshake',
     'srv_warp_err_quota',
+    # Cascade acquisition: a stage line per chosen path, a skip line, two
+    # source statuses and three stable failure codes.
+    'srv_warp_stage_reuse',
+    'srv_warp_stage_sibling',
+    'srv_warp_stage_remote',
+    'srv_warp_stage_gateway',
+    'srv_warp_stage_skip',
+    'srv_warp_err_source_in_use',
+    'srv_warp_err_identity_in_use',
+    'srv_warp_err_cascade_exhausted',
+    'srv_warp_source_status_in_use',
+    'srv_warp_source_status_quota_exhausted',
 }
 
 WARP_STAGE_KEYS = {
@@ -136,6 +148,11 @@ WARP_STAGE_KEYS = {
     'srv_warp_stage_done',
     'srv_warp_stage_source',
     'srv_warp_stage_handshake',
+    'srv_warp_stage_reuse',
+    'srv_warp_stage_sibling',
+    'srv_warp_stage_remote',
+    'srv_warp_stage_gateway',
+    'srv_warp_stage_skip',
 }
 
 INLINE_SCRIPT_RE = re.compile(r'<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>', re.S)

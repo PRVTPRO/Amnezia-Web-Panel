@@ -474,6 +474,18 @@ SRV_WARP_NO_AWG_KEYS = {
 # VPN-карточка на странице сервера подписывает ключ инстанса полем «Контейнер».
 SRV_CARD_CONTAINER_KEYS = {'container'}
 
+# Cascade acquisition of a WARP profile (existing -> sibling -> remote ->
+# local -> gateway): stage headings, two source statuses and three stable
+# failure codes.
+SRV_WARP_CASCADE_KEYS = {
+    'srv_warp_stage_reuse', 'srv_warp_stage_sibling',
+    'srv_warp_stage_remote', 'srv_warp_stage_gateway', 'srv_warp_stage_skip',
+    'srv_warp_err_source_in_use', 'srv_warp_err_identity_in_use',
+    'srv_warp_err_cascade_exhausted', 'srv_warp_source_status_in_use',
+    'srv_warp_source_status_quota_exhausted',
+}
+
+
 # WARP profile import from another panel server (hosts whose provider filters
 # TLS by SNI, so api.cloudflareclient.com is unreachable while the tunnel works).
 SRV_WARP_IMPORT_KEYS = {
@@ -818,7 +830,8 @@ class TestC6Translations(unittest.TestCase):
                                     - IPV4_POLICY_KEYS - SRV_CARD_CONTAINER_KEYS
                                     - SELF_SERVICE_DELETE_KEYS - PROXY_KEYS
                                     - SRV_WARP_INSTANCE_KEYS - LAZY_EDITOR_KEYS
-                                    - XRAY_WARP_EGRESS_KEYS - CONFIG_NAME_KEYS))
+                                    - XRAY_WARP_EGRESS_KEYS - CONFIG_NAME_KEYS
+                                    - SRV_WARP_CASCADE_KEYS))
         self.assertEqual(hashlib.sha256(previous.encode('utf-8')).hexdigest(),
                          PRE_PANEL_ACCESS_KEYS_SHA256,
                          'Existing catalogue changed outside the declared additions')
@@ -836,7 +849,8 @@ class TestC6Translations(unittest.TestCase):
                         | LAZY_EDITOR_KEYS | SRV_CARD_CONTAINER_KEYS
                         | SRV_WARP_INSTANCE_KEYS | SRV_CARD_CONTAINER_KEYS
                         | SELF_SERVICE_DELETE_KEYS | PROXY_KEYS | LAZY_EDITOR_KEYS
-                        | XRAY_WARP_EGRESS_KEYS | CONFIG_NAME_KEYS):
+                        | XRAY_WARP_EGRESS_KEYS | CONFIG_NAME_KEYS
+                        | SRV_WARP_CASCADE_KEYS):
                 self.assertIn(key, data)
                 self.assertTrue(str(data[key]).strip(), "%s empty in %s" % (key, locale))
 
