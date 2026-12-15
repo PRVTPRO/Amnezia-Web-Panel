@@ -527,6 +527,73 @@ class ConcurrencyTests(ApiBase):
         self.assertTrue(lock.acquire(timeout=0))
         lock.release()
 
+    def test_background_and_api_refresh_are_serialized_writes(self):
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        self.ssh.proc_out = fb.PROC_OK
+        self.ssh.show_out = fb.SHOW_LIVE
+        original = self.mgr._refresh_conn_monitor_locked
+        active = [0]
+        max_active = [0]
+        guard = threading.Lock()
+
+        def slow(protocol_type, snapshot, now):
+            with guard:
+                active[0] += 1
+                max_active[0] = max(max_active[0], active[0])
+            time.sleep(0.15)
+            try:
+                return original(protocol_type, snapshot, now)
+            finally:
+                with guard:
+                    active[0] -= 1
+
+        self.mgr._refresh_conn_monitor_locked = slow
+        barrier = threading.Barrier(2)
+        results = {}
+
+        def api_worker():
+            barrier.wait(2)
+            results['api'] = self.mgr._conn_monitor_state_for_api(
+                'awg3', allow_refresh=True)[0]['status']
+
+        def bg_worker():
+            barrier.wait(2)
+            results['bg'] = self.mgr.collect_conn_stats('awg3')
+
+        t1 = threading.Thread(target=api_worker, daemon=True)
+        t2 = threading.Thread(target=bg_worker, daemon=True)
+        t1.start(); t2.start()
+        t1.join(5); t2.join(5)
+        self.assertEqual(max_active[0], 1)
+        self.assertEqual(results.get('api'), 'ok')
+        self.assertIn('bg', results)
+        self.assertIn('status', self.ssh.files)
+
+    def test_background_collector_respects_busy_lock_without_writes(self):
+        lock = awg_module._conn_monitor_lock(
+            self.ssh.host, 'amnezia-awg3')
+        entered = threading.Event()
+        release = threading.Event()
+
+        def holder():
+            with lock:
+                entered.set()
+                release.wait(5)
+
+        thread = threading.Thread(target=holder, daemon=True)
+        thread.start()
+        self.assertTrue(entered.wait(2))
+        original_wait = awg_module.CONN_LOCK_WAIT_SECONDS
+        awg_module.CONN_LOCK_WAIT_SECONDS = 0.05
+        try:
+            self.assertFalse(self.mgr.collect_conn_stats('awg3'))
+        finally:
+            awg_module.CONN_LOCK_WAIT_SECONDS = original_wait
+            release.set()
+            thread.join(2)
+        self.assertEqual(self.ssh.files, {})
+
     def test_api_and_background_writers_are_serialized_per_container(self):
         lock = awg_module._conn_monitor_lock('203.0.113.5', 'amnezia-awg3')
         entered = threading.Event()
