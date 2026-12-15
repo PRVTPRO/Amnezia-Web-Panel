@@ -231,12 +231,42 @@ class ConnectionsApiTests(ApiBase):
             'version': 1, 'status': 'ok', 'error_code': None,
             'error_stage': None, 'attempted_at': now,
             'last_success_at': now, 'last_source': 'procfs',
-            'families': ['ipv4']})
+            'families': ['ipv4', 'ipv6']})
         with TestClient(panel.app) as client:
             self.login(client)
             payload = self.get_connections(client).json()
         self.assertEqual(payload['conn_monitor']['status'], 'ok')
         self.assertEqual(self.ssh.producer_calls, [])
+
+    def test_ipv4_only_snapshot_on_dual_stack_is_partial(self):
+        self.put_fresh_ok_status()
+        self.ssh.files['counts'] = json.dumps({'10.8.1.17': 5})
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': int(time.time()),
+            'last_success_at': int(time.time()), 'last_source': 'conntrack',
+            'families': ['ipv4']})
+        snap = self.mgr._load_conn_snapshot('awg3')
+        self.assertEqual(snap.status['status'], 'partial')
+        self.assertEqual(snap.status['error_code'], 'ipv6_unavailable')
+        self.assertEqual(snap.status['error_stage'], 'V6')
+        self.assertEqual(snap.data, {'10.8.1.17': 5})
+        self.assertFalse(snap.stale)
+        # Admin fresh snapshot: partial, connCount null, no live refresh.
+        with TestClient(panel.app) as client:
+            self.login(client)
+            payload = self.get_connections(client).json()
+        self.assertEqual(payload['conn_monitor']['status'], 'partial')
+        self.assertEqual(payload['conn_monitor']['error_code'],
+                         'ipv6_unavailable')
+        self.assertIsNone(payload['clients'][0]['userData']['connCount'])
+        self.assertEqual(self.ssh.producer_calls, [])
+        # Support read-only gets the same partial status.
+        with TestClient(panel.app) as client:
+            self.login(client, 'support', 'support')
+            payload = self.get_connections(client).json()
+        self.assertEqual(payload['conn_monitor']['status'], 'partial')
+        self.assertIsNone(payload['clients'][0]['userData']['connCount'])
 
     def test_legacy_snapshot_refreshes_once_not_every_poll(self):
         self.ssh.files['counts'] = json.dumps({'10.8.1.17': 1})

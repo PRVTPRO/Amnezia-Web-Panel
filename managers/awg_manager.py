@@ -6118,6 +6118,14 @@ done < "$BW"
             return None
         return data
 
+    def _snapshot_dual_stack(self, protocol_type):
+        """Actual tunnel dual-stack flag, or None when config is unreadable."""
+        try:
+            _net4, net6 = self._peer_networks_strict(protocol_type)
+            return net6 is not None
+        except Exception:
+            return None
+
     def _load_conn_snapshot(self, protocol_type):
         """Tri-state loader: present/valid/data/stale/reason + status/warnings."""
         sections, codes = self._read_conn_snapshots(protocol_type)
@@ -6172,6 +6180,16 @@ done < "$BW"
             snap.stale = True
             snap.reason = snap.reason or 'partial'
             return snap
+        families_incomplete = False
+        if status.get('status') == 'ok' and counts_present:
+            dual = self._snapshot_dual_stack(protocol_type)
+            if dual and 'ipv6' not in (status.get('families') or []):
+                status = dict(status)
+                status.update(status='partial',
+                              error_code='ipv6_unavailable',
+                              error_stage='V6')
+                snap.status = status
+                families_incomplete = True
         if not counts_present:
             snap.valid = False
             snap.data = None
@@ -6194,7 +6212,7 @@ done < "$BW"
             snap.reason = 'expired'
         else:
             snap.stale = False
-            snap.reason = None
+            snap.reason = 'families_partial' if families_incomplete else None
         return snap
 
     def _load_conn_counts(self, protocol_type):
@@ -6433,8 +6451,10 @@ done < "$BW"
             force_stale = bool(state.get('force_stale'))
             stale = snap.stale or force_stale
             if not stale:
-                return (self._monitor_from_snapshot(snap),
-                        dict(snap.data or {}), warnings)
+                monitor = self._monitor_from_snapshot(snap)
+                counts = (dict(snap.data or {})
+                          if monitor.get('status') == 'ok' else None)
+                return monitor, counts, warnings
             if not allow_refresh:
                 monitor = self._monitor_from_snapshot(snap)
                 if ((force_stale or snap.stale or not snap.valid)
