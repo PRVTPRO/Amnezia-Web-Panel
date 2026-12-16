@@ -12,6 +12,7 @@ import json
 import math
 import os
 import secrets
+import hashlib
 import struct
 import ipaddress
 import logging
@@ -6129,6 +6130,13 @@ done < "$BW"
         return sections, codes
 
     @staticmethod
+    def _counts_digest(counts):
+        """Stable digest tying a persisted status to the counts it describes."""
+        return hashlib.sha256(json.dumps(
+            counts or {}, sort_keys=True, separators=(',', ':')
+        ).encode('utf-8')).hexdigest()
+
+    @staticmethod
     def _validate_counts_json(text):
         try:
             data = json.loads(text)
@@ -6160,6 +6168,9 @@ done < "$BW"
         if not isinstance(data, dict) or data.get('version') != 1:
             return None
         if data.get('status') not in ('ok', 'partial', 'degraded'):
+            return None
+        digest = data.get('counts_digest')
+        if digest is not None and not isinstance(digest, str):
             return None
         for key in ('attempted_at', 'last_success_at'):
             value = data.get(key)
@@ -6263,6 +6274,16 @@ done < "$BW"
             snap.stale = True
             snap.reason = 'counts_missing'
             return snap
+        expected_digest = status.get('counts_digest')
+        if expected_digest:
+            # The status must describe exactly the counts stored next to it.
+            # A counts write that landed while the status write failed (even
+            # when the invalidation also failed) can never leave the old ok
+            # looking fresh - not even after a panel restart.
+            if expected_digest != self._counts_digest(snap.data):
+                snap.stale = True
+                snap.reason = 'status_counts_mismatch'
+                return snap
         now = int(time.time())
         last_success = status.get('last_success_at')
         attempted = status.get('attempted_at')
@@ -6405,6 +6426,10 @@ done < "$BW"
     @staticmethod
     def _build_status_payload(result, previous_status):
         prev = previous_status or {}
+        if result.status in ('ok', 'partial'):
+            counts_digest = AWGManager._counts_digest(result.counts)
+        else:
+            counts_digest = prev.get('counts_digest')
         if result.status == 'ok':
             last_success = result.attempted_at
             last_source = result.source
@@ -6420,6 +6445,7 @@ done < "$BW"
             'last_success_at': last_success,
             'last_source': last_source,
             'families': list(result.families or []),
+            'counts_digest': counts_digest,
         }
 
     def _save_conn_status(self, protocol_type, result, previous_status):
@@ -6559,7 +6585,7 @@ done < "$BW"
             result = self._refresh_conn_monitor_locked(protocol_type, snap, now)
             self._record_refresh_state(
                 protocol_type, attempted_at=now,
-                force_stale=self._result_force_stale(result))
+                force_stale=self._next_force_stale(protocol_type, result))
             self._log_conn_result(protocol_type, result)
             counts = (dict(result.counts or {})
                       if result.status == 'ok' else None)
@@ -6585,7 +6611,7 @@ done < "$BW"
             result = self._refresh_conn_monitor_locked(protocol_type, snap, now)
             self._record_refresh_state(
                 protocol_type, attempted_at=now,
-                force_stale=self._result_force_stale(result))
+                force_stale=self._next_force_stale(protocol_type, result))
             self._log_conn_result(protocol_type, result)
             return result.status in ('ok', 'partial')
         finally:
@@ -6612,6 +6638,19 @@ done < "$BW"
             result.error_stage in ('status', 'status_cleanup')
             and result.error_code in (
                 'snapshot_write_failed', 'snapshot_cleanup_failed'))
+
+    def _next_force_stale(self, protocol_type, result):
+        """Sticky force_stale: cleared only after a successful ok write.
+
+        A busy or degraded attempt must never resurrect a persisted ok that
+        this refresh failed to replace, so the flag survives every failed or
+        transient outcome until an actual ok write lands.
+        """
+        if result.status == 'ok':
+            return False
+        if self._result_force_stale(result):
+            return True
+        return bool(self._refresh_state(protocol_type).get('force_stale'))
 
     def _write_secondary_status(self, protocol_type, failed, previous_status):
         """Write failure status; log/attach a secondary status write error."""
@@ -6652,8 +6691,10 @@ done < "$BW"
                 self._save_conn_counts(protocol_type, result.counts or {})
             except ConnMonitorError as exc:
                 if exc.code in CONN_BUSY_CODES:
-                    return self._busy_result(
+                    busy = self._busy_result(
                         protocol_type, exc.code, attempted, exc.stage)
+                    busy.force_stale = True
+                    return busy
                 failed = self._write_failure_result(
                     exc, attempted, counts=result.counts,
                     source=result.source, families=result.families,
@@ -6677,8 +6718,10 @@ done < "$BW"
             self._save_conn_counts(protocol_type, result.counts or {})
         except ConnMonitorError as exc:
             if exc.code in CONN_BUSY_CODES:
-                return self._busy_result(
+                busy = self._busy_result(
                     protocol_type, exc.code, attempted, exc.stage)
+                busy.force_stale = True
+                return busy
             failed = self._write_failure_result(
                 exc, attempted, counts=result.counts,
                 source=result.source, families=result.families,
@@ -6694,8 +6737,10 @@ done < "$BW"
                 self._save_conn_warnings(protocol_type, updated)
             except ConnMonitorError as exc:
                 if exc.code in CONN_BUSY_CODES:
-                    return self._busy_result(
+                    busy = self._busy_result(
                         protocol_type, exc.code, attempted, exc.stage)
+                    busy.force_stale = True
+                    return busy
                 failed = self._write_failure_result(
                     exc, attempted, counts=result.counts,
                     source=result.source, families=result.families,

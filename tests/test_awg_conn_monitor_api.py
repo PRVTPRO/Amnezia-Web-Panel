@@ -470,6 +470,133 @@ class ConnectionsApiTests(ApiBase):
                 self.assertNotEqual(smonitor['status'], 'ok')
                 self.assertIsNone(scounts)
 
+    def test_counts_write_busy_keeps_previous_ok_hidden(self):
+        now = int(time.time())
+        old_counts = {'10.8.1.17': 1}
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        self.ssh.files['counts'] = json.dumps(old_counts)
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': now,
+            'last_success_at': now, 'last_source': 'procfs',
+            'families': ['ipv4'],
+            'counts_digest': awg_module.AWGManager._counts_digest(
+                old_counts)})
+        self.ssh.proc_out = fb.PROC_OK
+        self.ssh.show_out = fb.SHOW_LIVE
+        self.ssh.busy_mv['counts'] = 'ssh_busy'
+        # The scheduled background pass attempts a write of the fresh counts.
+        with mock.patch.object(awg_module.logger, 'info'):
+            changed = self.mgr.collect_conn_stats('awg3')
+        self.assertFalse(changed)
+        # The attempt is transient-busy and the counts write never landed.
+        self.assertEqual(json.loads(self.ssh.files['counts']),
+                         {'10.8.1.17': 1})
+        self.assertEqual(json.loads(self.ssh.files['status'])['status'],
+                         'ok')
+        # The stuck busy state must not let the previous ok look fresh.
+        monitor, counts, _ = self.mgr._conn_monitor_state_for_api(
+            'awg3', allow_refresh=False)
+        self.assertNotEqual(monitor['status'], 'ok')
+        self.assertEqual(monitor['error_code'], 'snapshot_write_failed')
+        self.assertIsNone(counts)
+
+    def test_warnings_write_busy_keeps_previous_ok_hidden(self):
+        now = int(time.time())
+        old_counts = {'10.8.1.17': 1}
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        self.ssh.files['counts'] = json.dumps(old_counts)
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': now,
+            'last_success_at': now, 'last_source': 'procfs',
+            'families': ['ipv4'],
+            'counts_digest': awg_module.AWGManager._counts_digest(
+                old_counts)})
+        self.ssh.proc_out = '    950 10.8.1.17\n'
+        self.ssh.show_out = fb.SHOW_LIVE
+        self.ssh.busy_mv['warnings'] = 'ssh_busy'
+        with mock.patch.object(awg_module.logger, 'info'):
+            changed = self.mgr.collect_conn_stats('awg3')
+        self.assertFalse(changed)
+        self.assertEqual(json.loads(self.ssh.files['counts']),
+                         {'10.8.1.17': 950})
+        self.assertNotIn('warnings', self.ssh.files)
+        monitor, counts, _ = self.mgr._conn_monitor_state_for_api(
+            'awg3', allow_refresh=False)
+        self.assertNotEqual(monitor['status'], 'ok')
+        self.assertIsNone(counts)
+
+    def test_status_counts_mismatch_after_failed_write_is_stale(self):
+        now = int(time.time())
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        # Counts on disk no longer match the digest recorded in the status:
+        # the status write failed and even the invalidation did not land.
+        self.ssh.files['counts'] = json.dumps({'10.8.1.17': 897})
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': now,
+            'last_success_at': now, 'last_source': 'procfs',
+            'families': ['ipv4'],
+            'counts_digest': awg_module.AWGManager._counts_digest(
+                {'10.8.1.17': 1})})
+        snap = self.mgr._load_conn_snapshot('awg3')
+        self.assertTrue(snap.stale)
+        self.assertEqual(snap.reason, 'status_counts_mismatch')
+        # A legacy status without the tie is not falsely rejected.
+        legacy = json.loads(self.ssh.files['status'])
+        legacy.pop('counts_digest')
+        self.ssh.files['status'] = json.dumps(legacy)
+        snap = self.mgr._load_conn_snapshot('awg3')
+        self.assertFalse(snap.stale)
+        self.assertIsNone(snap.reason)
+
+    def test_invalidation_failure_after_status_write_error_stays_stale_after_restart(self):
+        now = int(time.time())
+        old_counts = {'10.8.1.17': 1}
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        self.ssh.files['counts'] = json.dumps(old_counts)
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': now,
+            'last_success_at': now, 'last_source': 'procfs',
+            'families': ['ipv4'],
+            'counts_digest': awg_module.AWGManager._counts_digest(
+                old_counts)})
+        self.ssh.proc_out = fb.PROC_OK
+        self.ssh.show_out = fb.SHOW_LIVE
+        self.ssh.fail_mv['status'] = True
+        self.ssh.fail_invalidate_status = True
+        with mock.patch.object(awg_module.logger, 'warning') as warn, \
+                mock.patch.object(awg_module.logger, 'info'):
+            changed = self.mgr.collect_conn_stats('awg3')
+        self.assertFalse(changed)
+        self.assertEqual(json.loads(self.ssh.files['counts']),
+                         {'10.8.1.17': 897})
+        self.assertEqual(json.loads(self.ssh.files['status'])['status'],
+                         'ok')
+        invalidation_logs = [
+            c for c in warn.call_args_list
+            if 'invalidat' in ' '.join(str(a) for a in c.args)]
+        self.assertTrue(invalidation_logs, warn.call_args_list)
+        # Simulated panel restart: in-memory force_stale is gone and the old
+        # status file survived; only the counts tie proves it is not fresh.
+        reset_state()
+        self.ssh.fail_mv.pop('status')
+        before = len(self.ssh.producer_calls)
+        monitor, counts, _ = self.mgr._conn_monitor_state_for_api(
+            'awg3', allow_refresh=True)
+        self.assertGreater(len(self.ssh.producer_calls), before)
+        self.assertEqual(monitor['status'], 'ok')
+        self.assertEqual(counts, {'10.8.1.17': 897})
+        self.assertEqual(
+            json.loads(self.ssh.files['status'])['counts_digest'],
+            awg_module.AWGManager._counts_digest({'10.8.1.17': 897}))
+
     def test_snapshot_write_ssh_busy_is_transient_and_preserves_state(self):
         for stage, mode in (('upload', 'ssh_busy'),
                             ('upload', 'ssh_backoff'),
