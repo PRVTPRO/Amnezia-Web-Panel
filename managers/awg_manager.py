@@ -25,6 +25,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from managers.torrent_guard import TorrentGuard
 from managers.ssh_manager import SSHBusy, SSHBackoff
+from managers.client_config_sync import sync_saved_client_config
 
 from managers.awg_junk import (
     DEFAULT_I1 as _DEFAULT_I1,
@@ -299,6 +300,31 @@ AWG3_PARAM_MAP = [
 # AWG 3.1 keys must not leak into legacy configs — the legacy container
 # ships tools that reject them.
 AWG3_CONFIG_KEYS = tuple(config_key for _, config_key in AWG3_PARAM_MAP)
+
+# Fields a client config shares with the server's live [Interface] config.
+# Used both by the generator and by the auto-sync of old saved configs.
+AWG_CLIENT_CONFIG_FIELDS = [
+    ('junk_packet_count', 'Jc'),
+    ('junk_packet_min_size', 'Jmin'),
+    ('junk_packet_max_size', 'Jmax'),
+    ('init_packet_junk_size', 'S1'),
+    ('response_packet_junk_size', 'S2'),
+    ('cookie_reply_packet_junk_size', 'S3'),
+    ('transport_packet_junk_size', 'S4'),
+    ('init_packet_magic_header', 'H1'),
+    ('response_packet_magic_header', 'H2'),
+    ('underload_packet_magic_header', 'H3'),
+    ('transport_packet_magic_header', 'H4'),
+    ('i1', 'I1'),
+    ('i2', 'I2'),
+    ('i3', 'I3'),
+    ('i4', 'I4'),
+    ('i5', 'I5'),
+    ('cps', 'CPS'),
+] + AWG3_PARAM_MAP
+AWG_CLIENT_CONFIG_MANAGED = {key.lower() for _, key in AWG_CLIENT_CONFIG_FIELDS}
+AWG_LEGACY_SKIP_CLIENT_KEYS = (
+    {'S3', 'S4', 'I1', 'I2', 'I3', 'I4', 'I5', 'CPS'} | set(AWG3_CONFIG_KEYS))
 
 # With HeaderProtectionKey set, the kernel module requires every junk size
 # S1-S4 to be at least HEADER_PROTECTION_NONCE_SIZE (12) — see the S1..S4
@@ -6987,31 +7013,11 @@ AllowedIPs = {allowed_ips}
         ]
 
         # Conditional obfuscation fields
-        mapping = [
-            ('junk_packet_count', 'Jc'),
-            ('junk_packet_min_size', 'Jmin'),
-            ('junk_packet_max_size', 'Jmax'),
-            ('init_packet_junk_size', 'S1'),
-            ('response_packet_junk_size', 'S2'),
-            ('cookie_reply_packet_junk_size', 'S3'),
-            ('transport_packet_junk_size', 'S4'),
-            ('init_packet_magic_header', 'H1'),
-            ('response_packet_magic_header', 'H2'),
-            ('underload_packet_magic_header', 'H3'),
-            ('transport_packet_magic_header', 'H4'),
-            ('i1', 'I1'),
-            ('i2', 'I2'),
-            ('i3', 'I3'),
-            ('i4', 'I4'),
-            ('i5', 'I5'),
-            ('cps', 'CPS')
-        ] + AWG3_PARAM_MAP
-
-        for param_key, config_key in mapping:
+        for param_key, config_key in AWG_CLIENT_CONFIG_FIELDS:
             val = awg_params.get(param_key)
             if val:
                 # Basic compatibility filtering
-                if self._base_protocol(protocol_type) == self.AWG_LEGACY and config_key in ('S3', 'S4', 'I1', 'I2', 'I3', 'I4', 'I5', 'CPS') + AWG3_CONFIG_KEYS:
+                if self._base_protocol(protocol_type) == self.AWG_LEGACY and config_key in AWG_LEGACY_SKIP_CLIENT_KEYS:
                     continue
                 config_lines.append(f"{config_key} = {val}")
 
@@ -7057,8 +7063,49 @@ PersistentKeepalive = 25
 
         ud = client.get('userData', {})
         if ud.get('customConfig'):
+            # Old saved configs keep server-owned fields stale after the
+            # instance changes (public endpoint, per-instance I1/AWG3 params,
+            # server keys). Refresh only those fields before serving the key;
+            # the stored customConfig itself stays intact.
+            awg_params = None
+            try:
+                awg_params = self._get_awg_params_from_config(protocol_type)
+            except Exception:
+                awg_params = None
+            if awg_params and awg_params.get('port'):
+                port = awg_params['port']
+            awg_fields = None
+            if awg_params is not None:
+                awg_fields = []
+                legacy = (self._base_protocol(protocol_type) ==
+                          self.AWG_LEGACY)
+                for param_key, config_key in AWG_CLIENT_CONFIG_FIELDS:
+                    val = awg_params.get(param_key)
+                    if not val:
+                        continue
+                    if legacy and config_key in AWG_LEGACY_SKIP_CLIENT_KEYS:
+                        continue
+                    awg_fields.append((config_key, val))
+            server_pub_key = None
+            try:
+                server_pub_key = self._get_server_public_key(protocol_type)
+            except Exception:
+                server_pub_key = None
+            psk = ud.get('psk', '') or None
+            if psk is None:
+                try:
+                    psk = self._get_server_psk(protocol_type)
+                except Exception:
+                    psk = None
+            endpoint = (f'{server_host}:{public_port or port}'
+                        if server_host else None)
+            synced = sync_saved_client_config(
+                ud['customConfig'], endpoint=endpoint,
+                server_pub_key=server_pub_key, psk=psk,
+                awg_fields=awg_fields,
+                awg_managed_keys=AWG_CLIENT_CONFIG_MANAGED)
             return split_tunnel.apply_to_config(
-                warp_fix_saved_config(ud['customConfig'], warp_ctx))
+                warp_fix_saved_config(synced, warp_ctx))
         client_priv_key = ud.get('clientPrivateKey', '')
         client_ip = ud.get('clientIp', '')
         psk = ud.get('psk', '')
@@ -7109,31 +7156,11 @@ PersistentKeepalive = 25
         ]
 
         # Conditional obfuscation fields
-        mapping = [
-            ('junk_packet_count', 'Jc'),
-            ('junk_packet_min_size', 'Jmin'),
-            ('junk_packet_max_size', 'Jmax'),
-            ('init_packet_junk_size', 'S1'),
-            ('response_packet_junk_size', 'S2'),
-            ('cookie_reply_packet_junk_size', 'S3'),
-            ('transport_packet_junk_size', 'S4'),
-            ('init_packet_magic_header', 'H1'),
-            ('response_packet_magic_header', 'H2'),
-            ('underload_packet_magic_header', 'H3'),
-            ('transport_packet_magic_header', 'H4'),
-            ('i1', 'I1'),
-            ('i2', 'I2'),
-            ('i3', 'I3'),
-            ('i4', 'I4'),
-            ('i5', 'I5'),
-            ('cps', 'CPS')
-        ] + AWG3_PARAM_MAP
-
-        for param_key, config_key in mapping:
+        for param_key, config_key in AWG_CLIENT_CONFIG_FIELDS:
             val = awg_params.get(param_key)
             if val:
                 # Basic compatibility filtering
-                if self._base_protocol(protocol_type) == self.AWG_LEGACY and config_key in ('S3', 'S4', 'I1', 'I2', 'I3', 'I4', 'I5', 'CPS') + AWG3_CONFIG_KEYS:
+                if self._base_protocol(protocol_type) == self.AWG_LEGACY and config_key in AWG_LEGACY_SKIP_CLIENT_KEYS:
                     continue
                 config_lines.append(f"{config_key} = {val}")
 
