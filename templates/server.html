@@ -11940,12 +11940,14 @@
                 `<td>${svcName(ev.dpt)}</td></tr>`;
         }).join('');
         body.innerHTML = `
+            <div class="form-hint">${_('rkn_scans_intro')}</div>
+            <div class="form-hint text-sm" style="margin:6px 0 10px;">${_('rkn_scans_partial')}</div>
             ${orgRows || dptRows ? `
             <div class="flex gap-md flex-wrap">
                 ${orgRows ? `<div><div class="text-muted">${_('rkn_block_who')}</div><table>${orgRows}</table></div>` : ''}
                 ${dptRows ? `<div><div class="text-muted">${_('rkn_block_ports')}</div><table>${dptRows}</table></div>` : ''}
             </div>` : `<div class="text-muted text-sm">${_('rkn_block_none')}</div>`}
-            <div class="text-muted text-sm mt-sm">${_('rkn_block_dirs')}: in ${dir.in || 0} / out ${dir.out || 0}
+            <div class="text-muted text-sm mt-sm">${_('rkn_block_dirs')}: ${_('rkn_block_dir_in')} ${dir.in || 0} / ${_('rkn_block_dir_out')} ${dir.out || 0}
                 • ${_('rkn_block_total')}: ${d.total_events}
                 ${d.last_event ? ' • ' + escapeHtml(d.last_event) : ''}</div>
             ${recentRows ? `<div class="mt-sm"><div class="text-muted">${_('rkn_block_recent')}</div>
