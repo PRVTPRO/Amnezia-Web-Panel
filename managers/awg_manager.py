@@ -108,6 +108,7 @@ class ConnCountResult:
     secondary_error_code: str = None
     secondary_error_stage: str = None
     force_stale: bool = False
+    warnings: dict = None
 
 
 @dataclass
@@ -5733,7 +5734,7 @@ done < "$BW"
         def finish_peer():
             if current is None:
                 return True
-            if not current['allowed']:
+            if not current['allowed'] and not current['allowed_none']:
                 return False
             age = current['age']
             if age is not None and age <= CONN_LIVE_HANDSHAKE_SECONDS:
@@ -5762,7 +5763,8 @@ done < "$BW"
                     if not key:
                         return None
                     current = {'allowed': set(), 'age': None,
-                               'handshake_seen': False}
+                               'handshake_seen': False,
+                               'allowed_none': False}
                     continue
                 return None
             if current is None:
@@ -5778,6 +5780,10 @@ done < "$BW"
             if key == 'allowed ips':
                 if current['allowed'] or not value:
                     return None
+                if value == '(none)':
+                    # An explicitly empty peer is valid output, not truncation.
+                    current['allowed_none'] = True
+                    continue
                 for token in value.split(','):
                     token = token.strip()
                     if not token:
@@ -5807,15 +5813,18 @@ done < "$BW"
         if not isinstance(text, str):
             return None
         text = text.strip()
+        if text == 'Now':
+            return 0
         if not re.fullmatch(
-                r'\d+ (?:second|minute|hour|day)s?'
-                r'(?:, \d+ (?:second|minute|hour|day)s?)* ago', text):
+                r'\d+ (?:second|minute|hour|day|year)s?'
+                r'(?:, \d+ (?:second|minute|hour|day|year)s?)* ago', text):
             return None
         total = 0
         for value, unit in re.findall(
-                r'(\d+) (second|minute|hour|day)s?', text):
+                r'(\d+) (second|minute|hour|day|year)s?', text):
             total += int(value) * {'second': 1, 'minute': 60,
-                                   'hour': 3600, 'day': 86400}[unit]
+                                   'hour': 3600, 'day': 86400,
+                                   'year': 365 * 86400}[unit]
         return total
 
     @staticmethod
@@ -5982,9 +5991,6 @@ done < "$BW"
                 return self._finish_cli_result(
                     fb_sections, fb_codes, net4, net6, fb_attempted,
                     protocol_type)
-            has_ipv6_records = any(
-                ipaddress.ip_address(ip).version == 6 for ip in counts)
-            raw_nonempty = bool(counts)
             if counts:
                 kind, live = self._liveness_lookup(protocol_type)
                 if kind == 'busy':
@@ -5998,11 +6004,11 @@ done < "$BW"
                         error_stage='liveness', attempted_at=attempted)
                 counts = {ip: cnt for ip, cnt in counts.items()
                           if ip in live}
-            if dual and raw_nonempty and not has_ipv6_records:
-                return ConnCountResult(
-                    status='partial', counts=counts, source='procfs',
-                    error_code='ipv6_unavailable', error_stage='V6',
-                    attempted_at=attempted, families=['ipv4'])
+            # A successful procfs read is a complete measurement of the
+            # conntrack table for every configured family: a dual-stack tunnel
+            # without IPv6 flow records simply has no IPv6 peers online, so
+            # the absence of IPv6 records is not an unavailability signal and
+            # the result stays ok with the families actually measured.
             families = ['ipv4'] + (['ipv6'] if dual else [])
             return ConnCountResult(
                 status='ok', counts=counts, source='procfs',
@@ -6236,7 +6242,6 @@ done < "$BW"
             snap.stale = True
             snap.reason = snap.reason or 'partial'
             return snap
-        families_incomplete = False
         if status.get('status') == 'ok' and counts_present:
             dual = self._snapshot_dual_stack(protocol_type)
             if dual and 'ipv6' not in (status.get('families') or []):
@@ -6245,7 +6250,13 @@ done < "$BW"
                               error_code='ipv6_unavailable',
                               error_stage='V6')
                 snap.status = status
-                families_incomplete = True
+                # A status persisted with only one measured family on a
+                # dual-stack tunnel is demoted, not trusted: it must stay
+                # stale so the next read refreshes the persisted status
+                # instead of serving the outdated ok until it expires.
+                snap.stale = True
+                snap.reason = 'families_partial'
+                return snap
         if not counts_present:
             snap.valid = False
             snap.data = None
@@ -6268,7 +6279,7 @@ done < "$BW"
             snap.reason = 'expired'
         else:
             snap.stale = False
-            snap.reason = 'families_partial' if families_incomplete else None
+            snap.reason = None
         return snap
 
     def _load_conn_counts(self, protocol_type):
@@ -6552,6 +6563,8 @@ done < "$BW"
             self._log_conn_result(protocol_type, result)
             counts = (dict(result.counts or {})
                       if result.status == 'ok' else None)
+            if result.warnings is not None:
+                warnings = dict(result.warnings)
             return (self._monitor_from_result(result, snap.status), counts,
                     warnings)
         finally:
@@ -6690,6 +6703,9 @@ done < "$BW"
                 self._write_secondary_status(
                     protocol_type, failed, previous_status)
                 return failed
+        # The refreshed flood warnings travel with the result so the API
+        # shows what was just recorded instead of the pre-refresh snapshot.
+        result.warnings = updated
         exc = self._write_status_checked(
             protocol_type, result, previous_status)
         if exc:

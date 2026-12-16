@@ -238,7 +238,10 @@ class ConnectionsApiTests(ApiBase):
         self.assertEqual(payload['conn_monitor']['status'], 'ok')
         self.assertEqual(self.ssh.producer_calls, [])
 
-    def test_ipv4_only_snapshot_on_dual_stack_is_partial(self):
+    def test_ipv4_only_snapshot_on_dual_stack_is_partial_and_retries(self):
+        # A status written by an older panel claims ok for one family only:
+        # the snapshot demotes it to partial and asks for a refresh instead of
+        # serving the stale-looking ok until it expires.
         self.put_fresh_ok_status()
         self.ssh.files['counts'] = json.dumps({'10.8.1.17': 5})
         self.ssh.files['status'] = json.dumps({
@@ -251,37 +254,52 @@ class ConnectionsApiTests(ApiBase):
         self.assertEqual(snap.status['error_code'], 'ipv6_unavailable')
         self.assertEqual(snap.status['error_stage'], 'V6')
         self.assertEqual(snap.data, {'10.8.1.17': 5})
-        self.assertFalse(snap.stale)
-        # Admin fresh snapshot: partial, connCount null, no live refresh.
+        self.assertTrue(snap.stale)
+        self.assertEqual(snap.reason, 'families_partial')
+        # Admin read refreshes once and records the measured families.
+        self.ssh.proc_out = fb.PROC_OK
+        self.ssh.show_out = fb.SHOW_V6
         with TestClient(panel.app) as client:
             self.login(client)
+            payload = self.get_connections(client).json()
+        self.assertEqual(payload['conn_monitor']['status'], 'ok')
+        self.assertEqual(payload['conn_monitor']['families'],
+                         ['ipv4', 'ipv6'])
+        self.assertEqual(payload['clients'][0]['userData']['connCount'], 897)
+        self.assertIn('proc', self.ssh.producer_calls)
+        # Support read-only gets the synthesized partial, never the old ok.
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': int(time.time()),
+            'last_success_at': int(time.time()), 'last_source': 'conntrack',
+            'families': ['ipv4']})
+        with TestClient(panel.app) as client:
+            self.login(client, 'support', 'support')
             payload = self.get_connections(client).json()
         self.assertEqual(payload['conn_monitor']['status'], 'partial')
         self.assertEqual(payload['conn_monitor']['error_code'],
                          'ipv6_unavailable')
         self.assertIsNone(payload['clients'][0]['userData']['connCount'])
-        self.assertEqual(self.ssh.producer_calls, [])
-        # Support read-only gets the same partial status.
-        with TestClient(panel.app) as client:
-            self.login(client, 'support', 'support')
-            payload = self.get_connections(client).json()
-        self.assertEqual(payload['conn_monitor']['status'], 'partial')
-        self.assertIsNone(payload['clients'][0]['userData']['connCount'])
 
-    def test_dual_procfs_ipv4_only_marks_partial_and_null_conn_count(self):
+    def test_dual_procfs_ipv4_only_is_ok_and_updates_flood_warnings(self):
         self.ssh.config = fb.CONFIG_DUAL
         self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_DUAL)
-        self.ssh.proc_out = fb.PROC_OK
+        self.ssh.proc_out = '    950 10.8.1.17\n'
         self.ssh.proc_rc = 0
         self.ssh.show_out = fb.SHOW_V6
         with TestClient(panel.app) as client:
             self.login(client)
             payload = self.get_connections(client).json()
-        self.assertEqual(payload['conn_monitor']['status'], 'partial')
-        self.assertEqual(payload['conn_monitor']['error_code'],
-                         'ipv6_unavailable')
-        self.assertIsNone(payload['clients'][0]['userData']['connCount'])
-        self.assertNotIn('warnings', self.ssh.files)
+        self.assertEqual(payload['conn_monitor']['status'], 'ok')
+        self.assertEqual(payload['conn_monitor']['families'],
+                         ['ipv4', 'ipv6'])
+        self.assertEqual(payload['clients'][0]['userData']['connCount'], 950)
+        # Flood warnings are updated again for a fully measured procfs pass.
+        events = payload['clients'][0]['userData']['connWarnings']
+        self.assertEqual([e['count'] for e in events], [950])
+        self.assertEqual(
+            json.loads(self.ssh.files['warnings']),
+            {'10.8.1.17': [{'ts': events[0]['ts'], 'count': 950}]})
 
     def test_background_collector_refreshes_fresh_snapshot_on_schedule(self):
         now = int(time.time())

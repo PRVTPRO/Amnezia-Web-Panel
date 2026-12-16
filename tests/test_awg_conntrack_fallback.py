@@ -315,19 +315,22 @@ class ProducerParserTests(unittest.TestCase):
                 self.assertEqual(result.status, 'ok')
                 self.assertEqual(result.source, 'conntrack')
 
-    def test_dual_procfs_without_ipv6_records_is_partial(self):
+    def test_dual_procfs_without_ipv6_records_is_ok(self):
+        # A successful procfs read is a complete measurement: a dual-stack
+        # tunnel with only IPv4 flow records simply has no IPv6 peers online,
+        # which is not an ipv6_unavailable signal.
         ssh = FakeSSH()
         ssh.config = CONFIG_DUAL
         ssh.proc_out = PROC_OK  # IPv4-only flow records
         ssh.proc_rc = 0
         ssh.show_out = SHOW_V6
         result = manager(ssh)._collect_conn_count_result('awg')
-        self.assertEqual(result.status, 'partial')
+        self.assertEqual(result.status, 'ok')
         self.assertEqual(result.source, 'procfs')
-        self.assertEqual(result.error_code, 'ipv6_unavailable')
-        self.assertEqual(result.error_stage, 'V6')
-        self.assertEqual(result.families, ['ipv4'])
+        self.assertIsNone(result.error_code)
+        self.assertEqual(result.families, ['ipv4', 'ipv6'])
         self.assertEqual(result.counts, {'10.8.1.17': 897})
+        self.assertEqual(ssh.producer_calls, ['proc'])
 
     def test_procfs_empty_is_success_and_does_not_fall_back(self):
         ssh = FakeSSH()
@@ -722,6 +725,64 @@ class NetworkLivenessTests(unittest.TestCase):
         ssh.show_out = SHOW_LIVE.replace('45 seconds ago', '301 seconds ago')
         result = manager(ssh)._collect_conn_count_result('awg')
         self.assertEqual(result.counts, {})
+
+    def test_handshake_age_now_and_years(self):
+        self.assertEqual(AWGManager._parse_handshake_age('Now'), 0)
+        for text, seconds in (
+                ('1 year ago', 365 * 86400),
+                ('2 years ago', 2 * 365 * 86400),
+                ('1 year, 2 minutes ago', 365 * 86400 + 120),
+                ('3 years, 4 seconds ago', 3 * 365 * 86400 + 4),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(AWGManager._parse_handshake_age(text),
+                                 seconds)
+        for bad in ('1 month ago', '1 decade ago', 'year ago', 'Now ago',
+                    '1 years, soon ago'):
+            with self.subTest(bad=bad):
+                self.assertIsNone(AWGManager._parse_handshake_age(bad))
+
+    def test_handshake_now_is_live_through_full_collect(self):
+        ssh = FakeSSH()
+        ssh.show_out = SHOW_LIVE.replace('45 seconds ago', 'Now')
+        result = manager(ssh)._collect_conn_count_result('awg')
+        self.assertEqual(result.status, 'ok')
+        self.assertEqual(result.counts, {'10.8.1.17': 897})
+
+    def test_allowed_ips_none_is_a_valid_empty_peer(self):
+        show = ('interface: awg0\n'
+                '  public key: SERVERPUB\n'
+                'peer: KEY_EMPTY\n'
+                '  allowed ips: (none)\n'
+                '  latest handshake: 10 seconds ago\n')
+        ssh = FakeSSH()
+        ssh.show_out = show
+        mgr = manager(ssh)
+        self.assertEqual(mgr._parse_awg_show_live_ips(show), set())
+        result = mgr._collect_conn_count_result('awg')
+        self.assertEqual(result.status, 'ok')
+        self.assertEqual(result.counts, {})
+        # A peer whose block is truncated (no allowed ips line at all) stays
+        # malformed: (none) must be explicit.
+        truncated = ('interface: awg0\n'
+                     'peer: KEY_EMPTY\n'
+                     '  latest handshake: 10 seconds ago\n')
+        self.assertIsNone(mgr._parse_awg_show_live_ips(truncated))
+
+    def test_mixed_show_with_empty_and_live_peers(self):
+        show = ('interface: awg0\n'
+                '  public key: SERVERPUB\n'
+                'peer: KEY_EMPTY\n'
+                '  allowed ips: (none)\n'
+                '  latest handshake: 10 seconds ago\n'
+                'peer: KEY_LIVE\n'
+                '  allowed ips: 10.8.1.17/32\n'
+                '  latest handshake: Now\n')
+        ssh = FakeSSH()
+        ssh.show_out = show
+        mgr = manager(ssh)
+        self.assertEqual(mgr._parse_awg_show_live_ips(show),
+                         {'10.8.1.17'})
 
     def test_equivalent_ipv6_keys_are_canonicalized(self):
         ssh = FakeSSH()
