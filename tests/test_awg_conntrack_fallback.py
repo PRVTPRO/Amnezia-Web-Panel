@@ -589,6 +589,76 @@ class ProducerParserTests(unittest.TestCase):
                 self.assertEqual(result.error_code, code)
                 self.assertTrue(result.retry_pending)
 
+    def test_config_read_busy_is_busy_not_invalid_network(self):
+        cases = (
+            ('still busy', 'ssh_busy'),
+            ('backing off', 'ssh_backoff'),
+            ('recently failed', 'ssh_backoff'),
+        )
+        for text, code in cases:
+            with self.subTest(text=text):
+                reset_state()
+                ssh = FakeSSH()
+                mgr = manager(ssh)
+                mgr._get_server_config = mock.Mock(side_effect=RuntimeError(
+                    'Failed to get server config: SSH to 203.0.113.5 is '
+                    + text + ' with a previous command'))
+                result = mgr._collect_conn_count_result('awg')
+                self.assertEqual(result.status, 'busy')
+                self.assertEqual(result.error_code, code)
+                self.assertTrue(result.retry_pending)
+                self.assertEqual(ssh.script_calls, [])
+        reset_state()
+        ssh = FakeSSH()
+        mgr = manager(ssh)
+        mgr._get_server_config = mock.Mock(side_effect=TimeoutError())
+        result = mgr._collect_conn_count_result('awg')
+        self.assertEqual(result.status, 'busy')
+        self.assertEqual(result.error_code, 'ssh_timeout')
+        self.assertTrue(result.retry_pending)
+
+    def test_config_read_failure_still_invalid_network(self):
+        ssh = FakeSSH()
+        mgr = manager(ssh)
+        mgr._get_server_config = mock.Mock(side_effect=RuntimeError(
+            'Failed to get server config: container not running'))
+        result = mgr._collect_conn_count_result('awg')
+        self.assertEqual(result.status, 'degraded')
+        self.assertEqual(result.error_code, 'invalid_peer_network')
+        self.assertEqual(ssh.script_calls, [])
+
+    def test_attempt_deadline_covers_two_slow_producers(self):
+        original_deadline = awg_module.CONN_ATTEMPT_DEADLINE_SECONDS
+        awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = 0.1
+        try:
+            reset_state()
+            ssh = FakeSSH()
+            ssh.proc_rc = 1
+            ssh.proc_out = ''
+            ssh.config = CONFIG_V4
+            original = ssh.run_sudo_command
+
+            def slow(command, timeout=60):
+                if '@@CONN1_' in command:
+                    # Two slow producers (conntrack V4 and V6) inside one
+                    # composite script already burn the whole attempt.
+                    time.sleep(0.12)
+                    reply = original(command, timeout)
+                    time.sleep(0.12)
+                    return reply
+                return original(command, timeout)
+
+            ssh.run_sudo_command = slow
+            result = manager(ssh)._collect_conn_count_result('awg')
+            self.assertEqual(result.status, 'busy')
+            self.assertEqual(result.error_code, 'attempt_timeout')
+            self.assertEqual(result.error_stage, 'deadline')
+            self.assertTrue(result.retry_pending)
+            # The deadline is enforced before the liveness stage.
+            self.assertNotIn('awg show', '\n'.join(ssh.commands))
+        finally:
+            awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
+
     def test_cli_liveness_ssh_busy_is_busy_not_degraded(self):
         ssh = FakeSSH()
         ssh.proc_rc = 1

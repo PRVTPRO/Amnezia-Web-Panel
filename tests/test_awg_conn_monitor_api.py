@@ -597,6 +597,84 @@ class ConnectionsApiTests(ApiBase):
             json.loads(self.ssh.files['status'])['counts_digest'],
             awg_module.AWGManager._counts_digest({'10.8.1.17': 897}))
 
+    def test_snapshot_read_busy_stays_busy_with_retry_pending(self):
+        now = int(time.time())
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        self.ssh.files['counts'] = json.dumps({'10.8.1.17': 1})
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': now,
+            'last_success_at': now, 'last_source': 'procfs',
+            'families': ['ipv4']})
+        original = self.ssh.run_sudo_command
+
+        def sudo(command, timeout=60):
+            if '@@CONNSNAP_' in command:
+                return '', ('SSH to 203.0.113.5 is still busy with a '
+                            'previous command'), -1
+            return original(command, timeout)
+
+        self.ssh.run_sudo_command = sudo
+        monitor, counts, warnings = self.mgr._conn_monitor_state_for_api(
+            'awg3', allow_refresh=True)
+        # A busy composite snapshot read is a transient busy, not unknown.
+        self.assertEqual(monitor['status'], 'busy')
+        self.assertEqual(monitor['error_code'], 'ssh_busy')
+        self.assertEqual(monitor['error_stage'], 'snapshot')
+        self.assertTrue(monitor['retry_pending'])
+        self.assertIsNone(counts)
+        self.assertEqual(warnings, {})
+        self.assertEqual(self.ssh.producer_calls, [])
+        # Support read-only sees the same busy, and the background pass
+        # degrades quietly instead of treating the read as empty state.
+        smonitor, scounts, _ = self.mgr._conn_monitor_state_for_api(
+            'awg3', allow_refresh=False)
+        self.assertEqual(smonitor['status'], 'busy')
+        self.assertIsNone(scounts)
+        self.assertFalse(self.mgr.collect_conn_stats('awg3'))
+        self.assertEqual(self.ssh.producer_calls, [])
+
+    def test_corrupt_conn_warnings_do_not_break_connections(self):
+        samples = (
+            'not json at all',
+            json.dumps({'10.8.1.17': 'not-a-list'}),
+            json.dumps({'10.8.1.17': [{'ts': 'x', 'count': 5}]}),
+            json.dumps({'10.8.1.17': ['garbage']}),
+            json.dumps([1, 2, 3]),
+        )
+        for sample in samples:
+            with self.subTest(sample=sample):
+                reset_state()
+                self.ssh.proc_rc = 1
+                self.ssh.proc_out = ''
+                self.ssh.v4_rc = 1
+                self.ssh.v4_out = ''
+                self.ssh.config = fb.CONFIG_V4
+                self.mgr._get_server_config = mock.Mock(
+                    return_value=fb.CONFIG_V4)
+                now = int(time.time())
+                self.ssh.files['counts'] = json.dumps({'10.8.1.17': 3})
+                self.ssh.files['status'] = json.dumps({
+                    'version': 1, 'status': 'ok', 'error_code': None,
+                    'error_stage': None, 'attempted_at': now,
+                    'last_success_at': now, 'last_source': 'procfs',
+                    'families': ['ipv4']})
+                self.ssh.files['warnings'] = sample
+                snap = self.mgr._load_conn_snapshot('awg3')
+                self.assertEqual(snap.warnings, {})
+                self.assertFalse(snap.warnings_present)
+                with TestClient(panel.app) as client:
+                    self.login(client)
+                    response = self.get_connections(client)
+                self.assertEqual(response.status_code, 200, response.text)
+                payload = response.json()
+                self.assertEqual(payload['conn_monitor']['status'], 'ok')
+                self.assertNotIn('connWarnings',
+                                 payload['clients'][0]['userData'])
+                self.assertEqual(
+                    payload['clients'][0]['userData']['connCount'], 3)
+
     def test_snapshot_write_ssh_busy_is_transient_and_preserves_state(self):
         for stage, mode in (('upload', 'ssh_busy'),
                             ('upload', 'ssh_backoff'),

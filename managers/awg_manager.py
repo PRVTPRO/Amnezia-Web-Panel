@@ -68,6 +68,7 @@ CONN_SNAPSHOT_PATHS = {
     'status': '/opt/amnezia/awg/conn_monitor_status.json',
 }
 CONN_BUSY_CODES = ('ssh_busy', 'ssh_backoff', 'ssh_timeout', 'ssh_interrupted')
+CONN_ATTEMPT_DEADLINE_SECONDS = 60
 
 _CONN_MONITOR_REGISTRY_GUARD = threading.Lock()
 _CONN_MONITOR_LOCKS = {}
@@ -5487,8 +5488,10 @@ done < "$BW"
                     canonical = key
                 if canonical in address_set and canonical not in seen_keys:
                     seen_keys.add(canonical)
-                    events.extend(value or [])
-            events.sort(key=lambda ev: int(ev.get('ts', 0)))
+                    # Never trust stored event shapes: a damaged entry must
+                    # not take the whole /connections response down.
+                    events.extend(self._sanitize_warning_events(value))
+            events.sort(key=lambda ev: ev['ts'])
             if events:
                 user_data['connWarnings'] = events
             else:
@@ -5558,7 +5561,14 @@ done < "$BW"
             config = self._get_server_config(protocol_type)
         except (SSHBusy, SSHBackoff, TimeoutError):
             raise
+        except ConnMonitorError:
+            raise
         except Exception as exc:
+            # A busy transport during the config read is a transient busy,
+            # never an invalid peer network.
+            busy = self._write_transport_busy(exc)
+            if busy:
+                raise busy from exc
             raise ConnMonitorError('invalid_peer_network', 'network') from exc
         address = None
         for line in (config or '').split('\n'):
@@ -5953,6 +5963,10 @@ done < "$BW"
     def _collect_conn_count_result(self, protocol_type):
         """Non-raising structured per-peer count collection."""
         attempted = int(time.time())
+        # One wall-clock budget for the whole attempt: config + collect +
+        # fallback + liveness. Each stage is bounded on its own, but their
+        # sum must still fit one sane attempt.
+        deadline = time.monotonic() + CONN_ATTEMPT_DEADLINE_SECONDS
         try:
             net4, net6 = self._peer_networks_strict(protocol_type)
         except SSHBackoff:
@@ -5971,6 +5985,11 @@ done < "$BW"
                 error_stage='network', attempted_at=attempted,
                 retry_pending=True)
         except ConnMonitorError as exc:
+            if exc.code in CONN_BUSY_CODES:
+                return ConnCountResult(
+                    status='busy', error_code=exc.code,
+                    error_stage=exc.stage, attempted_at=attempted,
+                    retry_pending=True)
             return ConnCountResult(
                 status='degraded', error_code=exc.code,
                 error_stage=exc.stage, attempted_at=attempted)
@@ -5979,11 +5998,15 @@ done < "$BW"
             protocol_type, dual, False, attempted)
         if failed is not None:
             return failed
+        if self._past_deadline(deadline):
+            return self._deadline_busy(attempted)
         if codes.get('PROC') == 0:
             try:
                 counts = self._parse_conn_payload(
                     sections.get('PROC', ''), net4, net6)
             except ConnMonitorError:
+                if self._past_deadline(deadline):
+                    return self._deadline_busy(attempted)
                 fb_attempted = int(time.time())
                 fb_sections, fb_codes, fb_failed = self._run_collect_script(
                     protocol_type, dual, True, fb_attempted)
@@ -5991,8 +6014,10 @@ done < "$BW"
                     return fb_failed
                 return self._finish_cli_result(
                     fb_sections, fb_codes, net4, net6, fb_attempted,
-                    protocol_type)
+                    protocol_type, deadline)
             if counts:
+                if self._past_deadline(deadline):
+                    return self._deadline_busy(attempted)
                 kind, live = self._liveness_lookup(protocol_type)
                 if kind == 'busy':
                     return ConnCountResult(
@@ -6019,7 +6044,18 @@ done < "$BW"
                 status='degraded', error_code='conntrack_output_truncated',
                 error_stage='V4', attempted_at=attempted)
         return self._finish_cli_result(
-            sections, codes, net4, net6, attempted, protocol_type)
+            sections, codes, net4, net6, attempted, protocol_type, deadline)
+
+    @staticmethod
+    def _past_deadline(deadline):
+        return deadline is not None and time.monotonic() > deadline
+
+    @staticmethod
+    def _deadline_busy(attempted):
+        return ConnCountResult(
+            status='busy', error_code='attempt_timeout',
+            error_stage='deadline', attempted_at=attempted,
+            retry_pending=True)
 
     @staticmethod
     def _producer_rc_code(rc, family):
@@ -6032,7 +6068,7 @@ done < "$BW"
         return 'conntrack_unavailable' if family == 'V4' else 'ipv6_unavailable'
 
     def _finish_cli_result(self, sections, codes, net4, net6, attempted,
-                           protocol_type):
+                           protocol_type, deadline=None):
         v4_rc = codes.get('V4', 1)
         if v4_rc != 0:
             return ConnCountResult(
@@ -6070,6 +6106,8 @@ done < "$BW"
         for ip, cnt in v6_counts.items():
             combined[ip] = combined.get(ip, 0) + cnt
         if combined:
+            if self._past_deadline(deadline):
+                return self._deadline_busy(attempted)
             kind, live = self._liveness_lookup(protocol_type)
             if kind == 'busy':
                 return ConnCountResult(
@@ -6119,9 +6157,17 @@ done < "$BW"
                   f'sh -c {shlex.quote(inner)}')
         try:
             out, err, code = self._run_script(script, timeout=30)
-        except Exception:
+        except Exception as exc:
+            busy = self._write_transport_busy(exc)
+            if busy:
+                raise busy
             return {}, {}
         if code is None or code < 0:
+            # A busy transport during the composite read is a transient
+            # busy, not an empty or unknown snapshot.
+            busy_code = self._classify_transport_error(self.ssh, err, code)
+            if busy_code:
+                raise ConnMonitorError(busy_code, 'snapshot')
             return {}, {}
         sections, codes, problem = _parse_conn_sections(
             out, marker, {'COUNTS', 'WARNINGS', 'STATUS'})
@@ -6135,6 +6181,55 @@ done < "$BW"
         return hashlib.sha256(json.dumps(
             counts or {}, sort_keys=True, separators=(',', ':')
         ).encode('utf-8')).hexdigest()
+
+    @staticmethod
+    def _validate_warnings_json(text):
+        """Strict schema for persisted flood warnings; None when invalid."""
+        try:
+            data = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        clean = {}
+        for key, value in data.items():
+            if not isinstance(key, str) or not isinstance(value, list):
+                return None
+            try:
+                canonical = str(ipaddress.ip_address(key))
+            except ValueError:
+                return None
+            events = []
+            for event in value:
+                if not isinstance(event, dict):
+                    return None
+                ts = event.get('ts')
+                count = event.get('count')
+                for number in (ts, count):
+                    if isinstance(number, bool) or not isinstance(number, int):
+                        return None
+                events.append({'ts': ts, 'count': count})
+            if events:
+                clean[canonical] = events
+        return clean
+
+    @staticmethod
+    def _sanitize_warning_events(value):
+        """Defensive projection: only events with int ts/count survive."""
+        if not isinstance(value, list):
+            return []
+        events = []
+        for event in value:
+            if not isinstance(event, dict):
+                continue
+            ts = event.get('ts', 0)
+            count = event.get('count', 0)
+            if isinstance(ts, bool) or isinstance(count, bool):
+                continue
+            if not isinstance(ts, int) or not isinstance(count, int):
+                continue
+            events.append({'ts': ts, 'count': count})
+        return events
 
     @staticmethod
     def _validate_counts_json(text):
@@ -6224,12 +6319,12 @@ done < "$BW"
             else:
                 snap.status = status
         if codes.get('WARNINGS') == 0:
-            try:
-                parsed = json.loads(sections.get('WARNINGS', '').strip())
-            except Exception:
-                parsed = None
-            if isinstance(parsed, dict):
-                snap.warnings = parsed
+            raw = sections.get('WARNINGS', '').strip()
+            clean = self._validate_warnings_json(raw) if raw else None
+            if clean is not None:
+                # A corrupt warnings file is ignored, never fatal: counts and
+                # status stay usable and /connections keeps answering.
+                snap.warnings = clean
                 snap.warnings_present = True
         if not snap.valid:
             snap.stale = True
@@ -6542,7 +6637,18 @@ done < "$BW"
                 'families': [], 'retry_pending': True,
             }, None, {})
         try:
-            snap = self._load_conn_snapshot(protocol_type)
+            try:
+                snap = self._load_conn_snapshot(protocol_type)
+            except ConnMonitorError as exc:
+                if exc.code in CONN_BUSY_CODES:
+                    return ({
+                        'status': 'busy', 'error_code': exc.code,
+                        'error_stage': exc.stage or 'snapshot',
+                        'attempted_at': None, 'last_success_at': None,
+                        'last_source': None, 'families': [],
+                        'retry_pending': True,
+                    }, None, {})
+                raise
             warnings = dict(snap.warnings or {})
             state = self._refresh_state(protocol_type)
             force_stale = bool(state.get('force_stale'))
@@ -6602,7 +6708,13 @@ done < "$BW"
         if not lock.acquire(timeout=CONN_LOCK_WAIT_SECONDS):
             return False
         try:
-            snap = self._load_conn_snapshot(protocol_type)
+            try:
+                snap = self._load_conn_snapshot(protocol_type)
+            except ConnMonitorError as exc:
+                if exc.code in CONN_BUSY_CODES:
+                    # A busy snapshot read is transient: nothing to refresh.
+                    return False
+                raise
             state = self._refresh_state(protocol_type)
             now = int(time.time())
             last_attempt = int(state.get('attempted_at') or 0)
