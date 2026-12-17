@@ -629,7 +629,11 @@ class ProducerParserTests(unittest.TestCase):
 
     def test_attempt_deadline_cuts_slow_producers_in_the_transport(self):
         original_deadline = awg_module.CONN_ATTEMPT_DEADLINE_SECONDS
+        original_overhead = awg_module.CONN_SSH_WORST_CASE_OVERHEAD
+        original_floor = awg_module.CONN_SSH_TIMEOUT_FLOOR
         awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = 0.1
+        awg_module.CONN_SSH_WORST_CASE_OVERHEAD = 0.05
+        awg_module.CONN_SSH_TIMEOUT_FLOOR = 0.02
         try:
             reset_state()
             ssh = FakeSSH()
@@ -662,10 +666,16 @@ class ProducerParserTests(unittest.TestCase):
             self.assertNotIn('awg show', '\n'.join(ssh.commands))
         finally:
             awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
+            awg_module.CONN_SSH_WORST_CASE_OVERHEAD = original_overhead
+            awg_module.CONN_SSH_TIMEOUT_FLOOR = original_floor
 
     def test_attempt_deadline_covers_two_slow_producers(self):
         original_deadline = awg_module.CONN_ATTEMPT_DEADLINE_SECONDS
+        original_overhead = awg_module.CONN_SSH_WORST_CASE_OVERHEAD
+        original_floor = awg_module.CONN_SSH_TIMEOUT_FLOOR
         awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = 0.1
+        awg_module.CONN_SSH_WORST_CASE_OVERHEAD = 0.05
+        awg_module.CONN_SSH_TIMEOUT_FLOOR = 0.02
         try:
             reset_state()
             ssh = FakeSSH()
@@ -694,9 +704,13 @@ class ProducerParserTests(unittest.TestCase):
             self.assertNotIn('awg show', '\n'.join(ssh.commands))
         finally:
             awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
+            awg_module.CONN_SSH_WORST_CASE_OVERHEAD = original_overhead
+            awg_module.CONN_SSH_TIMEOUT_FLOOR = original_floor
 
-    def test_liveness_call_gets_the_remaining_budget(self):
+    def test_liveness_call_gets_the_sized_budget(self):
         original_deadline = awg_module.CONN_ATTEMPT_DEADLINE_SECONDS
+        original_overhead = awg_module.CONN_SSH_WORST_CASE_OVERHEAD
+        original_floor = awg_module.CONN_SSH_TIMEOUT_FLOOR
         awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = 30
         try:
             reset_state()
@@ -712,11 +726,102 @@ class ProducerParserTests(unittest.TestCase):
             ssh.run_sudo_command = watch
             result = manager(ssh)._collect_conn_count_result('awg')
             self.assertEqual(result.status, 'ok')
-            # The liveness lookup must not carry a fresh fixed budget: it
-            # gets what is left of the attempt (both calls bounded).
-            self.assertLessEqual(seen[-1], 30.0)
+            # Every SSH call of the attempt carries a sized budget, never
+            # the default one.
+            self.assertEqual(len(seen), 2)
+            for timeout in seen:
+                self.assertLess(timeout, 60)
+                self.assertLessEqual(timeout, 30.0)
         finally:
             awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
+            awg_module.CONN_SSH_WORST_CASE_OVERHEAD = original_overhead
+            awg_module.CONN_SSH_TIMEOUT_FLOOR = original_floor
+
+    def test_deadline_ssh_timeout_covers_transport_worst_case(self):
+        # Sizing proof for the production constants: the worst case the SSH
+        # manager can add on top of 2*timeout (kill switch, stream drain,
+        # exec-lock queue) still fits inside the attempt deadline.
+        timeout = awg_module.AWGManager._deadline_ssh_timeout(
+            time.monotonic() + awg_module.CONN_ATTEMPT_DEADLINE_SECONDS)
+        worst = 2 * timeout + awg_module.CONN_SSH_WORST_CASE_OVERHEAD
+        self.assertGreaterEqual(timeout,
+                                awg_module.CONN_SSH_TIMEOUT_FLOOR)
+        self.assertLessEqual(
+            worst, awg_module.CONN_ATTEMPT_DEADLINE_SECONDS)
+
+    def test_config_read_is_bounded_by_the_attempt_budget(self):
+        original_deadline = awg_module.CONN_ATTEMPT_DEADLINE_SECONDS
+        original_overhead = awg_module.CONN_SSH_WORST_CASE_OVERHEAD
+        original_floor = awg_module.CONN_SSH_TIMEOUT_FLOOR
+        awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = 0.5
+        awg_module.CONN_SSH_WORST_CASE_OVERHEAD = 0.1
+        awg_module.CONN_SSH_TIMEOUT_FLOOR = 0.02
+        try:
+            reset_state()
+            ssh = FakeSSH()
+            seen = []
+
+            def slow_config(protocol_type, timeout=None):
+                # A slow config read that respects the timeout it is given.
+                seen.append(timeout)
+                time.sleep(min(0.2, timeout if timeout is not None else 0.2))
+                return CONFIG_V4
+
+            mgr = manager(ssh)
+            mgr._get_server_config = slow_config
+            started = time.monotonic()
+            result = mgr._collect_conn_count_result('awg')
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.status, 'ok')
+            # The config read received a sized budget, not the default.
+            self.assertEqual(len(seen), 1)
+            self.assertIsNotNone(seen[0])
+            self.assertLess(seen[0], 60)
+            self.assertLessEqual(seen[0], 0.25)
+            # ... and the slow read stayed inside the attempt budget.
+            self.assertLessEqual(elapsed, 0.5)
+        finally:
+            awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
+            awg_module.CONN_SSH_WORST_CASE_OVERHEAD = original_overhead
+            awg_module.CONN_SSH_TIMEOUT_FLOOR = original_floor
+
+    def test_collect_call_fits_transport_worst_case_in_deadline(self):
+        original_deadline = awg_module.CONN_ATTEMPT_DEADLINE_SECONDS
+        original_overhead = awg_module.CONN_SSH_WORST_CASE_OVERHEAD
+        original_floor = awg_module.CONN_SSH_TIMEOUT_FLOOR
+        awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = 0.5
+        awg_module.CONN_SSH_WORST_CASE_OVERHEAD = 0.1
+        awg_module.CONN_SSH_TIMEOUT_FLOOR = 0.02
+        try:
+            reset_state()
+            ssh = FakeSSH()
+            ssh.proc_rc = 1
+            ssh.proc_out = ''
+            ssh.config = CONFIG_V4
+            original = ssh.run_sudo_command
+
+            def worst_case(command, timeout=60):
+                if '@@CONN1_' in command:
+                    # The real transport can block for up to
+                    # 2*timeout + overhead on one call.
+                    time.sleep(2 * timeout
+                               + awg_module.CONN_SSH_WORST_CASE_OVERHEAD)
+                return original(command, timeout)
+
+            ssh.run_sudo_command = worst_case
+            started = time.monotonic()
+            result = manager(ssh)._collect_conn_count_result('awg')
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.status, 'busy')
+            self.assertEqual(result.error_code, 'attempt_timeout')
+            self.assertTrue(result.retry_pending)
+            # The attempt never overshoots its deadline: the worst case of
+            # the call it issued still fits inside the budget.
+            self.assertLessEqual(elapsed, 0.55)
+        finally:
+            awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
+            awg_module.CONN_SSH_WORST_CASE_OVERHEAD = original_overhead
+            awg_module.CONN_SSH_TIMEOUT_FLOOR = original_floor
 
     def test_cli_liveness_ssh_busy_is_busy_not_degraded(self):
         ssh = FakeSSH()

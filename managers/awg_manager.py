@@ -69,6 +69,15 @@ CONN_SNAPSHOT_PATHS = {
 }
 CONN_BUSY_CODES = ('ssh_busy', 'ssh_backoff', 'ssh_timeout', 'ssh_interrupted')
 CONN_ATTEMPT_DEADLINE_SECONDS = 60
+# Smallest timeout handed to one SSH call inside an attempt.
+CONN_SSH_TIMEOUT_FLOOR = 1.0
+# Worst-case wall clock a single run_sudo_command(timeout=T) can consume on
+# the real transport on top of 2*T: the kill switch allows
+# 2*T + _KILL_SWITCH_GRACE (15s), the stream drain 2*T + grace + 5, and a
+# worker may queue for the per-server exec lock for _EXEC_LOCK_SLACK (15s)
+# on top. Sizing the timeout with this overhead keeps that worst case
+# inside the remaining attempt budget.
+CONN_SSH_WORST_CASE_OVERHEAD = 35.0
 
 _CONN_MONITOR_REGISTRY_GUARD = threading.Lock()
 _CONN_MONITOR_LOCKS = {}
@@ -5029,7 +5038,7 @@ done < "$BW"
             raise RuntimeError(f"Speed limit was not applied: {warning}")
         return {'status': 'success', 'max_speed': mbps}
 
-    def _get_server_config(self, protocol_type):
+    def _get_server_config(self, protocol_type, timeout=None):
         """Get the server WireGuard config."""
         cached = self._server_config_cache.get(protocol_type)
         if cached and time.time() - cached[0] < self._CACHE_TTL:
@@ -5042,9 +5051,16 @@ done < "$BW"
             return config
         config_path = self._resolve_config_path(protocol_type)
 
-        out, err, code = self.ssh.run_sudo_command(
-            f"docker exec -i {container_name} cat {config_path}"
-        )
+        if timeout is None:
+            out, err, code = self.ssh.run_sudo_command(
+                f"docker exec -i {container_name} cat {config_path}"
+            )
+        else:
+            # An attempt that carries a deadline bounds this read too.
+            out, err, code = self.ssh.run_sudo_command(
+                f"docker exec -i {container_name} cat {config_path}",
+                timeout=timeout
+            )
         if code != 0:
             raise RuntimeError(f"Failed to get server config: {err}")
         self._server_config_cache[protocol_type] = (time.time(), out)
@@ -5555,10 +5571,10 @@ done < "$BW"
                                    result.error_stage, result)
         return dict(result.counts or {})
 
-    def _peer_networks_strict(self, protocol_type):
+    def _peer_networks_strict(self, protocol_type, timeout=None):
         """Strict VPN networks from the actual Address line (no defaults)."""
         try:
-            config = self._get_server_config(protocol_type)
+            config = self._get_server_config(protocol_type, timeout=timeout)
         except (SSHBusy, SSHBackoff, TimeoutError):
             raise
         except ConnMonitorError:
@@ -5976,7 +5992,8 @@ done < "$BW"
         # sum must still fit one sane attempt.
         deadline = time.monotonic() + CONN_ATTEMPT_DEADLINE_SECONDS
         try:
-            net4, net6 = self._peer_networks_strict(protocol_type)
+            net4, net6 = self._peer_networks_strict(
+                protocol_type, self._deadline_ssh_timeout(deadline))
         except SSHBackoff:
             return ConnCountResult(
                 status='busy', error_code='ssh_backoff',
@@ -6004,7 +6021,7 @@ done < "$BW"
         dual = net6 is not None
         sections, codes, failed = self._run_collect_script(
             protocol_type, dual, False, attempted,
-            timeout=self._remaining_budget(deadline))
+            timeout=self._deadline_ssh_timeout(deadline))
         if failed is not None:
             return failed
         if self._past_deadline(deadline):
@@ -6019,7 +6036,7 @@ done < "$BW"
                 fb_attempted = int(time.time())
                 fb_sections, fb_codes, fb_failed = self._run_collect_script(
                     protocol_type, dual, True, fb_attempted,
-                    timeout=self._remaining_budget(deadline))
+                    timeout=self._deadline_ssh_timeout(deadline))
                 if fb_failed is not None:
                     return fb_failed
                 return self._finish_cli_result(
@@ -6029,7 +6046,7 @@ done < "$BW"
                 if self._past_deadline(deadline):
                     return self._deadline_busy(attempted)
                 kind, live = self._liveness_lookup(
-                    protocol_type, self._remaining_budget(deadline))
+                    protocol_type, self._deadline_ssh_timeout(deadline))
                 if kind == 'busy':
                     return ConnCountResult(
                         status='busy', error_code=live,
@@ -6059,7 +6076,8 @@ done < "$BW"
 
     @staticmethod
     def _past_deadline(deadline):
-        return deadline is not None and time.monotonic() > deadline
+        # A budget spent exactly is spent: the next stage must not start.
+        return deadline is not None and time.monotonic() >= deadline
 
     @staticmethod
     def _remaining_budget(deadline):
@@ -6069,6 +6087,21 @@ done < "$BW"
         # Never a non-positive timeout, but never a padded one either: the
         # budget that reaches the transport is the budget that is left.
         return max(0.05, deadline - time.monotonic())
+
+    @staticmethod
+    def _deadline_ssh_timeout(deadline):
+        """Size one SSH timeout so the transport's worst case fits the budget.
+
+        A slow-but-healthy command may run for up to 2*timeout plus the
+        kill-switch grace, the stream drain and the exec-lock queue on the
+        real transport, so handing over the remaining budget verbatim would
+        let one call overshoot the attempt deadline by that overhead.
+        """
+        if deadline is None:
+            return None
+        remaining = deadline - time.monotonic()
+        return max(CONN_SSH_TIMEOUT_FLOOR,
+                   (remaining - CONN_SSH_WORST_CASE_OVERHEAD) / 2.0)
 
     @staticmethod
     def _deadline_busy(attempted):
@@ -6129,7 +6162,7 @@ done < "$BW"
             if self._past_deadline(deadline):
                 return self._deadline_busy(attempted)
             kind, live = self._liveness_lookup(
-                protocol_type, self._remaining_budget(deadline))
+                protocol_type, self._deadline_ssh_timeout(deadline))
             if kind == 'busy':
                 return ConnCountResult(
                     status='busy', error_code=live, error_stage='liveness',
