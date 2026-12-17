@@ -643,13 +643,16 @@ class ApiTokenTouchWorkerTests(unittest.TestCase):
             finished.set()
 
         async def scenario():
-            docs = _docs_with_tokens(_token('tok-1'), _token('tok-2'))
+            docs = _docs_with_tokens(
+                _token('tok-1'), _token('tok-2'), _token('tok-3'))
             worker = self.make_worker(docs, logger=logger, save=blocking_save)
             worker.start()
             self.assertTrue(worker.submit('tok-1', base.isoformat()))
-            self.assertTrue(await asyncio.to_thread(started.wait, 2))
             self.assertTrue(worker.submit(
                 'tok-2', (base + timedelta(seconds=1)).isoformat()))
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            self.assertTrue(worker.submit(
+                'tok-3', (base + timedelta(seconds=2)).isoformat()))
             loop = asyncio.get_running_loop()
             began = loop.time()
             await worker.close(timeout=0.05)
@@ -660,8 +663,15 @@ class ApiTokenTouchWorkerTests(unittest.TestCase):
             self.assertTrue(await asyncio.to_thread(finished.wait, 2))
 
         asyncio.run(scenario())
-        messages = [str(call.args[0]) for call in logger.warning.call_args_list]
-        self.assertTrue(any('shutdown drain timed out' in m and 'dropped' in m
+        messages = [
+            str(call.args[0]) % call.args[1:] if len(call.args) > 1
+            else str(call.args[0])
+            for call in logger.warning.call_args_list
+        ]
+        # Two tokens were already in the worker batch (one in flight, one not
+        # started) and one remained in _pending: all three must be reported.
+        self.assertTrue(any('shutdown drain timed out' in m
+                            and 'dropped 3 pending update(s)' in m
                             for m in messages), messages)
 
 

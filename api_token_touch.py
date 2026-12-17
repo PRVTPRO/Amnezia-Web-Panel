@@ -83,6 +83,9 @@ class ApiTokenTouchWorker:
         self._accepting = False
         self._stopping = False
         self._processing = False
+        # Remaining items of the batch currently owned by _run (the one in
+        # flight plus not-yet-started batch entries), for accurate shutdown logs.
+        self._in_flight = 0
         self.stats = {
             'queued': 0,
             'written': 0,
@@ -105,6 +108,7 @@ class ApiTokenTouchWorker:
             self._accepting = True
             self._stopping = False
             self._processing = False
+            self._in_flight = 0
         self._task = loop.create_task(
             self._run(wake, state_changed), name='api-token-last-used-worker')
 
@@ -174,10 +178,13 @@ class ApiTokenTouchWorker:
             if not batch:
                 continue
             self._processing = True
+            self._in_flight = len(batch)
             try:
                 for token_id, candidate in batch:
                     await self._persist_one(token_id, candidate)
+                    self._in_flight -= 1
             finally:
+                self._in_flight = 0
                 self._processing = False
                 state_changed.set()
 
@@ -254,8 +261,9 @@ class ApiTokenTouchWorker:
             wake.set()
         if task is None or task.get_loop() is not loop:
             dropped = self._discard_pending()
-            if dropped:
-                self._log_leftover(dropped)
+            in_flight = self._in_flight if self._processing else 0
+            if dropped or in_flight:
+                self._log_leftover(dropped + in_flight)
             self._task = None
             with self._pending_lock:
                 self._loop = None
@@ -264,7 +272,7 @@ class ApiTokenTouchWorker:
         drained = await self.drain(timeout=max(0.0, budget))
         if not drained:
             pending_left = self._discard_pending()
-            in_flight = 1 if self._processing else 0
+            in_flight = self._in_flight if self._processing else 0
             self._log_leftover(pending_left + in_flight)
         if not task.done():
             if wake is not None:
