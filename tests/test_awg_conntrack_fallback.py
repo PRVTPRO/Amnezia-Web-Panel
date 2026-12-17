@@ -826,6 +826,50 @@ class ProducerParserTests(unittest.TestCase):
         finally:
             awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
 
+    def test_config_success_with_spent_budget_skips_collect(self):
+        # A successful config read that consumed almost the whole budget
+        # must not be followed by a collect call: no SSH stage starts when
+        # the remaining budget cannot fit one.
+        original_deadline = awg_module.CONN_ATTEMPT_DEADLINE_SECONDS
+        original_overhead = awg_module.CONN_SSH_WORST_CASE_OVERHEAD
+        original_floor = awg_module.CONN_SSH_TIMEOUT_FLOOR
+        awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = 0.2
+        awg_module.CONN_SSH_WORST_CASE_OVERHEAD = 0.05
+        awg_module.CONN_SSH_TIMEOUT_FLOOR = 0.02
+        try:
+            reset_state()
+            ssh = FakeSSH()
+            mgr = manager(ssh)
+            config_calls = []
+
+            def slow_config(protocol_type, timeout=None):
+                config_calls.append(timeout)
+                # The config read consumed almost the whole budget.
+                time.sleep(0.15)
+                return CONFIG_V4
+
+            mgr._get_server_config = slow_config
+            started = time.monotonic()
+            result = mgr._collect_conn_count_result('awg')
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.status, 'busy')
+            self.assertEqual(result.error_code, 'attempt_timeout')
+            self.assertEqual(result.error_stage, 'deadline')
+            self.assertTrue(result.retry_pending)
+            # The config read itself ran (the guard before it passed) ...
+            self.assertEqual(len(config_calls), 1)
+            self.assertIsNotNone(config_calls[0])
+            # ... but the collect script never opened an SSH call.
+            self.assertEqual(ssh.script_calls, [])
+            self.assertEqual(ssh.commands, [])
+            # Wall clock only as a generous sanity margin.
+            self.assertLess(elapsed,
+                            awg_module.CONN_ATTEMPT_DEADLINE_SECONDS + 0.5)
+        finally:
+            awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
+            awg_module.CONN_SSH_WORST_CASE_OVERHEAD = original_overhead
+            awg_module.CONN_SSH_TIMEOUT_FLOOR = original_floor
+
     def test_config_read_is_bounded_by_the_attempt_budget(self):
         original_deadline = awg_module.CONN_ATTEMPT_DEADLINE_SECONDS
         original_overhead = awg_module.CONN_SSH_WORST_CASE_OVERHEAD

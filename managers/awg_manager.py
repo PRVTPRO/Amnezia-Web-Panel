@@ -6023,6 +6023,10 @@ done < "$BW"
                 status='degraded', error_code=exc.code,
                 error_stage=exc.stage, attempted_at=attempted)
         dual = net6 is not None
+        if self._deadline_blocked(deadline):
+            # The config read itself consumed the budget: no collect stage
+            # may open an SSH call now.
+            return self._deadline_busy(attempted)
         sections, codes, failed = self._run_collect_script(
             protocol_type, dual, False, attempted,
             timeout=self._deadline_ssh_timeout(deadline))
