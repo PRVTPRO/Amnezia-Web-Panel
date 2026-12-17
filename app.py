@@ -46,6 +46,7 @@ from typing import Optional, List, Dict, Any
 import uvicorn
 import httpx
 import cheburcheck
+from api_token_touch import ApiTokenTouchWorker
 try:
     from multicolorcaptcha import CaptchaGenerator
 except ImportError:
@@ -3321,21 +3322,55 @@ def _resolve_api_token(data: dict, raw_token: str):
     return (entry, user)
 
 
-def _touch_api_token(token_entry: dict) -> bool:
-    """Update last_used_at on a token entry, but only if enough time has passed
-    since the previous touch — avoids hot-write loops under load. Returns True
-    if the entry was updated and the caller should persist data."""
-    now = datetime.now()
+def _touch_api_token(token_entry: dict, now: Optional[datetime] = None):
+    """Return the last_used_at candidate when a touch is due, else None.
+
+    Never mutates token_entry: the request snapshot only decides whether the
+    touch is due.  The coalescing worker later applies the candidate to fresh
+    data under DATA_LOCK, so an old snapshot cannot overwrite saved changes.
+    """
+    now = now or datetime.now()
     last = token_entry.get('last_used_at')
     if last:
         try:
             prev = datetime.fromisoformat(last)
             if (now - prev).total_seconds() < API_TOKEN_TOUCH_INTERVAL:
-                return False
+                return None
         except Exception:
             pass
-    token_entry['last_used_at'] = now.isoformat()
-    return True
+    return now.isoformat()
+
+
+_API_TOKEN_SHUTDOWN_TIMEOUT = 2.0
+_api_token_touch_worker = ApiTokenTouchWorker(
+    load=lambda: load_data(),
+    save=lambda data: save_data(data),
+    lock_provider=lambda: DATA_LOCK,
+    logger=logger,
+    interval_getter=lambda: API_TOKEN_TOUCH_INTERVAL,
+    shutdown_timeout=_API_TOKEN_SHUTDOWN_TIMEOUT,
+)
+
+
+def _schedule_api_token_touch(token_id, candidate):
+    try:
+        _api_token_touch_worker.submit(token_id, candidate)
+    except Exception:
+        logger.warning("Failed to schedule API token last_used_at update")
+
+
+async def _drain_api_token_touches(timeout=None):
+    return await _api_token_touch_worker.drain(timeout=timeout)
+
+
+@app.on_event('startup')
+async def start_api_token_touch_worker():
+    _api_token_touch_worker.start()
+
+
+@app.on_event('shutdown')
+async def stop_api_token_touch_worker():
+    await _api_token_touch_worker.close()
 
 
 def hash_password(password: str) -> str:
@@ -6076,8 +6111,9 @@ def _check_admin(request):
     Tokens are admin-equivalent and inherit the role of the user who created
     them — if that user is later disabled or demoted, the token stops working.
     Support is read-only: writes are refused by the middleware. The result is
-    cached on request.state so the middleware and the handler resolve it once
-    (a Bearer token touch writes data.json at most once per request).
+    cached on request.state so the middleware and the handler resolve it once.
+    Best-effort last-used tracking only schedules a coalesced touch; it never
+    waits for disk and never persists the request's old data snapshot.
     """
     state = getattr(request, 'state', None)
     if state is not None and getattr(state, '_actor_resolved', False):
@@ -6095,13 +6131,19 @@ def _check_admin(request):
             resolved = _resolve_api_token(data, raw_token)
             if resolved:
                 entry, token_user = resolved
-                # Best-effort last-used tracking; swallow write errors so a
-                # flaky disk never blocks an API call from succeeding.
+                # Best-effort last-used tracking is queued O(1); the worker
+                # re-reads fresh data and saves it under DATA_LOCK, so a
+                # flaky disk never blocks or fails this API call.
                 try:
-                    if _touch_api_token(entry):
-                        save_data(data)
-                except Exception as e:
-                    logger.warning(f"Failed to touch API token last_used_at: {e}")
+                    candidate = _touch_api_token(entry)
+                    token_id = str(entry.get('id') or '')
+                    if candidate and token_id:
+                        # globals() keeps isolated AST auth tests runnable.
+                        scheduler = globals().get('_schedule_api_token_touch')
+                        if scheduler is not None:
+                            scheduler(token_id, candidate)
+                except Exception:
+                    logger.warning("Failed to schedule API token last_used_at update")
                 actor = token_user
 
     if state is not None:
