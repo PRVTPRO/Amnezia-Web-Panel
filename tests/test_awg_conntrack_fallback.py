@@ -725,6 +725,8 @@ class ProducerParserTests(unittest.TestCase):
         original_overhead = awg_module.CONN_SSH_WORST_CASE_OVERHEAD
         original_floor = awg_module.CONN_SSH_TIMEOUT_FLOOR
         awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = 30
+        awg_module.CONN_SSH_WORST_CASE_OVERHEAD = 0.05
+        awg_module.CONN_SSH_TIMEOUT_FLOOR = 0.02
         try:
             reset_state()
             ssh = FakeSSH()
@@ -761,6 +763,68 @@ class ProducerParserTests(unittest.TestCase):
                                 awg_module.CONN_SSH_TIMEOUT_FLOOR)
         self.assertLessEqual(
             worst, awg_module.CONN_ATTEMPT_DEADLINE_SECONDS)
+
+    def test_small_remaining_budget_skips_ssh_entirely(self):
+        # A remaining budget that cannot fit even the smallest SSH call
+        # (worst case 2*floor + overhead) must not open one - not even the
+        # config read - and the attempt reports the deadline immediately.
+        original_deadline = awg_module.CONN_ATTEMPT_DEADLINE_SECONDS
+        try:
+            for remaining in (36.99, 20, 1):
+                with self.subTest(remaining=remaining):
+                    reset_state()
+                    awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = remaining
+                    ssh = FakeSSH()
+                    mgr = manager(ssh)
+                    config_calls = []
+                    original_config = mgr._get_server_config
+
+                    def config_spy(protocol_type, timeout=None):
+                        config_calls.append(timeout)
+                        return original_config(protocol_type)
+
+                    mgr._get_server_config = config_spy
+                    result = mgr._collect_conn_count_result('awg')
+                    self.assertEqual(result.status, 'busy')
+                    self.assertEqual(result.error_code, 'attempt_timeout')
+                    self.assertEqual(result.error_stage, 'deadline')
+                    self.assertTrue(result.retry_pending)
+                    # No SSH call and not even a config read happened.
+                    self.assertEqual(ssh.commands, [])
+                    self.assertEqual(ssh.script_calls, [])
+                    self.assertEqual(config_calls, [])
+        finally:
+            awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
+
+    def test_minimum_fitting_budget_runs_with_sized_timeout(self):
+        # Once the remaining budget can fit the smallest call, the attempt
+        # proceeds and every call carries a timeout whose worst case still
+        # fits the budget.
+        original_deadline = awg_module.CONN_ATTEMPT_DEADLINE_SECONDS
+        try:
+            for deadline in (37.5, 60):
+                with self.subTest(deadline=deadline):
+                    reset_state()
+                    awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = deadline
+                    ssh = FakeSSH()
+                    seen = []
+                    original = ssh.run_sudo_command
+
+                    def watch(command, timeout=60):
+                        seen.append(timeout)
+                        return original(command, timeout)
+
+                    ssh.run_sudo_command = watch
+                    result = manager(ssh)._collect_conn_count_result('awg')
+                    self.assertEqual(result.status, 'ok')
+                    self.assertTrue(seen)
+                    for timeout in seen:
+                        self.assertLessEqual(
+                            2 * timeout
+                            + awg_module.CONN_SSH_WORST_CASE_OVERHEAD,
+                            deadline)
+        finally:
+            awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
 
     def test_config_read_is_bounded_by_the_attempt_budget(self):
         original_deadline = awg_module.CONN_ATTEMPT_DEADLINE_SECONDS

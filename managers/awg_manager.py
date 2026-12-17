@@ -5991,6 +5991,10 @@ done < "$BW"
         # fallback + liveness. Each stage is bounded on its own, but their
         # sum must still fit one sane attempt.
         deadline = time.monotonic() + CONN_ATTEMPT_DEADLINE_SECONDS
+        if self._deadline_blocked(deadline):
+            # Even the first stage (the config read) must not open an SSH
+            # call when the budget cannot fit one.
+            return self._deadline_busy(attempted)
         try:
             net4, net6 = self._peer_networks_strict(
                 protocol_type, self._deadline_ssh_timeout(deadline))
@@ -6024,14 +6028,14 @@ done < "$BW"
             timeout=self._deadline_ssh_timeout(deadline))
         if failed is not None:
             return failed
-        if self._past_deadline(deadline):
+        if self._deadline_blocked(deadline):
             return self._deadline_busy(attempted)
         if codes.get('PROC') == 0:
             try:
                 counts = self._parse_conn_payload(
                     sections.get('PROC', ''), net4, net6)
             except ConnMonitorError:
-                if self._past_deadline(deadline):
+                if self._deadline_blocked(deadline):
                     return self._deadline_busy(attempted)
                 fb_attempted = int(time.time())
                 fb_sections, fb_codes, fb_failed = self._run_collect_script(
@@ -6043,7 +6047,7 @@ done < "$BW"
                     fb_sections, fb_codes, net4, net6, fb_attempted,
                     protocol_type, deadline)
             if counts:
-                if self._past_deadline(deadline):
+                if self._deadline_blocked(deadline):
                     return self._deadline_busy(attempted)
                 kind, live = self._liveness_lookup(
                     protocol_type, self._deadline_ssh_timeout(deadline))
@@ -6075,9 +6079,19 @@ done < "$BW"
             sections, codes, net4, net6, attempted, protocol_type, deadline)
 
     @staticmethod
-    def _past_deadline(deadline):
-        # A budget spent exactly is spent: the next stage must not start.
-        return deadline is not None and time.monotonic() >= deadline
+    def _deadline_blocked(deadline):
+        """No further stage may start: budget spent or too small to fit.
+
+        Even the smallest SSH call still costs 2*CONN_SSH_TIMEOUT_FLOOR
+        plus the transport worst-case overhead, so a remaining budget below
+        that cannot honour the deadline no matter what timeout is handed
+        over. Such an attempt stops before opening any SSH call.
+        """
+        if deadline is None:
+            return False
+        remaining = deadline - time.monotonic()
+        return remaining < (CONN_SSH_WORST_CASE_OVERHEAD
+                            + 2 * CONN_SSH_TIMEOUT_FLOOR)
 
     @staticmethod
     def _remaining_budget(deadline):
@@ -6159,7 +6173,7 @@ done < "$BW"
         for ip, cnt in v6_counts.items():
             combined[ip] = combined.get(ip, 0) + cnt
         if combined:
-            if self._past_deadline(deadline):
+            if self._deadline_blocked(deadline):
                 return self._deadline_busy(attempted)
             kind, live = self._liveness_lookup(
                 protocol_type, self._deadline_ssh_timeout(deadline))
