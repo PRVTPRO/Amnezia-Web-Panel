@@ -838,6 +838,9 @@ SERVER_MUTATION_LOCK = asyncio.Lock()
 
 @app.on_event('shutdown')
 async def close_panel_lease():
+    # Reject and drain token-usage work before releasing the panel lease, so a
+    # queued telemetry write can never race a recovery/restart process.
+    await stop_api_token_touch_worker()
     await tg_bot.stop_bot()
     if _panel_lease is not None:
         _panel_lease.close()
@@ -3368,7 +3371,6 @@ async def start_api_token_touch_worker():
     _api_token_touch_worker.start()
 
 
-@app.on_event('shutdown')
 async def stop_api_token_touch_worker():
     await _api_token_touch_worker.close()
 

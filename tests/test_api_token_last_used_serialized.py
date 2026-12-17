@@ -311,6 +311,78 @@ class SerializedTouchAppTests(PanelFixture):
         self.assertTrue(tokens['tok-1'].get('last_used_at'))
         self.assertEqual(tokens['tok-2'].get('last_used_at'), '2020-01-01T00:00:00')
 
+    def test_shutdown_rejects_touches_before_lease_release(self):
+        import contextlib
+        client = TestClient(panel.app)
+        client.__enter__()
+        exited = False
+        stop_started = threading.Event()
+        release_stop = threading.Event()
+        order = []
+        errors = []
+        worker = panel._api_token_touch_worker
+        original_close = worker.close
+
+        async def recording_worker_close(*args, **kwargs):
+            order.append('worker_close_start')
+            try:
+                return await original_close(*args, **kwargs)
+            finally:
+                order.append('worker_close_end')
+
+        async def blocking_stop():
+            order.append('stop_bot_start')
+            stop_started.set()
+            await asyncio.to_thread(release_stop.wait, 5)
+            order.append('stop_bot_end')
+
+        lease = panel._panel_lease
+        original_lease_close = lease.close if lease is not None else None
+
+        def recording_lease_close():
+            order.append('lease_close')
+            if original_lease_close is not None:
+                return original_lease_close()
+
+        def exit_app():
+            try:
+                client.__exit__(None, None, None)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        thread = None
+        try:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(
+                    mock.patch.object(worker, 'close', new=recording_worker_close))
+                stack.enter_context(
+                    mock.patch.object(panel.tg_bot, 'stop_bot', new=blocking_stop))
+                if lease is not None:
+                    stack.enter_context(
+                        mock.patch.object(lease, 'close', new=recording_lease_close))
+                thread = threading.Thread(target=exit_app)
+                thread.start()
+                self.assertTrue(stop_started.wait(5), 'shutdown never reached stop_bot')
+                accepted = worker.submit('tok-1', datetime.now().isoformat())
+                closed_before_stop = 'worker_close_end' in order
+                release_stop.set()
+                thread.join(10)
+                exited = True
+                self.assertFalse(thread.is_alive(), 'shutdown hung')
+        finally:
+            release_stop.set()
+            if thread is not None and thread.is_alive():
+                thread.join(10)
+            if not exited:
+                try:
+                    client.__exit__(None, None, None)
+                except Exception:
+                    pass
+        self.assertEqual(errors, [])
+        self.assertFalse(accepted, 'touch was accepted during shutdown')
+        self.assertTrue(closed_before_stop, order)
+        self.assertLess(order.index('worker_close_end'), order.index('lease_close'))
+
     def test_disk_error_is_logged_once_without_auth_failure_or_retry(self):
         calls = []
 
