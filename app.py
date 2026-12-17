@@ -46,7 +46,7 @@ from typing import Optional, List, Dict, Any
 import uvicorn
 import httpx
 import cheburcheck
-from api_token_touch import ApiTokenTouchWorker
+from api_token_touch import ApiTokenTouchWorker, normalize_timestamp
 try:
     from multicolorcaptcha import CaptchaGenerator
 except ImportError:
@@ -3335,12 +3335,11 @@ def _touch_api_token(token_entry: dict, now: Optional[datetime] = None):
     now = now or datetime.now()
     last = token_entry.get('last_used_at')
     if last:
-        try:
-            prev = datetime.fromisoformat(last)
-            if (now - prev).total_seconds() < API_TOKEN_TOUCH_INTERVAL:
+        previous = normalize_timestamp(last)
+        current = normalize_timestamp(now)
+        if previous is not None and current is not None:
+            if (current - previous).total_seconds() < API_TOKEN_TOUCH_INTERVAL:
                 return None
-        except Exception:
-            pass
     return now.isoformat()
 
 

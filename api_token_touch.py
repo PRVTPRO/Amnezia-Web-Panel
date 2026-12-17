@@ -8,51 +8,55 @@ snapshot can never overwrite unrelated state.
 """
 import asyncio
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 
-def _parse_timestamp(value: Any) -> Optional[datetime]:
+def normalize_timestamp(value: Any) -> Optional[datetime]:
+    """Parse ISO/datetime into an aware UTC datetime.
+
+    Naive values are treated as UTC so naive and aware timestamps can always
+    be compared strictly instead of falling back on subtraction errors.
+    """
     if isinstance(value, datetime):
-        return value
-    if not isinstance(value, str) or not value:
+        parsed = value
+    elif isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value)
+        except (TypeError, ValueError):
+            return None
+    else:
         return None
-    try:
-        return datetime.fromisoformat(value)
-    except (TypeError, ValueError):
-        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+_parse_timestamp = normalize_timestamp
 
 
 def _touch_is_newer(candidate: str, current: str) -> bool:
     """True when candidate is at least as new as the pending timestamp."""
-    new_dt = _parse_timestamp(candidate)
-    old_dt = _parse_timestamp(current)
+    new_dt = normalize_timestamp(candidate)
+    old_dt = normalize_timestamp(current)
     if new_dt is not None and old_dt is not None:
-        try:
-            return new_dt >= old_dt
-        except TypeError:
-            # Mixed naive/aware values: fall back to lexical ISO ordering.
-            pass
+        return new_dt >= old_dt
     return str(candidate) >= str(current)
 
 
 def _should_apply_touch(entry: dict, candidate: str, interval: float) -> bool:
     """Apply a candidate only when it is due and not older than stored time."""
-    candidate_dt = _parse_timestamp(candidate)
+    candidate_dt = normalize_timestamp(candidate)
     if candidate_dt is None:
         return False
     last = entry.get('last_used_at')
     if last:
-        previous = _parse_timestamp(last)
+        previous = normalize_timestamp(last)
         if previous is not None:
-            try:
-                if previous >= candidate_dt:
-                    return False
-                if (candidate_dt - previous).total_seconds() < interval:
-                    return False
-            except TypeError:
-                # Keep the historical tolerance for malformed/mixed values.
-                pass
+            if previous >= candidate_dt:
+                return False
+            if (candidate_dt - previous).total_seconds() < interval:
+                return False
     return True
 
 

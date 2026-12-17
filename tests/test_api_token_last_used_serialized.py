@@ -113,6 +113,9 @@ class SerializedTouchAppTests(PanelFixture):
         before = recent['last_used_at']
         self.assertFalse(panel._touch_api_token(recent))
         self.assertEqual(recent['last_used_at'], before)
+        aware_newer = self.token_entry('aware-newer', ADMIN_TOKEN, 'admin-id',
+                                       '2030-01-01T00:00:00+00:00')
+        self.assertFalse(panel._touch_api_token(aware_newer))
         self.assertEqual(panel.API_TOKEN_TOUCH_INTERVAL, 300)
 
     def test_check_admin_without_running_loop_returns_actor_without_disk_write(self):
@@ -522,6 +525,61 @@ class ApiTokenTouchWorkerTests(unittest.TestCase):
                              (base + timedelta(seconds=1000)).isoformat())
             self.assertEqual(tokens['old']['last_used_at'],
                              (base + timedelta(seconds=2000)).isoformat())
+
+        asyncio.run(scenario())
+
+    def test_mixed_naive_and_aware_timestamps_keep_newer_timestamp(self):
+        docs = _docs_with_tokens(
+            _token('aware-newer', '2030-01-01T00:00:00+00:00'),
+            _token('naive-newer', '2030-01-01T00:00:00'),
+            _token('tz-newer', '2030-01-01T03:00:00+03:00'),
+            _token('old-mixed', '2020-01-01T00:00:00+00:00'),
+        )
+
+        async def scenario():
+            worker = self.make_worker(docs)
+            worker.start()
+            try:
+                self.assertTrue(worker.submit(
+                    'aware-newer', '2026-01-01T00:00:00'))
+                self.assertTrue(worker.submit(
+                    'naive-newer', '2026-01-01T00:00:00+00:00'))
+                self.assertTrue(worker.submit(
+                    'tz-newer', '2029-12-31T23:00:00+00:00'))
+                self.assertTrue(worker.submit(
+                    'old-mixed', '2026-01-01T00:00:00'))
+                self.assertTrue(await worker.drain(timeout=2))
+            finally:
+                await worker.close(timeout=1)
+            self.assertEqual(len(docs.saves), 1)
+            tokens = {t['id']: t for t in docs.saves[0]['api_tokens']}
+            self.assertEqual(tokens['aware-newer']['last_used_at'],
+                             '2030-01-01T00:00:00+00:00')
+            self.assertEqual(tokens['naive-newer']['last_used_at'],
+                             '2030-01-01T00:00:00')
+            self.assertEqual(tokens['tz-newer']['last_used_at'],
+                             '2030-01-01T03:00:00+03:00')
+            self.assertEqual(tokens['old-mixed']['last_used_at'],
+                             '2026-01-01T00:00:00')
+
+        asyncio.run(scenario())
+
+    def test_coalescing_normalizes_mixed_timestamps_and_out_of_order(self):
+        docs = _docs_with_tokens(_token('tok-mixed'))
+        newer = '2030-01-01T02:00:00'              # 02:00 UTC as naive
+        older_aware = '2030-01-01T04:00:00+03:00'  # 01:00 UTC, lexically greater
+
+        async def scenario():
+            worker = self.make_worker(docs)
+            worker.start()
+            try:
+                self.assertTrue(worker.submit('tok-mixed', newer))
+                self.assertTrue(worker.submit('tok-mixed', older_aware))
+                self.assertTrue(await worker.drain(timeout=2))
+            finally:
+                await worker.close(timeout=1)
+            self.assertEqual(len(docs.saves), 1)
+            self.assertEqual(docs.saves[0]['api_tokens'][0]['last_used_at'], newer)
 
         asyncio.run(scenario())
 
