@@ -306,6 +306,7 @@ fi
         self.ssh.upload_file_sudo(
             self._dockerfile_content(self.DOCKER_IMAGE, AWG_QUICK_FORCE_USERSPACE_PATCH),
             f"{dockerfile_folder}/Dockerfile",
+            mode=0o600,
         )
         out, err, code = self.ssh.run_sudo_command(
             f"docker build --no-cache --pull -t {self.CONTAINER_NAME} {dockerfile_folder}",

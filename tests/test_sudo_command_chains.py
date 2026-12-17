@@ -7,6 +7,7 @@ single `sh -c` (the pattern the rest of BackupManager already uses).
 """
 
 import unittest
+from contextlib import contextmanager
 
 from managers.backup_manager import BackupManager
 from managers.adguard_manager import AdguardManager
@@ -25,10 +26,23 @@ class RecordingSSH:
 
     def run_command(self, command, timeout=60):
         self.commands.append(command)
+        if 'mktemp -d' in command:
+            return '/tmp/amnezia-private.CHAIN123\n', '', 0
         # DNSManager gates its install on this probe
         return ('Docker version 27.0.3' if 'docker --version' in command else ''), '', 0
 
-    def write_file(self, path, content):
+    def remote_identity(self):
+        return '1000', '1000'
+
+    @contextmanager
+    def private_staging(self, sudo_cleanup=False):
+        path = '/tmp/amnezia-private.CHAIN123'
+        try:
+            yield path
+        finally:
+            self.run_sudo_command('rm -rf -- ' + path)
+
+    def write_file(self, path, content, mode=0o600):
         pass
 
     def upload_file(self, content, path):
@@ -51,12 +65,14 @@ class SudoChainTests(unittest.TestCase):
     def test_backup_fetch_runs_the_chain_in_one_shell(self):
         ssh = RecordingSSH()
         BackupManager(ssh)._fetch_remote_archive('/opt/amnezia/backups/awg2/awg2-2026.tar.gz')
-        cmd = ssh.commands[0]
-        self.assertTrue(cmd.startswith('sh -c '), cmd)
+        cmd = next(c for c in ssh.commands if c.startswith('sh -c ') and 'cp ' in c)
         self.assertTrue(chain_is_wrapped(cmd), cmd)
-        # the copy still targets the same paths
+        # the copy still targets the same paths, now chowned/0600 in private staging
         self.assertIn('/opt/amnezia/backups/awg2/awg2-2026.tar.gz', cmd)
-        self.assertIn('chmod 0644', cmd)
+        self.assertIn('/tmp/amnezia-private.CHAIN123/awg2-2026.tar.gz', cmd)
+        self.assertIn('chown 1000:1000', cmd)
+        self.assertIn('chmod 0600', cmd)
+        self.assertNotIn('0644', cmd)
 
     def test_dns_network_creation_runs_the_chain_in_one_shell(self):
         ssh = RecordingSSH(code=0)

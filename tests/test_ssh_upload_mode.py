@@ -40,12 +40,22 @@ class UploadModeTests(unittest.TestCase):
         self.assertFalse(any('chmod 644' in c for c in commands))
         self.assertIn('rm -rf -- ' + STAGING, commands)
 
-    def test_the_default_stays_world_readable(self):
-        self._ssh().upload_file_sudo('{}', '/opt/amnezia/xray/xray_public.key')
+    def test_the_default_is_root_only_and_never_world_readable(self):
+        self._ssh().upload_file_sudo('{}', '/opt/amnezia/xray/secret.json')
 
         commands = self._commands()
-        self.assertIn('chmod 644 /opt/amnezia/xray/xray_public.key', commands)
-        self.assertFalse(any(c.startswith('chmod 600') for c in commands))
+        chmod = next(i for i, c in enumerate(commands) if c.startswith('chmod 600 '))
+        move = next(i for i, c in enumerate(commands) if c.startswith('mv -- '))
+        self.assertLess(chmod, move)
+        self.assertFalse(any('chmod 644' in c or 'chmod 0644' in c for c in commands))
+
+    def test_an_explicit_world_readable_mode_is_only_for_non_secrets(self):
+        self._ssh().upload_file_sudo('{}', '/etc/systemd/system/example.service', mode=0o644)
+
+        commands = self._commands()
+        chmod = next(i for i, c in enumerate(commands) if c.startswith('chmod 644 '))
+        move = next(i for i, c in enumerate(commands) if c.startswith('mv -- '))
+        self.assertLess(chmod, move)
 
     def test_a_mode_that_cannot_be_set_aborts_before_the_file_is_moved(self):
         with self.assertRaises(RuntimeError):

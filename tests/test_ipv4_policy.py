@@ -45,7 +45,7 @@ def make_ssh(script):
     ssh.run_command = run_command
     ssh.calls = calls
     uploads = []
-    ssh.upload_file_sudo = lambda content, path: uploads.append((content, path))
+    ssh.upload_file_sudo = lambda content, path, mode=None: uploads.append((content, path))
     ssh.uploads = uploads
     return ssh
 

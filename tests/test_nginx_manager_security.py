@@ -36,7 +36,7 @@ class FakeSSH:
             return '', '', 1
         return '', '', 0
 
-    def upload_file_sudo(self, content, path):
+    def upload_file_sudo(self, content, path, mode=None):
         self.commands.append('upload %s' % path)
         self.files[path] = content
         return True

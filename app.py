@@ -10050,9 +10050,9 @@ def _persist_egress(ssh, subnets, ip):
             + 'WantedBy=multi-user.target' + chr(10))
     ssh.run_sudo_command(
         'systemctl disable --now amnezia-egress-snat 2>/dev/null || true')
-    ssh.upload_file_sudo(script, '/opt/amnezia/egress-snat.sh')
+    ssh.upload_file_sudo(script, '/opt/amnezia/egress-snat.sh', mode=0o700)
     ssh.run_sudo_command('chmod +x /opt/amnezia/egress-snat.sh')
-    ssh.upload_file_sudo(unit, '/etc/systemd/system/amnezia-egress-snat.service')
+    ssh.upload_file_sudo(unit, '/etc/systemd/system/amnezia-egress-snat.service', mode=0o644)
     ssh.run_sudo_command('systemctl daemon-reload')
     ssh.run_sudo_command('systemctl enable amnezia-egress-snat')
 
@@ -13746,7 +13746,6 @@ def api_protocol_backup_download(request: Request, server_id: int, req: BackupDo
         return JSONResponse({'error': 'Invalid backup filename'}, status_code=400)
     ssh = None
     tmp_path = None
-    remote_temp_dir = None
     remote_path = f'{manager.BACKUP_ROOT}/{safe_proto}/{filename}'
     try:
         data = load_data()
@@ -13755,22 +13754,29 @@ def api_protocol_backup_download(request: Request, server_id: int, req: BackupDo
         server = data['servers'][server_id]
         ssh = get_ssh(server)
         ssh.connect()
-        # mktemp creates a mode-0700 directory owned by the SSH/SFTP user.
-        # The root-owned readable copy stays inaccessible to other local users.
-        remote_temp_dir = ssh._make_private_temp_dir()
-        tmp_remote = remote_temp_dir + '/' + filename
-        quoted_remote = shlex.quote(remote_path)
-        quoted_tmp = shlex.quote(tmp_remote)
-        # `sudo <a> && <b>` elevates only `<a>`; the whole chain needs one shell
-        _, err, code = ssh.run_sudo_command(
-            f"sh -c {shlex.quote(f'test -f {quoted_remote} && cp {quoted_remote} {quoted_tmp} && chmod 0644 {quoted_tmp}')}"
-        )
-        if code != 0:
-            return JSONResponse({'error': err or 'Backup not found'}, status_code=404)
-        fd, tmp_path = tempfile.mkstemp(prefix='amnezia-backup-', suffix='.tar.gz')
-        os.close(fd)
-        with ssh.sftp_transfer() as sftp:
-            sftp.get(tmp_remote, tmp_path)
+        # mktemp creates a mode-0700 directory owned by the SSH/SFTP user. The
+        # root copy is chowned to that SFTP user and made 0600: readable by the
+        # transfer, invisible to every other local user.
+        uid, gid = ssh.remote_identity()
+        with ssh.private_staging(sudo_cleanup=True) as remote_temp_dir:
+            tmp_remote = remote_temp_dir + '/' + filename
+            quoted_remote = shlex.quote(remote_path)
+            quoted_tmp = shlex.quote(tmp_remote)
+            copy_cmd = (
+                f"test -f {quoted_remote} && cp -- {quoted_remote} {quoted_tmp}"
+                f" && chown {uid}:{gid} -- {quoted_tmp}"
+                f" && chmod 0600 -- {quoted_tmp}"
+            )
+            # `sudo <a> && <b>` elevates only `<a>`; the whole chain needs one shell
+            _, err, code = ssh.run_sudo_command(
+                f"sh -c {shlex.quote(copy_cmd)}"
+            )
+            if code != 0:
+                return JSONResponse({'error': err or 'Backup not found'}, status_code=404)
+            fd, tmp_path = tempfile.mkstemp(prefix='amnezia-backup-', suffix='.tar.gz')
+            os.close(fd)
+            with ssh.sftp_transfer() as sftp:
+                sftp.get(tmp_remote, tmp_path)
         return FileResponse(
             tmp_path,
             media_type='application/gzip',
@@ -13788,15 +13794,9 @@ def api_protocol_backup_download(request: Request, server_id: int, req: BackupDo
     finally:
         if ssh:
             try:
-                if remote_temp_dir:
-                    _, cleanup_error, cleanup_code = ssh.run_sudo_command(
-                        'rm -rf -- ' + shlex.quote(remote_temp_dir))
-                    if cleanup_code != 0:
-                        logger.warning('Remote backup staging cleanup failed: %s', cleanup_error)
-            except Exception:
-                logger.warning('Remote backup staging cleanup failed', exc_info=True)
-            finally:
                 ssh.disconnect()
+            except Exception:
+                pass
 
 
 @app.post('/api/servers/{server_id}/backups/upload', tags=["Protocols"])
@@ -17736,7 +17736,9 @@ def push_user_subscription(data, user, sub_settings, nginx_server):
         if (out or '').strip() == payload:
             return token, len(links), errors, True
         ssh.run_sudo_command(f"mkdir -p {shlex.quote(sub_dir)}")
-        ssh.upload_file_sudo(payload, remote_path)
+        # Served by the nginx worker (non-root in the container): must stay
+        # readable by that service; this is the deliberately "mask" file.
+        ssh.upload_file_sudo(payload, remote_path, mode=0o644)
     finally:
         ssh.disconnect()
     return token, len(links), errors, False

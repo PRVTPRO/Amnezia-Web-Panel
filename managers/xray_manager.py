@@ -497,7 +497,7 @@ class XrayManager:
         self.ssh.run_sudo_command(f"mkdir -p {dockerfile_folder}")
         self.ssh.upload_file_sudo(
             self._dockerfile_content(release=target_release, arch=arch),
-            f"{dockerfile_folder}/Dockerfile")
+            f"{dockerfile_folder}/Dockerfile", mode=0o600)
         report('build', f"building the image with Xray-core {target_release}")
         _, err, code = self.ssh.run_sudo_command(
             f"docker build --no-cache "
@@ -718,7 +718,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         dockerfile_folder = f"/opt/amnezia/{self.container_name}"
         dockerfile_content = self._dockerfile_content(arch=arch)
         self.ssh.run_sudo_command(f"mkdir -p {dockerfile_folder}")
-        self.ssh.upload_file_sudo(dockerfile_content, f"{dockerfile_folder}/Dockerfile")
+        self.ssh.upload_file_sudo(dockerfile_content, f"{dockerfile_folder}/Dockerfile", mode=0o600)
         
         old_image_id = docker_image_cleanup.image_id(self.ssh, self.image_name)
         _, err, code = self.ssh.run_sudo_command(
@@ -842,12 +842,12 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         # See client/server_scripts/xray/configure_container.sh for the canonical layout.
         self.ssh.upload_file_sudo(priv_key + '\n', f"{config_dir}/xray_private.key",
                                   mode=CONFIG_MODE)
-        self.ssh.upload_file_sudo(pub_key + '\n', f"{config_dir}/xray_public.key")
-        self.ssh.upload_file_sudo(short_id + '\n', f"{config_dir}/xray_short_id.key")
+        self.ssh.upload_file_sudo(pub_key + '\n', f"{config_dir}/xray_public.key", mode=CONFIG_MODE)
+        self.ssh.upload_file_sudo(short_id + '\n', f"{config_dir}/xray_short_id.key", mode=CONFIG_MODE)
         # xray_uuid.key marks the install-time "default" client whose ID gets skipped on
         # auto-import. Panel installs do not reserve such a client, so we leave it empty.
-        self.ssh.upload_file_sudo('\n', f"{config_dir}/xray_uuid.key")
-        self.ssh.upload_file_sudo("[]", f"{config_dir}/clientsTable")
+        self.ssh.upload_file_sudo('\n', f"{config_dir}/xray_uuid.key", mode=CONFIG_MODE)
+        self.ssh.upload_file_sudo("[]", f"{config_dir}/clientsTable", mode=CONFIG_MODE)
 
         # Host-level BBR (same routine as AWG installs): the container's own
         # start.sh sets congestion control in its network namespace, but that

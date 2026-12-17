@@ -241,7 +241,7 @@ iptables -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -A FORWARD -j DOCKER-
             f'ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]\n'
         )
         self.ssh.run_sudo_command(f"mkdir -p {dockerfile_folder}")
-        self.ssh.upload_file_sudo(dockerfile_content, f"{dockerfile_folder}/Dockerfile")
+        self.ssh.upload_file_sudo(dockerfile_content, f"{dockerfile_folder}/Dockerfile", mode=0o600)
 
         old_image_id = docker_image_cleanup.image_id(self.ssh, self.CONTAINER_NAME)
         out, err, code = self.ssh.run_sudo_command(

@@ -33,7 +33,7 @@ class ScriptedSSH:
         self.commands.append(script)
         return '', '', 0
 
-    def upload_file_sudo(self, content, path):
+    def upload_file_sudo(self, content, path, mode=None):
         self.uploads[path] = content
 
     def run_sudo_command(self, command, timeout=60):

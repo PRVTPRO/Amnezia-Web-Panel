@@ -327,10 +327,10 @@ server {{
         out, _, code = self.ssh.run_sudo_command(f"cat {_q(path)} 2>/dev/null")
         return out if code == 0 else ''
 
-    def _write_file(self, path, content):
+    def _write_file(self, path, content, mode=0o600):
         parent = path.rsplit('/', 1)[0]
         self.ssh.run_sudo_command(f"mkdir -p {_q(parent)}")
-        self.ssh.upload_file_sudo(content, path)
+        self.ssh.upload_file_sudo(content, path, mode=mode)
 
     def _read_metadata(self):
         raw = self._read_file(self.META_PATH)
@@ -374,7 +374,8 @@ server {{
         return self._read_file(self.INDEX_PATH)
 
     def save_site_index(self, protocol_type='nginx', html=''):
-        self._write_file(self.INDEX_PATH, html or '')
+        # Read by the non-root nginx worker from the read-only html mount.
+        self._write_file(self.INDEX_PATH, html or '', mode=0o644)
         return True
 
     # ===================== INSTALL / REMOVE =====================

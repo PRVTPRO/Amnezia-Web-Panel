@@ -3614,7 +3614,7 @@ done
             AWG_QUICK_FORCE_USERSPACE_PATCH if base_proto in (self.AWG, self.AWG2, self.AWG3) else '',
         )
         self.ssh.run_sudo_command(f"mkdir -p {dockerfile_folder}")
-        self.ssh.upload_file_sudo(dockerfile_content, f"{dockerfile_folder}/Dockerfile")
+        self.ssh.upload_file_sudo(dockerfile_content, f"{dockerfile_folder}/Dockerfile", mode=0o600)
 
         # Run the build detached (see _docker_build_once) and, if the host
         # cannot reach Docker Hub, retry from the local base image.

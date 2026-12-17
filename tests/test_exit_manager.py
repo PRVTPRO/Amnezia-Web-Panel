@@ -70,7 +70,7 @@ class FakeSSH:
     def upload_file(self, content, path):
         self.uploads[path] = content
 
-    def upload_file_sudo(self, content, path):
+    def upload_file_sudo(self, content, path, mode=None):
         self.sudo_uploads[path] = content
 
     def run_command(self, cmd, timeout=60):

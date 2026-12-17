@@ -70,7 +70,7 @@ class FakeSSH:
             return '', '', 0
         return '', '', 0
 
-    def upload_file_sudo(self, content, remote_path):
+    def upload_file_sudo(self, content, remote_path, mode=None):
         self.uploads.append((content, remote_path))
         self.files[remote_path] = content
         return True

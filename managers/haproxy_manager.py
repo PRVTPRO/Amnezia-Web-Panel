@@ -140,10 +140,10 @@ backend placeholder
         out, _, code = self.ssh.run_sudo_command(f"cat {_q(path)} 2>/dev/null")
         return out if code == 0 else ''
 
-    def _write_file(self, path, content):
+    def _write_file(self, path, content, mode=0o600):
         parent = path.rsplit('/', 1)[0]
         self.ssh.run_sudo_command(f"mkdir -p {_q(parent)}")
-        self.ssh.upload_file_sudo(content, path)
+        self.ssh.upload_file_sudo(content, path, mode=mode)
 
     def _read_metadata(self):
         raw = self._read_file(self.META_PATH)
