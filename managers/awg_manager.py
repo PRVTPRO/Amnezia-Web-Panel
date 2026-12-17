@@ -5808,6 +5808,10 @@ done < "$BW"
                 if current['handshake_seen']:
                     return None
                 current['handshake_seen'] = True
+                if value == '(none)':
+                    # Valid output for a peer that never completed a
+                    # handshake: it stays offline, the show stays parseable.
+                    continue
                 age = self._parse_handshake_age(value)
                 if age is None:
                     return None

@@ -854,6 +854,40 @@ class NetworkLivenessTests(unittest.TestCase):
         self.assertEqual(mgr._parse_awg_show_live_ips(show),
                          {'10.8.1.17'})
 
+    def test_handshake_none_is_offline_peer_not_malformed_show(self):
+        # `latest handshake: (none)` is valid output for a peer that never
+        # completed a handshake: it stays offline, the rest of the show is
+        # still parsed and the attempt stays ok.
+        show = ('interface: awg0\n'
+                '  public key: SERVERPUB\n'
+                'peer: KEY_OLD\n'
+                '  allowed ips: 10.8.1.99/32\n'
+                '  latest handshake: (none)\n'
+                'peer: KEY_LIVE\n'
+                '  allowed ips: 10.8.1.17/32\n'
+                '  latest handshake: 45 seconds ago\n')
+        ssh = FakeSSH()
+        ssh.show_out = show
+        mgr = manager(ssh)
+        self.assertEqual(mgr._parse_awg_show_live_ips(show),
+                         {'10.8.1.17'})
+        self.assertIsNone(AWGManager._parse_handshake_age('(none)'))
+        result = mgr._collect_conn_count_result('awg')
+        self.assertEqual(result.status, 'ok')
+        self.assertEqual(result.counts, {'10.8.1.17': 897})
+        # A show whose only peer is offline is a valid empty live set.
+        only_offline = show.replace(
+            'peer: KEY_LIVE\n'
+            '  allowed ips: 10.8.1.17/32\n'
+            '  latest handshake: 45 seconds ago\n', '')
+        ssh = FakeSSH()
+        ssh.show_out = only_offline
+        mgr = manager(ssh)
+        self.assertEqual(mgr._parse_awg_show_live_ips(only_offline), set())
+        result = mgr._collect_conn_count_result('awg')
+        self.assertEqual(result.status, 'ok')
+        self.assertEqual(result.counts, {})
+
     def test_equivalent_ipv6_keys_are_canonicalized(self):
         ssh = FakeSSH()
         ssh.proc_rc = 1
