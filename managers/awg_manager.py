@@ -6374,15 +6374,17 @@ done < "$BW"
             snap.reason = 'counts_missing'
             return snap
         expected_digest = status.get('counts_digest')
-        if expected_digest:
-            # The status must describe exactly the counts stored next to it.
-            # A counts write that landed while the status write failed (even
-            # when the invalidation also failed) can never leave the old ok
-            # looking fresh - not even after a panel restart.
-            if expected_digest != self._counts_digest(snap.data):
-                snap.stale = True
-                snap.reason = 'status_counts_mismatch'
-                return snap
+        # The status must describe exactly the counts stored next to it.
+        # A counts write that landed while the status write failed (even
+        # when the invalidation also failed) can never leave the old ok
+        # looking fresh - not even after a panel restart. A status written
+        # by an older panel carries no digest at all, and it cannot prove
+        # it belongs to these counts either, so it is not trusted as fresh:
+        # the next successful write records the digest and self-heals.
+        if expected_digest != self._counts_digest(snap.data):
+            snap.stale = True
+            snap.reason = 'status_counts_mismatch'
+            return snap
         now = int(time.time())
         last_success = status.get('last_success_at')
         attempted = status.get('attempted_at')
