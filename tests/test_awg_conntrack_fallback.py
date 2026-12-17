@@ -641,12 +641,13 @@ class ProducerParserTests(unittest.TestCase):
             ssh.proc_out = ''
             ssh.config = CONFIG_V4
             needed = 0.24  # both conntrack producers are slow
+            requested = []
 
             def honest(command, timeout=60):
                 # A transport that honours the timeout it was given: the
-                # call must be cut at the remaining attempt budget instead
-                # of running to its own end.
+                # call is cut when the budget cannot cover the work.
                 if '@@CONN1_' in command:
+                    requested.append(timeout)
                     if timeout < needed:
                         raise TimeoutError(
                             f'SSH command timed out after {timeout:.2f}s')
@@ -661,9 +662,21 @@ class ProducerParserTests(unittest.TestCase):
             self.assertEqual(result.status, 'busy')
             self.assertTrue(result.retry_pending)
             self.assertIn(result.error_code, ('ssh_timeout', 'attempt_timeout'))
-            # The wait was really interrupted: ~0.1s, not the full 0.24s.
-            self.assertLess(elapsed, 0.22)
+            # Primary, deterministic proof: the timeout handed to the
+            # transport fits the attempt budget including the real
+            # transport worst case (2*timeout + overhead), so the call can
+            # never cover both slow producers, and no liveness follows.
+            self.assertTrue(requested)
+            for timeout in requested:
+                self.assertLessEqual(
+                    2 * timeout + awg_module.CONN_SSH_WORST_CASE_OVERHEAD,
+                    awg_module.CONN_ATTEMPT_DEADLINE_SECONDS)
+                self.assertLess(timeout, needed)
             self.assertNotIn('awg show', '\n'.join(ssh.commands))
+            # Wall clock only as a generous sanity margin: the attempt never
+            # runs away, whatever the host scheduling does.
+            self.assertLess(elapsed,
+                            awg_module.CONN_ATTEMPT_DEADLINE_SECONDS + 0.5)
         finally:
             awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
             awg_module.CONN_SSH_WORST_CASE_OVERHEAD = original_overhead
@@ -773,13 +786,17 @@ class ProducerParserTests(unittest.TestCase):
             result = mgr._collect_conn_count_result('awg')
             elapsed = time.monotonic() - started
             self.assertEqual(result.status, 'ok')
-            # The config read received a sized budget, not the default.
+            # Primary, deterministic proof: the config read received a
+            # sized budget, not the default one.
             self.assertEqual(len(seen), 1)
             self.assertIsNotNone(seen[0])
             self.assertLess(seen[0], 60)
-            self.assertLessEqual(seen[0], 0.25)
-            # ... and the slow read stayed inside the attempt budget.
-            self.assertLessEqual(elapsed, 0.5)
+            self.assertLessEqual(
+                2 * seen[0] + awg_module.CONN_SSH_WORST_CASE_OVERHEAD,
+                awg_module.CONN_ATTEMPT_DEADLINE_SECONDS)
+            # Wall clock only as a generous sanity margin.
+            self.assertLess(elapsed,
+                            awg_module.CONN_ATTEMPT_DEADLINE_SECONDS + 0.5)
         finally:
             awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
             awg_module.CONN_SSH_WORST_CASE_OVERHEAD = original_overhead
@@ -799,11 +816,13 @@ class ProducerParserTests(unittest.TestCase):
             ssh.proc_out = ''
             ssh.config = CONFIG_V4
             original = ssh.run_sudo_command
+            requested = []
 
             def worst_case(command, timeout=60):
                 if '@@CONN1_' in command:
                     # The real transport can block for up to
                     # 2*timeout + overhead on one call.
+                    requested.append(timeout)
                     time.sleep(2 * timeout
                                + awg_module.CONN_SSH_WORST_CASE_OVERHEAD)
                 return original(command, timeout)
@@ -815,9 +834,17 @@ class ProducerParserTests(unittest.TestCase):
             self.assertEqual(result.status, 'busy')
             self.assertEqual(result.error_code, 'attempt_timeout')
             self.assertTrue(result.retry_pending)
-            # The attempt never overshoots its deadline: the worst case of
-            # the call it issued still fits inside the budget.
-            self.assertLessEqual(elapsed, 0.55)
+            # Primary, deterministic proof: the timeout the attempt issued
+            # has a worst case that fits inside the budget.
+            self.assertTrue(requested)
+            for timeout in requested:
+                self.assertLessEqual(
+                    2 * timeout + awg_module.CONN_SSH_WORST_CASE_OVERHEAD,
+                    awg_module.CONN_ATTEMPT_DEADLINE_SECONDS)
+            # Wall clock only as a generous sanity margin: the attempt never
+            # runs away, whatever the host scheduling does.
+            self.assertLess(elapsed,
+                            awg_module.CONN_ATTEMPT_DEADLINE_SECONDS + 0.5)
         finally:
             awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
             awg_module.CONN_SSH_WORST_CASE_OVERHEAD = original_overhead
