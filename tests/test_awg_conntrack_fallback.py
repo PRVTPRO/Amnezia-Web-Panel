@@ -627,6 +627,42 @@ class ProducerParserTests(unittest.TestCase):
         self.assertEqual(result.error_code, 'invalid_peer_network')
         self.assertEqual(ssh.script_calls, [])
 
+    def test_attempt_deadline_cuts_slow_producers_in_the_transport(self):
+        original_deadline = awg_module.CONN_ATTEMPT_DEADLINE_SECONDS
+        awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = 0.1
+        try:
+            reset_state()
+            ssh = FakeSSH()
+            ssh.proc_rc = 1
+            ssh.proc_out = ''
+            ssh.config = CONFIG_V4
+            needed = 0.24  # both conntrack producers are slow
+
+            def honest(command, timeout=60):
+                # A transport that honours the timeout it was given: the
+                # call must be cut at the remaining attempt budget instead
+                # of running to its own end.
+                if '@@CONN1_' in command:
+                    if timeout < needed:
+                        raise TimeoutError(
+                            f'SSH command timed out after {timeout:.2f}s')
+                    time.sleep(needed)
+                return ssh_original(command, timeout)
+
+            ssh_original = ssh.run_sudo_command
+            ssh.run_sudo_command = honest
+            started = time.monotonic()
+            result = manager(ssh)._collect_conn_count_result('awg')
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.status, 'busy')
+            self.assertTrue(result.retry_pending)
+            self.assertIn(result.error_code, ('ssh_timeout', 'attempt_timeout'))
+            # The wait was really interrupted: ~0.1s, not the full 0.24s.
+            self.assertLess(elapsed, 0.22)
+            self.assertNotIn('awg show', '\n'.join(ssh.commands))
+        finally:
+            awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
+
     def test_attempt_deadline_covers_two_slow_producers(self):
         original_deadline = awg_module.CONN_ATTEMPT_DEADLINE_SECONDS
         awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = 0.1
@@ -656,6 +692,29 @@ class ProducerParserTests(unittest.TestCase):
             self.assertTrue(result.retry_pending)
             # The deadline is enforced before the liveness stage.
             self.assertNotIn('awg show', '\n'.join(ssh.commands))
+        finally:
+            awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
+
+    def test_liveness_call_gets_the_remaining_budget(self):
+        original_deadline = awg_module.CONN_ATTEMPT_DEADLINE_SECONDS
+        awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = 30
+        try:
+            reset_state()
+            ssh = FakeSSH()
+            ssh.config = CONFIG_V4
+            seen = []
+            original = ssh.run_sudo_command
+
+            def watch(command, timeout=60):
+                seen.append(timeout)
+                return original(command, timeout)
+
+            ssh.run_sudo_command = watch
+            result = manager(ssh)._collect_conn_count_result('awg')
+            self.assertEqual(result.status, 'ok')
+            # The liveness lookup must not carry a fresh fixed budget: it
+            # gets what is left of the attempt (both calls bounded).
+            self.assertLessEqual(seen[-1], 30.0)
         finally:
             awg_module.CONN_ATTEMPT_DEADLINE_SECONDS = original_deadline
 

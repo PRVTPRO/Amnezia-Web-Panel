@@ -5864,7 +5864,7 @@ done < "$BW"
             return 'ssh_timeout'
         return 'ssh_interrupted'
 
-    def _liveness_lookup(self, protocol_type):
+    def _liveness_lookup(self, protocol_type, timeout=None):
         """('ok', live_set) | ('busy', code) | ('unavailable', None)."""
         container = self._container_name(protocol_type)
         iface = self._interface_name(protocol_type)
@@ -5876,7 +5876,8 @@ done < "$BW"
             out, err, code = self.ssh.run_sudo_command(
                 f'docker exec -i {container} sh -c "'
                 f'{wg_bin} show {iface} 2>/dev/null || '
-                f'wg show {iface} 2>/dev/null"'
+                f'wg show {iface} 2>/dev/null"',
+                timeout=60.0 if timeout is None else timeout
             )
         except SSHBackoff:
             return 'busy', 'ssh_backoff'
@@ -5906,7 +5907,7 @@ done < "$BW"
         return value if kind == 'ok' else None
 
     def _run_collect_script(self, protocol_type, dual, fallback_only,
-                            attempted):
+                            attempted, timeout=None):
         from managers.ssh_manager import SSHBusy, SSHBackoff
         container = self._container_name(protocol_type)
         marker = '@@CONN1_' + uuid.uuid4().hex + '@@'
@@ -5914,7 +5915,10 @@ done < "$BW"
         script = self._build_conn_collect_script(
             container, marker, uid, dual, fallback_only=fallback_only)
         try:
-            out, err, code = self._run_script(script, timeout=60)
+            # The remaining attempt budget, not a fresh fixed one: the
+            # deadline is only real if the transport can abort inside it.
+            out, err, code = self._run_script(
+                script, timeout=60.0 if timeout is None else timeout)
         except SSHBackoff as exc:
             return None, None, ConnCountResult(
                 status='busy', error_code='ssh_backoff', error_stage='transport',
@@ -5999,7 +6003,8 @@ done < "$BW"
                 error_stage=exc.stage, attempted_at=attempted)
         dual = net6 is not None
         sections, codes, failed = self._run_collect_script(
-            protocol_type, dual, False, attempted)
+            protocol_type, dual, False, attempted,
+            timeout=self._remaining_budget(deadline))
         if failed is not None:
             return failed
         if self._past_deadline(deadline):
@@ -6013,7 +6018,8 @@ done < "$BW"
                     return self._deadline_busy(attempted)
                 fb_attempted = int(time.time())
                 fb_sections, fb_codes, fb_failed = self._run_collect_script(
-                    protocol_type, dual, True, fb_attempted)
+                    protocol_type, dual, True, fb_attempted,
+                    timeout=self._remaining_budget(deadline))
                 if fb_failed is not None:
                     return fb_failed
                 return self._finish_cli_result(
@@ -6022,7 +6028,8 @@ done < "$BW"
             if counts:
                 if self._past_deadline(deadline):
                     return self._deadline_busy(attempted)
-                kind, live = self._liveness_lookup(protocol_type)
+                kind, live = self._liveness_lookup(
+                    protocol_type, self._remaining_budget(deadline))
                 if kind == 'busy':
                     return ConnCountResult(
                         status='busy', error_code=live,
@@ -6053,6 +6060,15 @@ done < "$BW"
     @staticmethod
     def _past_deadline(deadline):
         return deadline is not None and time.monotonic() > deadline
+
+    @staticmethod
+    def _remaining_budget(deadline):
+        """Seconds left for one SSH call inside the attempt deadline."""
+        if deadline is None:
+            return None
+        # Never a non-positive timeout, but never a padded one either: the
+        # budget that reaches the transport is the budget that is left.
+        return max(0.05, deadline - time.monotonic())
 
     @staticmethod
     def _deadline_busy(attempted):
@@ -6112,7 +6128,8 @@ done < "$BW"
         if combined:
             if self._past_deadline(deadline):
                 return self._deadline_busy(attempted)
-            kind, live = self._liveness_lookup(protocol_type)
+            kind, live = self._liveness_lookup(
+                protocol_type, self._remaining_budget(deadline))
             if kind == 'busy':
                 return ConnCountResult(
                     status='busy', error_code=live, error_stage='liveness',
