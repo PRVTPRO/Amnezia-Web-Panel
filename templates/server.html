@@ -6596,6 +6596,9 @@
     }
 
     async function withCodeMirror(task) {
+        // Support is read-only: keep the disabled textarea instead of loading
+        // an editable CodeMirror widget over it.
+        if (typeof canAdminWrite === 'function' && !canAdminWrite()) return task();
         try {
             await ensureCodeMirror();
         } catch (error) {
@@ -6608,6 +6611,7 @@
     function ensureConfigEditor(textareaId, options = {}) {
         const textarea = document.getElementById(textareaId);
         if (!textarea) return null;
+        if (typeof canAdminWrite === 'function' && !canAdminWrite()) return null;
         if (!window.CodeMirror) return null;
         if (configEditors[textareaId]) return configEditors[textareaId];
 

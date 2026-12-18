@@ -109,6 +109,10 @@ class _BrowserStand:
                     'connections_count': 1, 'max_connections_per_user': 5}
         if path.endswith('/config'):
             return {'config': 'client-config', 'vpn_link': 'vpn://demo'}
+        if path == '/api/servers/0/nginx/site':
+            return {'html': '<html>site-config</html>'}
+        if path == '/api/servers/0/server_config':
+            return {'config': 'server-config'}
         if method == 'GET':
             if path.startswith('/api/servers/0/ip-status') or path.startswith('/api/servers/0/ipv4/status'):
                 return {'can_write': False, 'host': {}, 'docker': {}, 'instances': []}
@@ -292,6 +296,76 @@ class SupportUiBrowserTests(SupportUiRenderFixture):
                 self.assertNotEqual(state['probeDisplay'], 'none')
                 self.assertFalse(any('ReferenceError' in e for e in errors), errors)
                 page.close()
+            finally:
+                browser.close()
+
+    def test_support_config_editor_is_not_replaced_by_codemirror(self):
+        stand = _BrowserStand({
+            '/server/0': self.pages['/server/0'],
+            '/admin-server': self.pages['/admin-server'],
+        })
+        self.addCleanup(stand.close)
+        fake_cm = """() => {
+            window.__cmCalls = [];
+            window.CodeMirror = {
+                fromTextArea(textarea, options) {
+                    window.__cmCalls.push({
+                        readOnly: options && options.readOnly ? options.readOnly : false,
+                    });
+                    return {
+                        setOption() {},
+                        setValue(value) { textarea.value = value; },
+                        getValue() { return textarea.value; },
+                        refresh() {},
+                    };
+                },
+            };
+        }"""
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                page, errors = self._open(browser, stand, '/server/0')
+                page.evaluate(fake_cm)
+                page.evaluate("() => showNginxSite('nginx')")
+                page.wait_for_timeout(250)
+                support = page.evaluate("""() => ({
+                    calls: window.__cmCalls.length,
+                    value: document.getElementById('siteConfigText').value,
+                    disabled: document.getElementById('siteConfigText').disabled,
+                    cls: document.getElementById('siteConfigText').classList.contains('is-read-only'),
+                    modalActive: document.getElementById('siteConfigModal').classList.contains('active'),
+                    direct: (() => {
+                        window.__cmCalls = [];
+                        const editor = ensureConfigEditor('serverConfigText', {mode: 'properties'});
+                        return {isNull: editor === null, calls: window.__cmCalls.length};
+                    })(),
+                })""")
+                self.assertEqual(support['calls'], 0)
+                self.assertEqual(support['value'], '<html>site-config</html>')
+                self.assertTrue(support['disabled'])
+                self.assertTrue(support['cls'])
+                self.assertTrue(support['modalActive'])
+                self.assertEqual(support['direct'], {'isNull': True, 'calls': 0})
+                self.assertFalse(any('ReferenceError' in e for e in errors), errors)
+                page.close()
+
+                admin_page, admin_errors = self._open(browser, stand, '/admin-server')
+                admin_page.evaluate(fake_cm)
+                admin_page.evaluate("() => showNginxSite('nginx')")
+                admin_page.wait_for_timeout(250)
+                admin = admin_page.evaluate("""() => ({
+                    calls: window.__cmCalls.length,
+                    readOnly: window.__cmCalls[0] ? window.__cmCalls[0].readOnly : null,
+                    value: document.getElementById('siteConfigText').value,
+                    disabled: document.getElementById('siteConfigText').disabled,
+                })""")
+                self.assertEqual(admin['calls'], 1)
+                self.assertFalse(admin['readOnly'])
+                self.assertEqual(admin['value'], '<html>site-config</html>')
+                self.assertFalse(admin['disabled'])
+                self.assertFalse(any('ReferenceError' in e for e in admin_errors),
+                                 admin_errors)
+                admin_page.close()
             finally:
                 browser.close()
 
