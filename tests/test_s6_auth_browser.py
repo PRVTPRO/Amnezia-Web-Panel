@@ -113,7 +113,8 @@ class _PanelStack:
         if self.scheme == 'https':
             ssl_files = _make_cert(self.tmp)
         kwargs = dict(app=panel.app, host='127.0.0.1', port=backend_port,
-                      log_level='warning', lifespan='off', server_header=False)
+                      log_level='warning', lifespan='off', server_header=False,
+                      proxy_headers=False)
         if ssl_files:
             kwargs['ssl_certfile'], kwargs['ssl_keyfile'] = ssl_files
         server = uvicorn.Server(uvicorn.Config(**kwargs))

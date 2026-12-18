@@ -82,7 +82,8 @@ class _BackendServer:
         import uvicorn
         self.port = _free_port()
         kwargs = dict(app=panel.app, host='127.0.0.1', port=self.port,
-                      log_level='warning', lifespan='off', server_header=False)
+                      log_level='warning', lifespan='off', server_header=False,
+                      proxy_headers=False)
         if ssl_files:
             kwargs['ssl_certfile'], kwargs['ssl_keyfile'] = ssl_files
         self.server = uvicorn.Server(uvicorn.Config(**kwargs))

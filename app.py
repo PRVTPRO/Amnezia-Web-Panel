@@ -19289,6 +19289,10 @@ if __name__ == '__main__':
         # uvicorn's own "server: uvicorn" header fingerprints the panel; the
         # public front answers like an empty nginx instead.
         "server_header": False,
+        # Never let uvicorn's ProxyHeadersMiddleware overwrite scope['client']
+        # with a client-supplied X-Forwarded-For before our own early ASGI
+        # middleware resolves the address through the front registry.
+        "proxy_headers": False,
     }
     # s3 mode bounds uvicorn's graceful shutdown so the final S3 flush fits the pod's grace period.
     uvicorn_kwargs.update(panel_storage.uvicorn_overrides())
