@@ -15,9 +15,7 @@
 
         <div id="selfServiceControls" class="page-header__actions hidden">
             <span id="connectionsCounter" class="badge badge-info" style="font-size:0.85rem;"></span>
-            <button class="btn btn-primary{% if not can_self_service_write %} is-read-only{% endif %}"
-                onclick="openCreateConnectionModal()" data-self-service-action="create"
-                aria-describedby="supportReadOnlySelfServiceNote" {{ ro_attrs('self') }}>
+            <button class="btn btn-primary{% if not can_self_service_write %} is-read-only{% endif %}" onclick="openCreateConnectionModal()"{% if not can_self_service_write %} data-self-service-action="create" aria-describedby="supportReadOnlySelfServiceNote"{% endif %}{{ ro_attrs('self') }}>
                 <span>＋</span> {{ _('create_connection') }}
             </button>
         </div>
@@ -246,7 +244,6 @@
                 </button>
                 ${c.created_by === 'self_service' && canSelfServiceWrite()
                     ? `<button class="btn btn-danger btn-sm btn-icon"
-                        data-self-service-action="delete"
                         onclick="deleteConnection('${escapeJs(c.id)}', '${escapeJs(c.name || 'Connection')}')"
                         title="${_('delete_connection')}">${ICON_TRASH}</button>`
                     : ''}

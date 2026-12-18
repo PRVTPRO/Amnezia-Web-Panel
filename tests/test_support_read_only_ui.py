@@ -312,7 +312,16 @@ class StaticWriteControlsMatrixTests(SupportUiRenderFixture):
             self.assertTrue(_is_gated(attrs), f'support /my create is enabled: {attrs}')
         self.assertIn('cannot create or delete', support_html.lower())
         self.assertIn('id="supportReadOnlySelfServiceNote"', support_html)
-        # Admin и user сохраняют self-service кнопки.
+        support_buttons = [
+            attrs for tag, attrs in support.tags
+            if tag == 'button' and 'openCreateConnectionModal' in (attrs.get('onclick') or '')
+        ]
+        self.assertEqual(support_buttons[0].get('aria-describedby'),
+                         'supportReadOnlySelfServiceNote')
+        self.assertEqual(support_buttons[0].get('data-self-service-action'), 'create')
+        self.assertIsNotNone(support.by_id('supportReadOnlySelfServiceNote'))
+        # Admin и user сохраняют self-service кнопки и прежний DOM без висячих
+        # ссылок на отсутствующее пояснение support.
         for username in ('admin', 'user'):
             html = self.page(username, '/my')
             snapshot = _TagSnapshot(html)
@@ -322,6 +331,11 @@ class StaticWriteControlsMatrixTests(SupportUiRenderFixture):
             ]
             self.assertTrue(buttons, f'{username} lost create connection button')
             self.assertFalse(_is_gated(buttons[0]), f'{username} create unexpectedly gated')
+            self.assertNotIn('aria-describedby', buttons[0], username)
+            self.assertNotIn('data-self-service-action', buttons[0], username)
+            self.assertNotIn('is-read-only', (buttons[0].get('class') or '').split(), username)
+            self.assertIsNone(snapshot.by_id('supportReadOnlySelfServiceNote'), username)
+            self.assertNotIn('data-self-service-action="delete"', html, username)
 
     def test_direct_admin_only_pages_stay_forbidden_for_support(self):
         self.assertEqual(self.fetch('support', '/servers/new').status_code, 403)
