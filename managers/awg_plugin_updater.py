@@ -1036,11 +1036,23 @@ class AwgPluginUpdater:
                     'rolled_back': False,
                 }
 
+        # Refuse before any package-manager side effect when the update would
+        # have to unload a module in use.  Building for another installed
+        # kernel does not interrupt tunnels, so that path needs no confirmation.
+        if check['requires_interruption'] and not allow_interrupt:
+            can_build_other = False
+            if (component == KERNEL_MODULE
+                    and 'headers' in (check.get('installable') or [])):
+                can_build_other = bool(
+                    self._kernel_with_headers(check.get('kernel') or ''))
+            if not can_build_other:
+                raise PluginUpdateError(
+                    'requires_confirmation',
+                    'updating this component temporarily interrupts active tunnels',
+                )
+
         # One click: install whatever is missing instead of failing the update.
         target_kernel = self.ensure_dependencies(component, log)
-
-        # Building for another installed kernel does not unload the running
-        # module or touch containers, so it needs no interruption confirmation.
         if (check['requires_interruption'] and not allow_interrupt
                 and not target_kernel):
             raise PluginUpdateError(
@@ -1160,6 +1172,7 @@ class AwgPluginUpdater:
                     ((out or '') + (err or '')).lower()):
                 log('dkms-add', 'the DKMS tree already has %s; re-registering the fresh sources'
                     % version)
+                dkms_touched = True
                 self._dkms_remove(version, log, 'dkms-add')
                 out, err, code = self._run(
                     'cd /tmp/awg-plugin-update/src && dkms add .', log, 'dkms-add', timeout=300,
@@ -1219,11 +1232,11 @@ class AwgPluginUpdater:
                 log, 'verify',
             )
             built = _VERSION_RE.search(out or '')
-            if built and built.group(1) != version:
+            if not built or built.group(1) != version:
                 raise PluginUpdateError(
                     'update_failed',
                     'the built module reports %s instead of %s; nothing was installed'
-                    % (built.group(1), version),
+                    % (built.group(1) if built else 'no version', version),
                 )
             out, err, code = self._run(
                 'depmod -a %s' % quoted, log, 'verify', timeout=120,

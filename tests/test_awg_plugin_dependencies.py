@@ -68,7 +68,8 @@ def _install_commands(commands):
 
 def kernel_handler(*, kernel=KVER, headers='yes', dkms='yes', gcc='yes',
                    make='yes', git='yes', manager='apt-get', secure_boot='',
-                   install=None, depends='', kernels_with_headers='', refs='0'):
+                   install=None, depends='', kernels_with_headers='', refs='0',
+                   built_version=NEW):
     """Scripted host state for preflight, dependency installation and update.
 
     Flags start as the *current* state.  A successful package install updates
@@ -143,7 +144,7 @@ def kernel_handler(*, kernel=KVER, headers='yes', dkms='yes', gcc='yes',
             if '-F vermagic' in command:
                 return (('%s SMP preempt mod_unload modversions' % kern) if kern else '', '', 0)
             if '-F version' in command:
-                return (NEW, '', 0)
+                return (built_version, '', 0)
             if ' -n ' in command:
                 return (('/lib/modules/%s/updates/dkms/amneziawg.ko' % kern) if kern else '', '', 0)
             return ('', '', 0)
@@ -426,13 +427,30 @@ class OutdatedKernelTests(unittest.TestCase):
         self.assertEqual(result['target_kernel'], '6.12.114+deb13-amd64')
 
     def test_running_kernel_path_still_requires_confirmation(self):
-        ssh = FakeSSH(kernel_handler(refs='1'))
+        ssh = FakeSSH(kernel_handler(refs='1', dkms='no'))
 
         with self.assertRaises(PluginUpdateError) as ctx:
             AwgPluginUpdater(ssh).update(KERNEL_MODULE, NEW, allow_interrupt=False)
 
         self.assertEqual(ctx.exception.code, 'requires_confirmation')
         self.assertFalse(ssh.find('git clone'))
+        # No package-manager side effects before confirmation.
+        self.assertEqual(_install_commands(ssh.commands), [])
+
+    def test_built_version_mismatch_aborts_the_other_kernel_build(self):
+        ssh = FakeSSH(kernel_handler(
+            headers='no', install=self._failing_headers,
+            kernels_with_headers='6.12.114+deb13-amd64\n',
+            built_version='3.1.20260905',
+        ))
+
+        with self.assertRaises(PluginUpdateError) as ctx:
+            AwgPluginUpdater(ssh).update(KERNEL_MODULE, NEW)
+
+        self.assertEqual(ctx.exception.code, 'update_failed')
+        self.assertIn('3.1.20260905', ctx.exception.message)
+        self.assertIn('3.1.20260906', ctx.exception.message)
+        self.assertTrue(ssh.find('dkms remove amneziawg/%s --all' % NEW))
 
     def test_no_hint_when_the_repositories_match_the_running_kernel(self):
         ssh = FakeSSH(kernel_handler(
