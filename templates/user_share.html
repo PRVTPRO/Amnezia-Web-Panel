@@ -24,6 +24,15 @@
                 <input type="password" id="sharePassword" class="form-input" placeholder="{{ _('password') }}" required
                     autofocus>
             </div>
+            {% if share_captcha_required %}
+            <div class="form-group">
+                <label class="form-label" for="shareCaptcha">{{ _('captcha') }}</label>
+                <img id="shareCaptchaImage" class="share-captcha-image" src="/api/auth/captcha"
+                    alt="{{ _('captcha') }}" onclick="refreshShareCaptcha()" title="{{ _('captcha_hint') }}">
+                <input type="text" id="shareCaptcha" class="form-input share-captcha-input"
+                    placeholder="{{ _('captcha_placeholder') }}" autocomplete="off" required>
+            </div>
+            {% endif %}
             <button type="submit" class="btn btn-primary" id="authBtn">
                 <span id="authBtnText">{{ _('login') }}</span>
                 <div class="spinner hidden" id="authSpinner"></div>
@@ -101,9 +110,17 @@
 <script>
     const TOKEN = "{{ token }}";
 
+    function refreshShareCaptcha() {
+        const img = document.querySelector('.share-captcha-image');
+        if (img) {
+            img.src = '/api/auth/captcha?' + new Date().getTime();
+        }
+    }
+
     async function authShare(e) {
         e.preventDefault();
         const password = document.getElementById('sharePassword').value;
+        const captchaEl = document.querySelector('.share-captcha-input');
         const btn = document.getElementById('authBtn');
         const text = document.getElementById('authBtnText');
         const spinner = document.getElementById('authSpinner');
@@ -112,20 +129,29 @@
         text.classList.add('hidden');
         spinner.classList.remove('hidden');
 
+        const payload = { password };
+        if (captchaEl) {
+            payload.captcha = captchaEl.value;
+        }
+
         try {
             const res = await fetch(`/api/share/${TOKEN}/auth`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ password })
+                body: JSON.stringify(payload)
             });
             const data = await res.json();
             if (data.status === 'success') {
                 window.location.reload();
             } else {
                 alert(data.error || _('login_error'));
+                refreshShareCaptcha();
+                if (captchaEl) captchaEl.value = '';
             }
         } catch (err) {
             alert(`${_('error')}: ` + err.message);
+            refreshShareCaptcha();
+            if (captchaEl) captchaEl.value = '';
         } finally {
             btn.disabled = false;
             text.classList.remove('hidden');
@@ -307,6 +333,19 @@
 <style>
     .w-full {
         width: 100%;
+    }
+
+    .share-captcha-image {
+        display: block;
+        width: 100%;
+        height: 65px;
+        object-fit: cover;
+        object-position: center;
+        cursor: pointer;
+        background: #fff;
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius-md);
+        margin-bottom: var(--space-xs);
     }
 
     .spinner {

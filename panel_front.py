@@ -23,6 +23,9 @@ import os
 import socket
 import struct
 
+from client_ip_registry import (canonical_ip, connection_registry,
+                                is_loopback_ip, make_connection_key)
+
 NOT_FOUND_BODY = (
     b'<html>\r\n<head><title>404 Not Found</title></head>\r\n'
     b'<body>\r\n<center><h1>404 Not Found</h1></center>\r\n'
@@ -237,8 +240,9 @@ async def _handle(reader, writer, backend):
         return
     access = load_access()
     peer = writer.get_extra_info('peername') or ('', 0)
-    client_ip = str(peer[0] or '')
-    loopback = client_ip in ('127.0.0.1', '::1')
+    raw_client_ip = str(peer[0] or '')
+    client_ip = canonical_ip(raw_client_ip) or raw_client_ip
+    loopback = is_loopback_ip(client_ip)
     if not _allowed(head, client_ip, loopback, access):
         await _denied(head, writer, access)
         return
@@ -247,18 +251,43 @@ async def _handle(reader, writer, backend):
         # A plain HTTP request against an HTTPS-only panel: the stock 404.
         await _denied(head, writer, access)
         return
+    back_reader = back_writer = None
+    registry_key = None
+    registry_token = None
     try:
-        back_reader, back_writer = await asyncio.open_connection(*backend)
-    except Exception:
-        _reset(writer)
-        return
-    back_writer.write(head)
-    try:
-        await back_writer.drain()
-    except Exception:
-        _reset(writer)
-        return
-    await asyncio.gather(_pump(reader, back_writer), _pump(back_reader, writer))
+        try:
+            back_reader, back_writer = await asyncio.open_connection(*backend)
+        except Exception:
+            _reset(writer)
+            return
+        # Register before the first backend byte.  This works for HTTP, TLS
+        # passthrough and keep-alive alike: the application resolves the
+        # record by the backend socket's (host, ephemeral port).
+        sockname = back_writer.get_extra_info('sockname')
+        if sockname:
+            registry_key = make_connection_key(sockname[0], sockname[1])
+            if registry_key is not None:
+                registry_token = connection_registry.register(
+                    registry_key, client_ip)
+        try:
+            back_writer.write(head)
+            await back_writer.drain()
+        except Exception:
+            _reset(writer)
+            return
+        await asyncio.gather(_pump(reader, back_writer),
+                             _pump(back_reader, writer))
+    finally:
+        # Close both directions before dropping the mapping; the token keeps
+        # an old connection from deleting a record for a reused port.
+        for target in (back_writer, writer):
+            if target is not None:
+                try:
+                    target.close()
+                except Exception:
+                    pass
+        if registry_key is not None and registry_token is not None:
+            connection_registry.unregister(registry_key, registry_token)
 
 
 def serve(host='0.0.0.0', port=5000, backend=('127.0.0.1', 5001)):
