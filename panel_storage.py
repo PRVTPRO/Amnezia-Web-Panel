@@ -18,6 +18,7 @@ import asyncio
 import atexit
 import base64
 import binascii
+import copy
 from datetime import datetime, timezone
 import email.utils
 import hashlib
@@ -936,7 +937,9 @@ def _data_facts(raw):
         return 0, False
     users, servers = data.get('users'), data.get('servers')
     people = (len(users) if isinstance(users, list) else 0) + (len(servers) if isinstance(servers, list) else 0)
-    sealed = isinstance(servers, list) and any(isinstance(s, dict) and s.get('ssh_credentials') for s in servers)
+    settings = data.get('settings')
+    sealed = (isinstance(servers, list) and any(isinstance(s, dict) and s.get('ssh_credentials') for s in servers)) or \
+        (isinstance(settings, dict) and isinstance(settings.get('secrets'), dict))
     return people, bool(sealed)
 
 
@@ -962,6 +965,12 @@ def _describe(st, rel, raw, stamp, hashed_at):
             'size': len(raw), 'blob': st.keys.blob_name(raw), 'people': 0, 'sealed': False}
     if rel == st.cfg.data_rel:
         info['people'], info['sealed'] = _data_facts(raw)
+    elif rel == st.cfg.data_rel + '.srv_warp_state.json':
+        try:
+            doc = json.loads(raw.decode('utf-8'))
+            info['sealed'] = isinstance(doc, dict) and 'format' in doc
+        except (ValueError, UnicodeError):
+            pass
     elif _is_recovery_record(rel):
         try:
             info['sealed'] = _record_envelope(json.loads(raw.decode('utf-8'))) is not None
@@ -1459,14 +1468,26 @@ def _check_key_safety(st):
     import credential_store  # lazily, and never app
     data_file = st.cfg.data_file
     server = None
+    settings_doc = None
+    warp_envelope = None
     try:
         data = json.loads(_read_path(data_file).decode('utf-8'))
     except (OSError, ValueError, UnicodeError):
         data = None
     if isinstance(data, dict) and isinstance(data.get('servers'), list):
         server = next((s for s in data['servers'] if isinstance(s, dict) and s.get('ssh_credentials')), None)
+    if isinstance(data, dict):
+        settings = data.get('settings')
+        if isinstance(settings, dict) and isinstance(settings.get('secrets'), dict):
+            settings_doc = data
+    try:
+        warp_doc = json.loads(_read_path(str(data_file) + '.srv_warp_state.json').decode('utf-8'))
+        if isinstance(warp_doc, dict) and 'format' in warp_doc:
+            warp_envelope = warp_doc
+    except (OSError, ValueError, UnicodeError):
+        pass
     sealed = None
-    if server is None:
+    if server is None and settings_doc is None and warp_envelope is None:
         for rel, (path, _) in sorted(_scan(st, env_files={}).items()):
             if not _is_recovery_record(rel):
                 continue
@@ -1476,17 +1497,22 @@ def _check_key_safety(st):
                 continue
             if sealed:
                 break
-    if server is None and sealed is None:
+    if server is None and settings_doc is None and warp_envelope is None and sealed is None:
         return
     key_path = credential_store.default_key_path(data_file)
     if not os.path.isfile(key_path):
-        raise StorageError('sealed SSH credentials exist but the credential key file is missing; refusing to start '
+        raise StorageError('sealed credentials exist but the credential key file is missing; refusing to start '
                            '(the panel would generate a new key and lose access to them)')
     store = credential_store.CredentialStore(key_path)
     try:
         if server is not None:
             store.resolve(server)
-        else:
+        if settings_doc is not None:
+            store.resolve_settings_document(copy.deepcopy(settings_doc))
+        if warp_envelope is not None:
+            import warp_service
+            warp_service.decode_warp_state_document(warp_envelope, store)
+        if sealed is not None:
             store.open_bytes(sealed[0], sealed[1])
     except credential_store.CredentialError as exc:
         raise StorageError('the credential key does not open the sealed data (%s); refusing to start' % exc) from None
@@ -1588,7 +1614,9 @@ def _check_guards(st, files):
     old_key, new_key = _key_sha(st, old), _key_sha(st, files)
     if old_key and new_key != old_key:
         return 'credential_key_changed'
-    state_files = [rel for rel in files if rel == data_rel or _is_recovery_record(rel)]
+    warp_rel = data_rel + '.srv_warp_state.json'
+    state_files = [rel for rel in files
+                   if rel in (data_rel, warp_rel) or _is_recovery_record(rel)]
     if new_key is None and any(st.known.get(rel, {}).get('sealed') for rel in state_files):
         return 'credential_key_missing'
     return None

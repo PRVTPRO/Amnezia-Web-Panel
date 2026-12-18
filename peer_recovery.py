@@ -450,7 +450,9 @@ class RecoveryStore:
             return replay
         path = self._path(operation_id)
         after = copy.deepcopy(after)
-        CredentialStore(default_key_path(self.data_file)).seal_document(after)
+        store = CredentialStore(default_key_path(self.data_file))
+        store.seal_settings_document(after)
+        store.seal_document(after)
         after[GENERATION] = operation_id
         output = json.dumps(after, indent=2, ensure_ascii=False, allow_nan=False).encode()
         record = {'version': 2, 'actor': actor, 'kind': kind, 'intent': intent,

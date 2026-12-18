@@ -20,6 +20,19 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 FORMAT = 'amnezia-ssh-credentials-v1'
 ENVELOPE_FIELD = 'ssh_credentials'
+ENCRYPTED_STATE_FORMAT = 'amnezia-encrypted-state-v1'
+SETTINGS_SECRETS_CONTEXT = 'settings.secrets.v1'
+SETTINGS_SECRETS_FIELD = 'secrets'
+SETTINGS_SECRETS_VERSION = 1
+WARP_STATE_CONTEXT = 'srv_warp_state.v1'
+SETTINGS_SECRET_FIELDS = (
+    (('telegram', 'token'), 'telegram.token'),
+    (('mail', 'password'), 'mail.password'),
+    (('duckdns', 'token'), 'duckdns.token'),
+    (('sync', 'remnawave_api_key'), 'sync.remnawave_api_key'),
+    (('cheburcheck', 'api_token'), 'cheburcheck.api_token'),
+    (('ssl', 'key_text'), 'ssl.key_text'),
+)
 KEY_BYTES = 32
 _LOCK = threading.RLock()
 
@@ -39,6 +52,17 @@ def contains_plaintext_ssh_credentials(data):
         and bool(server.get('password') or server.get('private_key'))
         for server in data.get('servers', [])
     )
+
+
+def contains_plaintext_settings_secrets(data):
+    settings = data.get('settings') if isinstance(data, dict) else None
+    if not isinstance(settings, dict):
+        return False
+    for (section, key), _dotted in SETTINGS_SECRET_FIELDS:
+        block = settings.get(section)
+        if isinstance(block, dict) and block.get(key) not in (None, ''):
+            return True
+    return False
 
 
 def _b64encode(value):
@@ -222,16 +246,118 @@ class CredentialStore:
 
     def open_bytes(self, envelope, context):
         try:
-            if envelope.get('format') != 'amnezia-encrypted-state-v1':
+            if (not isinstance(envelope, dict)
+                    or envelope.get('format') != ENCRYPTED_STATE_FORMAT):
                 raise CredentialError('unsupported_state_envelope')
             nonce = _b64decode(envelope['nonce'])
             ciphertext = _b64decode(envelope['ciphertext'])
+            if len(nonce) != 12:
+                raise CredentialError('invalid_credential_envelope')
             aad = b'amnezia-panel-state-v1\x00' + context.encode('utf-8')
             return AESGCM(self._load_key(create=False)).decrypt(nonce, ciphertext, aad)
         except CredentialError:
             raise
         except (InvalidTag, KeyError, TypeError, ValueError, AttributeError):
             raise CredentialError('state_decryption_failed') from None
+
+    def _open_settings_envelope(self, envelope):
+        if not isinstance(envelope, dict):
+            raise CredentialError('invalid_state_envelope')
+        if envelope.get('format') != ENCRYPTED_STATE_FORMAT:
+            raise CredentialError('unsupported_state_envelope')
+        raw = self.open_bytes(envelope, SETTINGS_SECRETS_CONTEXT)
+        try:
+            payload = json.loads(raw.decode('utf-8'))
+        except (ValueError, UnicodeError):
+            raise CredentialError('invalid_settings_secrets_payload') from None
+        expected = {dotted for _, dotted in SETTINGS_SECRET_FIELDS}
+        if (not isinstance(payload, dict)
+                or set(payload) != {'version', 'values'}
+                or type(payload.get('version')) is not int
+                or payload.get('version') != SETTINGS_SECRETS_VERSION
+                or not isinstance(payload.get('values'), dict)
+                or set(payload['values']) != expected
+                or any(not isinstance(payload['values'][key], str)
+                       for key in expected)):
+            raise CredentialError('invalid_settings_secrets_payload')
+        return payload['values']
+
+    def resolve_settings_document(self, data):
+        """Replace settings.secrets with the legacy application-view fields."""
+        if not isinstance(data, dict):
+            raise CredentialError('invalid_settings_structure')
+        settings = data.get('settings')
+        if settings is None:
+            return False
+        if not isinstance(settings, dict):
+            raise CredentialError('invalid_settings_structure')
+        if SETTINGS_SECRETS_FIELD not in settings:
+            return False
+        for (section, key), _dotted in SETTINGS_SECRET_FIELDS:
+            block = settings.get(section)
+            if block is not None and not isinstance(block, dict):
+                raise CredentialError('invalid_settings_structure')
+            if isinstance(block, dict) and key in block:
+                legacy = block[key]
+                if legacy not in (None, ''):
+                    raise CredentialError('mixed_credential_formats')
+        values = self._open_settings_envelope(settings[SETTINGS_SECRETS_FIELD])
+        settings.pop(SETTINGS_SECRETS_FIELD, None)
+        for (section, key), dotted in SETTINGS_SECRET_FIELDS:
+            block = settings.setdefault(section, {})
+            block.pop(key, None)
+            block[key] = values[dotted]
+        return True
+
+    def seal_settings_document(self, data):
+        """Seal the six settings secrets into one envelope (on a working copy)."""
+        if not isinstance(data, dict):
+            raise CredentialError('invalid_settings_structure')
+        settings = data.get('settings')
+        if settings is None:
+            return False
+        if not isinstance(settings, dict):
+            raise CredentialError('invalid_settings_structure')
+        changed = False
+        if SETTINGS_SECRETS_FIELD in settings:
+            self.resolve_settings_document(data)
+            changed = True
+        values = {}
+        non_empty = False
+        for (section, key), dotted in SETTINGS_SECRET_FIELDS:
+            block = settings.get(section)
+            if block is None:
+                value = ''
+            elif not isinstance(block, dict):
+                raise CredentialError('invalid_settings_structure')
+            else:
+                value = block.get(key)
+            if value is None:
+                value = ''
+            if not isinstance(value, str):
+                raise CredentialError('invalid_settings_secret_type')
+            values[dotted] = value
+            if value:
+                non_empty = True
+        if non_empty:
+            payload = json.dumps(
+                {'version': SETTINGS_SECRETS_VERSION, 'values': values},
+                sort_keys=True, separators=(',', ':'), ensure_ascii=False,
+            ).encode('utf-8')
+            settings[SETTINGS_SECRETS_FIELD] = self.seal_bytes(
+                payload, SETTINGS_SECRETS_CONTEXT)
+            changed = True
+            for (section, key), _dotted in SETTINGS_SECRET_FIELDS:
+                block = settings.get(section)
+                if isinstance(block, dict) and key in block:
+                    block.pop(key, None)
+                    changed = True
+        else:
+            # Fresh install with no secrets: do not create an envelope and
+            # keep the legacy empty-string fields so the serialized document
+            # keeps the same shape as before S7.
+            settings.pop(SETTINGS_SECRETS_FIELD, None)
+        return changed
 
     def export_portable_document(self, data):
         portable = copy.deepcopy(data)

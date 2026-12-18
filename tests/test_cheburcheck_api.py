@@ -123,7 +123,12 @@ class CheburcheckApiTests(unittest.TestCase):
                              json={'api_token': ' token-12345678 '})
         self.assertEqual(r.status_code, 200, r.text)
         saved = json.loads(self.df.read_text(encoding='utf-8'))
-        self.assertEqual(saved['settings']['cheburcheck']['api_token'],
+        self.assertNotIn('api_token', saved['settings']['cheburcheck'])
+        self.assertEqual(saved['settings']['secrets']['format'],
+                         'amnezia-encrypted-state-v1')
+        self.assertNotIn('token-12345678',
+                         self.df.read_text(encoding='utf-8'))
+        self.assertEqual(self.app.load_data()['settings']['cheburcheck']['api_token'],
                          'token-12345678')          # strip
         self.assertEqual(cheburcheck.get_api_token(), 'token-12345678')
         r = self.client.post('/api/settings/cheburcheck',
@@ -137,8 +142,10 @@ class CheburcheckApiTests(unittest.TestCase):
         self.client.post('/api/settings/cheburcheck',
                          json={'api_token': 'keep-me-123456'})
         self.client.post('/api/settings/cheburcheck', json={'enabled': True})
-        saved = json.loads(self.df.read_text(encoding='utf-8'))
-        self.assertEqual(saved['settings']['cheburcheck']['api_token'],
+        self.assertNotIn('keep-me-123456',
+                         self.df.read_text(encoding='utf-8'))
+        loaded = self.app.load_data()
+        self.assertEqual(loaded['settings']['cheburcheck']['api_token'],
                          'keep-me-123456')
 
     def test_post_null_token_keeps_token(self):
@@ -147,8 +154,10 @@ class CheburcheckApiTests(unittest.TestCase):
         r = self.client.post('/api/settings/cheburcheck',
                              json={'api_token': None})
         self.assertEqual(r.status_code, 200, r.text)
-        saved = json.loads(self.df.read_text(encoding='utf-8'))
-        self.assertEqual(saved['settings']['cheburcheck']['api_token'],
+        self.assertNotIn('keep-me-123456',
+                         self.df.read_text(encoding='utf-8'))
+        loaded = self.app.load_data()
+        self.assertEqual(loaded['settings']['cheburcheck']['api_token'],
                          'keep-me-123456')
 
     def test_post_rejects_bad_token_length(self):

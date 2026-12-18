@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 import warp_service as ws
+from credential_store import CredentialError
 
 
 class WarpClientMtuTests(unittest.TestCase):
@@ -94,14 +95,20 @@ class WarpStateStoreTests(unittest.TestCase):
         store = ws.WarpStateStore(self.path)
         store.mutate(lambda state: ws.proto_record(state, 'uid-1', 'awg3'))
         raw = json.load(open(self.path, encoding='utf-8'))
-        self.assertEqual(raw['version'], ws.STATE_VERSION)
-        self.assertIn('uid-1', raw['servers'])
-        self.assertIn('awg3', raw['servers']['uid-1']['protocols'])
+        self.assertEqual(raw['format'], 'amnezia-encrypted-state-v1')
+        self.assertNotIn('servers', raw)
+        state = store.load()
+        self.assertEqual(state['version'], ws.STATE_VERSION)
+        self.assertIn('uid-1', state['servers'])
+        self.assertIn('awg3', state['servers']['uid-1']['protocols'])
 
-    def test_corrupt_file_is_empty_state(self):
+    def test_corrupt_file_is_not_mistaken_for_empty_state(self):
         with open(self.path, 'w', encoding='utf-8') as fh:
             fh.write('{not json')
-        self.assertEqual(ws.WarpStateStore(self.path).load()['servers'], {})
+        before = open(self.path, 'rb').read()
+        with self.assertRaises(CredentialError):
+            ws.WarpStateStore(self.path).load()
+        self.assertEqual(open(self.path, 'rb').read(), before)
 
     def test_no_temp_files_left(self):
         store = ws.WarpStateStore(self.path)
@@ -337,9 +344,14 @@ class WarpStateMigrationTests(unittest.TestCase):
     def test_current_file_is_not_rewritten_on_read(self):
         self.write({'version': ws.STATE_VERSION,
                     'servers': {'uid': {'registers_ts': []}}})
-        before = self.raw_bytes()
+        store = ws.WarpStateStore(self.path)
+        state = store.load()
+        first = self.raw_bytes()
+        self.assertIn(b'amnezia-encrypted-state-v1', first)
+        self.assertIn('uid', state['servers'])
+        store.load()
         ws.WarpStateStore(self.path).load()
-        self.assertEqual(self.raw_bytes(), before)
+        self.assertEqual(self.raw_bytes(), first)
 
     def test_missing_file_is_not_created_by_a_read(self):
         ws.WarpStateStore(self.path).load()

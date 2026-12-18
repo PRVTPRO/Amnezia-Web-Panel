@@ -1103,6 +1103,14 @@ def load_data():
             data = json.load(f)
     else:
         data = {}
+    # S7: resolve settings.secrets before any defaults so a mixed legacy
+    # document cannot be mistaken for a fresh one and an unreadable envelope
+    # fails closed instead of yielding empty secrets.
+    from credential_store import (CredentialStore, contains_plaintext_settings_secrets,
+                                  default_key_path)
+    settings_store = CredentialStore(default_key_path(DATA_FILE))
+    had_plaintext_settings = contains_plaintext_settings_secrets(data)
+    settings_store.resolve_settings_document(data)
     data.setdefault('servers', [])
     data.setdefault('users', [])
     data.setdefault('user_connections', [])
@@ -1176,8 +1184,9 @@ def load_data():
     needs_save = False
     if any(isinstance(s, dict) and ('password' in s or 'private_key' in s)
            for s in data.get('servers', [])):
-        from credential_store import CredentialStore, default_key_path
-        needs_save = CredentialStore(default_key_path(DATA_FILE)).seal_document(data) or needs_save
+        needs_save = settings_store.seal_document(data) or needs_save
+    if had_plaintext_settings:
+        needs_save = True
     if needs_save:
         save_data(data)
     return data
@@ -1195,10 +1204,16 @@ def save_data(data):
                 raise RecoveryError('stale_snapshot_after_recovery')
         os.makedirs(os.path.dirname(DATA_FILE) or '.', exist_ok=True)
         # Last line of defense for every writer (including Telegram/import):
-        # plaintext SSH credentials must never reach the JSON document.
+        # plaintext SSH and settings credentials must never reach the JSON
+        # document. Work on a copy so caller-owned snapshots stay in the
+        # application view (bot/mail/TLS read them after save).
+        import copy as _copy
         from credential_store import CredentialStore, default_key_path
-        CredentialStore(default_key_path(DATA_FILE)).seal_document(data)
-        atomic_json(DATA_FILE, data)
+        persisted = _copy.deepcopy(data)
+        store = CredentialStore(default_key_path(DATA_FILE))
+        store.seal_settings_document(persisted)
+        store.seal_document(persisted)
+        atomic_json(DATA_FILE, persisted)
         # T016: invalidate display cache after the successful replace,
         # still inside STATE_FILE_LOCK (before returning to callers).
         bump_display_generation(DATA_FILE)
