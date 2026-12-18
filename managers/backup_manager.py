@@ -171,10 +171,15 @@ class BackupManager:
     def list_backups(self, protocol):
         safe_proto = self.safe_protocol(protocol)
         backup_dir = f'{self.BACKUP_ROOT}/{safe_proto}'
+        root_q = shlex.quote(self.BACKUP_ROOT)
+        dir_q = shlex.quote(backup_dir)
         # Entire pipeline must run under sudo: `sudo mkdir && find` leaves find as cloud.
+        # The root and protocol directories are always explicitly 0700, never
+        # left to the remote umask; existing owners and files are untouched.
         inner = (
-            f"mkdir -p {shlex.quote(backup_dir)} && "
-            f"find {shlex.quote(backup_dir)} -maxdepth 1 -type f -name '*.tar.gz' "
+            f"umask 077 && mkdir -p -m 0700 -- {root_q} {dir_q} && "
+            f"chmod 0700 -- {root_q} {dir_q} && "
+            f"find {dir_q} -maxdepth 1 -type f -name '*.tar.gz' "
             "-printf '%f|%s|%T@\\n' 2>/dev/null | sort -t '|' -k3,3nr"
         )
         cmd = f"bash -c {shlex.quote(inner)}"
@@ -204,6 +209,7 @@ class BackupManager:
         safe_proto_q = shlex.quote(safe_proto)
         container_q = shlex.quote(str(container_name or ''))
         backup_dir_q = shlex.quote(backup_dir)
+        backup_root_q = shlex.quote(self.BACKUP_ROOT)
         warp_throwaway_q = shlex.quote(_warp_throwaway_key())
         containers_words = ' '.join(
             shlex.quote(name) for name in self._backup_containers(protocol, container_name))
@@ -214,13 +220,16 @@ umask 077
 protocol={protocol_q}
 safe_proto={safe_proto_q}
 container={container_q}
+backup_root={backup_root_q}
 backup_dir={backup_dir_q}
 warp_throwaway={warp_throwaway_q}
 timestamp=$(date -u +%Y%m%dT%H%M%SZ)
 work_dir=$(mktemp -d /tmp/amnezia-backup-${{safe_proto}}.XXXXXX)
 cleanup() {{ rm -rf "$work_dir"; }}
 trap cleanup EXIT
-mkdir -p "$backup_dir" "$work_dir/host" "$work_dir/container" "$work_dir/docker"
+mkdir -p -m 0700 -- "$backup_root" "$backup_dir"
+chmod 0700 -- "$backup_root" "$backup_dir"
+mkdir -p -- "$work_dir/host" "$work_dir/container" "$work_dir/docker"
 cat > "$work_dir/backup-info.json" <<EOF
 {{
   "protocol": "$protocol",
@@ -341,8 +350,10 @@ for c in {containers_words}; do
   fi
 done
 archive="$backup_dir/${{safe_proto}}-${{timestamp}}.tar.gz"
-tar -C "$work_dir" -czf "$archive" .
-chmod 0600 "$archive"
+archive_tmp="$work_dir/archive.tar.gz"
+tar -C "$work_dir" -czf "$archive_tmp" .
+chmod 0600 -- "$archive_tmp"
+mv -- "$archive_tmp" "$archive"
 printf '%s\n' "$archive"
 """.strip()
 
@@ -407,37 +418,48 @@ printf '%s\n' "$archive"
         safe_name = self.safe_filename(filename)
         if not safe_name:
             return None, 'Invalid backup filename'
-        tmp_remote = f'/tmp/_amnz_validate_{safe_name}'
-        quoted_remote = shlex.quote(remote_path)
-        quoted_tmp = shlex.quote(tmp_remote)
-        # One privileged shell for the whole chain: `sudo <a> && <b>` elevates
-        # only `<a>`, so the copy out of the root-owned backup directory would
-        # fail with "Permission denied" on every non-root server.
-        _, err, code = self.ssh.run_sudo_command(
-            f"sh -c {shlex.quote(f'test -f {quoted_remote} && cp {quoted_remote} {quoted_tmp} && chmod 0600 {quoted_tmp}')}"
-        )
-        if code != 0:
-            return None, err or 'Backup not found'
-        fd, local_path = tempfile.mkstemp(prefix='amnezia-backup-validate-', suffix='.tar.gz')
-        os.close(fd)
         try:
-            with self.ssh.sftp_transfer() as sftp:
-                sftp.get(tmp_remote, local_path)
-            return local_path, None
+            uid, gid = self.ssh.remote_identity()
         except Exception as exc:
-            try:
-                os.remove(local_path)
-            except OSError:
-                pass
-            return None, str(exc) or 'Failed to read backup archive'
-        finally:
-            # The cleanup must never mask the result above: after the transport
-            # was dropped, run_sudo_command can raise (cooldown breaker) and the
-            # caller would get an exception instead of (None, reason).
-            try:
-                self.ssh.run_sudo_command(f"rm -f {quoted_tmp}")
-            except Exception as exc:
-                logger.warning(f"Failed to remove remote backup staging: {exc}")
+            return None, str(exc) or 'Could not determine remote SSH identity'
+        try:
+            with self.ssh.private_staging(sudo_cleanup=True) as staging_dir:
+                tmp_remote = staging_dir + '/' + safe_name
+                quoted_remote = shlex.quote(remote_path)
+                quoted_tmp = shlex.quote(tmp_remote)
+                # One privileged shell for the whole chain: `sudo <a> && <b>`
+                # elevates only `<a>`, so the copy out of the root-owned backup
+                # directory would fail with "Permission denied" on every
+                # non-root server. The copy is chowned to the SFTP user and
+                # made 0600 before it is read: the SFTP user can read it and
+                # no other local account can.
+                copy_cmd = (
+                    f"test -f {quoted_remote} && cp -- {quoted_remote} {quoted_tmp}"
+                    f" && chown {uid}:{gid} -- {quoted_tmp}"
+                    f" && chmod 0600 -- {quoted_tmp}"
+                )
+                _, err, code = self.ssh.run_sudo_command(
+                    f"sh -c {shlex.quote(copy_cmd)}"
+                )
+                if code != 0:
+                    return None, err or 'Backup not found'
+                fd, local_path = tempfile.mkstemp(
+                    prefix='amnezia-backup-validate-', suffix='.tar.gz')
+                os.close(fd)
+                try:
+                    with self.ssh.sftp_transfer() as sftp:
+                        sftp.get(tmp_remote, local_path)
+                    return local_path, None
+                except Exception as exc:
+                    try:
+                        os.remove(local_path)
+                    except OSError:
+                        pass
+                    return None, str(exc) or 'Failed to read backup archive'
+        except Exception as exc:
+            # Cleanup/staging errors must never mask the result: callers get
+            # (None, reason) instead of an exception after a dropped transport.
+            return None, str(exc) or 'Backup not found'
 
     def upload_backup(self, protocol, filename, local_path):
         inspected = self.inspect_archive(local_path)
@@ -461,19 +483,31 @@ printf '%s\n' "$archive"
             safe_name = f'{safe_proto}-{stamp}.tar.gz'
             dest = f'{backup_dir}/{safe_name}'
             dest_q = shlex.quote(dest)
-        tmp_remote = f'/tmp/_amnz_upload_{safe_name}'
-        tmp_q = shlex.quote(tmp_remote)
-        with self.ssh.sftp_transfer() as sftp:
-            sftp.put(local_path, tmp_remote)
-        backup_dir_q = shlex.quote(backup_dir)
-        inner = (
-            f'mkdir -p {backup_dir_q} && '
-            f'mv {tmp_q} {dest_q} && chmod 0600 {dest_q}'
-        )
-        out, err, code = self.ssh.run_sudo_command(f'bash -c {shlex.quote(inner)}')
-        if code != 0:
-            self.ssh.run_sudo_command(f'rm -f {tmp_q}')
-            return {'status': 'error', 'message': err or out or 'Failed to upload backup'}
+        try:
+            with self.ssh.private_staging(sudo_cleanup=True) as staging_dir:
+                tmp_remote = staging_dir + '/' + safe_name
+                tmp_q = shlex.quote(tmp_remote)
+                with self.ssh.sftp_transfer() as sftp:
+                    sftp.put(local_path, tmp_remote)
+                # The staged file is 0600 before any privileged read/move;
+                # a chmod failure aborts the upload without touching dest.
+                _, _, chmod_code = self.ssh.run_command(
+                    f'chmod 0600 -- {tmp_q}')
+                if chmod_code != 0:
+                    return {'status': 'error', 'message': 'Failed to protect staged backup'}
+                root_q = shlex.quote(self.BACKUP_ROOT)
+                backup_dir_q = shlex.quote(backup_dir)
+                inner = (
+                    f'umask 077 && mkdir -p -m 0700 -- {root_q} {backup_dir_q} && '
+                    f'chmod 0700 -- {root_q} {backup_dir_q} && '
+                    f'mv -- {tmp_q} {dest_q}'
+                )
+                out, err, code = self.ssh.run_sudo_command(
+                    f'bash -c {shlex.quote(inner)}')
+                if code != 0:
+                    return {'status': 'error', 'message': err or out or 'Failed to upload backup'}
+        except Exception as exc:
+            return {'status': 'error', 'message': str(exc) or 'Failed to upload backup'}
         return {'status': 'success', 'protocol': protocol, 'backup': {'name': safe_name, 'path': dest}}
 
     def delete_backup(self, protocol, filename):

@@ -387,8 +387,7 @@ class Socks5Manager:
     def _write_config(self, config_dir, config_text):
         self.ssh.run_sudo_command(f"mkdir -p {shlex.quote(config_dir)}")
         path = f'{config_dir}/3proxy.cfg'
-        self.ssh.upload_file_sudo(config_text, path)
-        self.ssh.run_sudo_command(f"chmod 0600 {shlex.quote(path)}")
+        self.ssh.upload_file_sudo(config_text, path, mode=0o600)
 
     # ===================== CONFIG GENERATION =====================
 

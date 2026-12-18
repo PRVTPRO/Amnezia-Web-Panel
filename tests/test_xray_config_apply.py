@@ -742,7 +742,7 @@ class InstallTests(unittest.TestCase):
 
         self.assertEqual(modes['/opt/amnezia/xray/server.json'], CONFIG_MODE)
         self.assertEqual(modes['/opt/amnezia/xray/xray_private.key'], CONFIG_MODE)
-        self.assertEqual(modes['/opt/amnezia/xray/xray_public.key'], None)
+        self.assertEqual(modes['/opt/amnezia/xray/xray_public.key'], CONFIG_MODE)
         prove = next(i for i, c in enumerate(commands) if 'xray run -test' in c)
         start = next(i for i, c in enumerate(commands) if c.startswith('docker run -d'))
         self.assertLess(prove, start)

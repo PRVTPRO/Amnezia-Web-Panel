@@ -206,7 +206,7 @@ class SubscriptionPushTests(unittest.TestCase):
 
     def _ssh(self):
         ssh = Mock()
-        ssh.upload_file_sudo = lambda content, path: self.uploads.append((content, path))
+        ssh.upload_file_sudo = lambda content, path, mode=None: self.uploads.append((content, path))
         ssh.run_sudo_command = lambda *a, **k: (
             self.sudo.append(a[0] if a else '') or ('', '', 0))
         ssh.run_command = lambda *a, **k: ('', '', 0)
@@ -509,7 +509,7 @@ class AutoPushTests(unittest.TestCase):
         self.saved = []
         self.sudo = []
         self.ssh = Mock()
-        self.ssh.upload_file_sudo = lambda content, path: self.uploads.append((content, path))
+        self.ssh.upload_file_sudo = lambda content, path, mode=None: self.uploads.append((content, path))
         self.ssh.run_sudo_command = lambda *a, **k: (
             self.sudo.append(a[0] if a else '') or ('', '', 0))
         self.ssh.run_command = lambda *a, **k: ('', '', 0)

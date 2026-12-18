@@ -753,14 +753,57 @@ class SSHManager:
             self.upload_file(script, tmp_script)
             return self.run_sudo_command('bash ' + shlex.quote(tmp_script), timeout=timeout)
         finally:
-            self.run_command('rm -rf -- ' + shlex.quote(tmp_dir))
+            try:
+                self.run_command('rm -rf -- ' + shlex.quote(tmp_dir))
+            except Exception as exc:
+                logger.warning(
+                    'Failed to remove private remote staging %s: %s', tmp_dir, exc)
 
     def _make_private_temp_dir(self):
-        out, err, code = self.run_command('mktemp -d /tmp/amnezia-private.XXXXXXXXXX')
+        out, err, code = self.run_command(
+            'umask 077 && mktemp -d /tmp/amnezia-private.XXXXXXXXXX')
         path = out.strip()
         if code != 0 or not path.startswith('/tmp/amnezia-private.') or '/' in path[5:] or '\n' in path:
             raise RuntimeError(err or 'Failed to create private remote staging directory')
         return path
+
+    def remote_identity(self):
+        """Return the numeric uid/gid of this SSH session.
+
+        Used before a root-owned staging copy is handed to a non-root SFTP
+        user: chown <uid>:<gid> + chmod 0600 keeps the copy readable for the
+        SFTP user and invisible to every other local account.
+        """
+        out, err, code = self.run_command(
+            'printf "%s %s\\n" "$(id -u)" "$(id -g)"')
+        parts = out.strip().split()
+        if (code != 0 or len(parts) != 2
+                or not all(part.isdigit() for part in parts)):
+            raise RuntimeError(err or 'Could not determine remote SSH identity')
+        return parts[0], parts[1]
+
+    @contextmanager
+    def private_staging(self, sudo_cleanup=False):
+        """One private remote staging directory on top of _make_private_temp_dir.
+
+        The directory is a fresh mktemp-0700 directory owned by the SSH user.
+        Cleanup runs on success, SFTP/chmod/chown errors, cancellation and a
+        dropped transport. A cleanup error is logged (path only, never content)
+        and does not mask the original failure.
+        """
+        path = self._make_private_temp_dir()
+        try:
+            yield path
+        finally:
+            try:
+                cleanup = ('rm -rf -- ' + shlex.quote(path))
+                if sudo_cleanup:
+                    self.run_sudo_command(cleanup)
+                else:
+                    self.run_command(cleanup)
+            except Exception as exc:
+                logger.warning(
+                    'Failed to remove private remote staging %s: %s', path, exc)
 
     def run_script(self, script, timeout=120):
         """Execute a multi-line script on remote server."""
@@ -849,37 +892,47 @@ class SSHManager:
             sftp.close()
         return True
 
+    DEFAULT_FILE_MODE = 0o600
+
     def upload_file_sudo(self, content, remote_path, mode=None):
         """
         Upload text content to a remote file that requires root access.
-        Uses SFTP to write to /tmp, then sudo mv to the target path.
-        Also normalizes line endings to Unix-style (LF).
-        mode: permission bits for the installed file (644 when omitted). A
-        restrictive mode is applied while the file is still inside the
-        private staging directory, so it is never readable by others.
+        Uses SFTP to write to a fresh private staging dir, then sudo mv to the
+        target path. Also normalizes line endings to Unix-style (LF).
+
+        mode: permission bits for the installed file. The contract is
+        fail-closed: omitted/None means 0600 (root-only). The mode is always
+        applied while the file is still inside the private staging directory,
+        before the move; a chmod failure aborts without touching the target.
+        Any caller that needs a different mode (e.g. 0644 for a service that
+        must read the file) states it explicitly.
         """
         self.ensure_connected()
 
         # Normalize line endings (Windows CRLF -> Unix LF)
         content = content.replace('\r\n', '\n')
+        install_mode = self.DEFAULT_FILE_MODE if mode is None else int(mode)
+        if install_mode < 0 or install_mode > 0o7777:
+            raise ValueError('Invalid remote file mode')
 
         tmp_dir = self._make_private_temp_dir()
         try:
             tmp_path = tmp_dir + '/content'
             self.upload_file(content, tmp_path)
-            if mode is not None:
-                _, _, code = self.run_command(
-                    'chmod {:o} -- {}'.format(mode, shlex.quote(tmp_path)))
-                if code != 0:
-                    raise RuntimeError('Could not protect the staged file')
+            _, _, code = self.run_command(
+                'chmod {:o} -- {}'.format(install_mode, shlex.quote(tmp_path)))
+            if code != 0:
+                raise RuntimeError('Could not protect the staged file')
             out, err, code = self.run_sudo_command(
                 'mv -- ' + shlex.quote(tmp_path) + ' ' + shlex.quote(remote_path))
             if code != 0:
                 raise RuntimeError(err or out or 'Failed to install remote file')
         finally:
-            self.run_command('rm -rf -- ' + shlex.quote(tmp_dir))
-        if mode is None:
-            self.run_sudo_command(f"chmod 644 {remote_path}")
+            try:
+                self.run_command('rm -rf -- ' + shlex.quote(tmp_dir))
+            except Exception as exc:
+                logger.warning(
+                    'Failed to remove private remote staging %s: %s', tmp_dir, exc)
         return True
 
     def download_file(self, remote_path):
@@ -925,9 +978,9 @@ class SSHManager:
         out, err, code = self.run_command("uname -sr && cat /etc/os-release 2>/dev/null | head -2")
         return out
 
-    def write_file(self, remote_path, content):
-        """Write content to a remote file with sudo."""
-        return self.upload_file_sudo(content, remote_path)
+    def write_file(self, remote_path, content, mode=0o600):
+        """Write content to a remote file with sudo (default 0600, fail-closed)."""
+        return self.upload_file_sudo(content, remote_path, mode=mode)
 
     def __enter__(self):
         self.connect()

@@ -28,14 +28,14 @@ class DNSManager:
    forward-addr: 1.1.1.1@853
    forward-addr: 1.0.0.1@853
 """
-            self.ssh.write_file("/opt/amnezia/dns/forward-records.conf", forward_config)
+            self.ssh.write_file("/opt/amnezia/dns/forward-records.conf", forward_config, mode=0o600)
             
             dockerfile = """
 FROM mvance/unbound:latest
 LABEL maintainer="AmneziaVPN"
 COPY forward-records.conf /opt/unbound/etc/unbound/forward-records.conf
 """
-            self.ssh.write_file("/opt/amnezia/dns/Dockerfile", dockerfile)
+            self.ssh.write_file("/opt/amnezia/dns/Dockerfile", dockerfile, mode=0o600)
 
             # 4. Build and run
             old_image_id = docker_image_cleanup.image_id(self.ssh, 'amnezia-dns')

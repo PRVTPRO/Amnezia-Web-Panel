@@ -238,7 +238,7 @@ docker compose version
         # Remove default hello user
         config_content = re.sub(r'^hello\s*=\s*".*?"', '', config_content, flags=re.MULTILINE)
             
-        self.ssh.upload_file_sudo(config_content, f"{remote_dir}/config.toml")
+        self.ssh.upload_file_sudo(config_content, f"{remote_dir}/config.toml", mode=0o600)
         
         # Patch docker-compose.yml with proper port
         with open(os.path.join(local_dir, 'docker-compose.yml'), 'r', encoding='utf-8') as f:
@@ -250,12 +250,12 @@ docker compose version
             api_port_9090, api_port_9091 = self._api_host_ports()
             compose_content = re.sub(r'"127\.0\.0\.1:9090:9090"', f'"127.0.0.1:{api_port_9090}:9090"', compose_content)
             compose_content = re.sub(r'"127\.0\.0\.1:9091:9091"', f'"127.0.0.1:{api_port_9091}:9091"', compose_content)
-        self.ssh.upload_file_sudo(compose_content, f"{remote_dir}/docker-compose.yml")
+        self.ssh.upload_file_sudo(compose_content, f"{remote_dir}/docker-compose.yml", mode=0o600)
         
         # Upload Dockerfile
         with open(os.path.join(local_dir, 'Dockerfile'), 'r', encoding='utf-8') as f:
             dockerfile = f.read()
-            self.ssh.upload_file_sudo(dockerfile, f"{remote_dir}/Dockerfile")
+            self.ssh.upload_file_sudo(dockerfile, f"{remote_dir}/Dockerfile", mode=0o600)
             
         results.append("Starting Telemt container...")
         out, err, code = self.ssh.run_sudo_command(f"sh -c 'cd {remote_dir} && docker compose up -d --build'", timeout=600)
@@ -312,7 +312,7 @@ docker compose version
         return out
 
     def save_server_config(self, protocol_type, config_content):
-        self.ssh.upload_file_sudo(config_content.replace('\r\n', '\n'), f"{self._config_path()}")
+        self.ssh.upload_file_sudo(config_content.replace('\r\n', '\n'), f"{self._config_path()}", mode=0o600)
         # Use SIGHUP (HUP) to reload MTProxy config without restarting the process/container.
         # This keeps the traffic statistics (octets) in memory.
         try:
@@ -473,7 +473,7 @@ docker compose version
             api_payload['max_tcp_conns'] = val
 
         # Save config to host
-        self.ssh.upload_file_sudo(config_text.replace('\r\n', '\n'), f"{self._config_path()}")
+        self.ssh.upload_file_sudo(config_text.replace('\r\n', '\n'), f"{self._config_path()}", mode=0o600)
 
         # 2. Call API for immediate effect
         self._api_request("POST", "/v1/users", data=api_payload)
@@ -530,7 +530,7 @@ docker compose version
             api_payload['max_tcp_conns'] = val
 
         # Save config to host
-        self.ssh.upload_file_sudo(config_text.replace('\r\n', '\n'), f"{self._config_path()}")
+        self.ssh.upload_file_sudo(config_text.replace('\r\n', '\n'), f"{self._config_path()}", mode=0o600)
 
         # API call
         self._api_request("PATCH", f"/v1/users/{client_id}", data=api_payload)
@@ -597,7 +597,7 @@ docker compose version
             if stripped.startswith(f"{client_id} ") or stripped.startswith(f"{client_id}="):
                 continue
             new_lines.append(line)
-        self.ssh.upload_file_sudo('\n'.join(new_lines).replace('\r\n', '\n'), f"{self._config_path()}")
+        self.ssh.upload_file_sudo('\n'.join(new_lines).replace('\r\n', '\n'), f"{self._config_path()}", mode=0o600)
 
     def toggle_client(self, protocol_type, client_id, enable, restart=True):
         try:
@@ -626,7 +626,7 @@ docker compose version
                     line = base_line if enable else f"# {base_line}"
             new_lines.append(line)
         
-        self.ssh.upload_file_sudo('\n'.join(new_lines).replace('\r\n', '\n'), f"{self._config_path()}")
+        self.ssh.upload_file_sudo('\n'.join(new_lines).replace('\r\n', '\n'), f"{self._config_path()}", mode=0o600)
         
         if enable:
             # If enabling, we re-add via API since it might have been deleted from memory
@@ -681,7 +681,7 @@ docker compose version
                 new_line = content.replace(client_id, new_username, 1)
                 lines[i] = f'# {new_line}' if commented else new_line
         try:
-            self.ssh.upload_file_sudo('\n'.join(lines).replace('\r\n', '\n'), f"{self._config_path()}")
+            self.ssh.upload_file_sudo('\n'.join(lines).replace('\r\n', '\n'), f"{self._config_path()}", mode=0o600)
 
             # Sync the runtime: the API keys users by username, so swap the identity.
             self._api_request("DELETE", f"/v1/users/{client_id}")

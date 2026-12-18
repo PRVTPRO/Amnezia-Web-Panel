@@ -55,7 +55,7 @@ class FakeSSH:
             return self.config, '', 0
         return '', '', 0
 
-    def upload_file_sudo(self, content, remote_path):
+    def upload_file_sudo(self, content, remote_path, mode=None):
         self.uploads.append((remote_path, content))
         if remote_path.endswith('config.toml'):
             self.config = content
