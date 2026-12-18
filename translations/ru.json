@@ -1131,6 +1131,7 @@
   "awg_plugin_kept_working": "Рабочая версия сохранена",
   "awg_plugin_requires_confirmation": "Обновление кратко прервёт активные туннели. Продолжить?",
   "awg_plugin_manual_step": "Образ загружен. Переустановите протокол AmneziaWG 3.1, чтобы применить его.",
+  "awg_plugin_reboot_required": "Модуль ядра собран для ядра",
   "awg_plugin_no_update": "Обновлений нет",
   "awg_plugin_check_failed": "Не удалось проверить версии",
   "awg_plugin_log": "Журнал",

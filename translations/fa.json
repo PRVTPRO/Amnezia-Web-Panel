@@ -1131,6 +1131,7 @@
   "awg_plugin_kept_working": "نسخه فعال حفظ شد",
   "awg_plugin_requires_confirmation": "به‌روزرسانی تونل‌های فعال را کوتاه‌مدت قطع می‌کند. ادامه می‌دهید؟",
   "awg_plugin_manual_step": "تصویر دانلود شد. برای اعمال، پروتکل AmneziaWG 3.1 را دوباره نصب کنید.",
+  "awg_plugin_reboot_required": "ماژول هسته برای هسته ساخته شد",
   "awg_plugin_no_update": "بدون به‌روزرسانی",
   "awg_plugin_check_failed": "بررسی نسخه‌ها ممکن نشد",
   "awg_plugin_log": "گزارش",

@@ -418,6 +418,30 @@ class AwgPluginProgressTests(unittest.TestCase):
         self.assertEqual(link['stale'], 'container_recreated')
         self.assertFalse(link['dataplane_ok'])
 
+    def test_reboot_required_state_is_kept_for_ui(self):
+        self.updater.update = lambda component, target, **kwargs: {
+            'component': component,
+            'installed': target,
+            'state': 'reboot_required',
+            'target_kernel': '6.1.0-59-amd64',
+            'rolled_back': False,
+        }
+        op_id = 'op-reboot'
+        panel._awg_plugin_ops[op_id] = {
+            'id': op_id, 'server_id': 0, 'component': KERNEL_MODULE,
+            'target': '3.1.20261113-02', 'state': 'running', 'lines': [],
+            'result': None, 'error': None, 'cancel_requested': False,
+            'step': 0, 'total': TOTAL_STEPS, 'percent': 0,
+            'started_at': 't',
+        }
+        asyncio.run(panel._run_awg_plugin_update(
+            op_id, 0, KERNEL_MODULE, '3.1.20261113-02', False))
+
+        op = panel._awg_plugin_ops[op_id]
+        self.assertEqual(op['state'], 'reboot_required')
+        self.assertEqual(op['result']['target_kernel'], '6.1.0-59-amd64')
+        self.assertIsNone(op['error'])
+
 
 if __name__ == '__main__':
     unittest.main()
