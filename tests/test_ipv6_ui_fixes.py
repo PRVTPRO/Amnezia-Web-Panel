@@ -615,6 +615,14 @@ SELF_SERVICE_DELETE_KEYS = {
     'self_service_delete_not_found',
 }
 
+# Support read-only UI (ТЗ §5): declared here so the frozen catalogue hash keeps
+# guarding the original keys.
+SUPPORT_READ_ONLY_UI_KEYS = {
+    'support_read_only_badge', 'support_read_only_banner',
+    'support_read_only_action', 'support_read_only_toast',
+    'support_read_only_self_service',
+}
+
 SECURITY_SETUP_KEYS = {
     'setup_title', 'setup_password_confirm', 'setup_submit', 'setup_creating',
     'setup_error', 'setup_username_invalid', 'setup_password_short',
@@ -837,7 +845,8 @@ class TestC6Translations(unittest.TestCase):
                                     - SELF_SERVICE_DELETE_KEYS - PROXY_KEYS
                                     - SRV_WARP_INSTANCE_KEYS - LAZY_EDITOR_KEYS
                                     - XRAY_WARP_EGRESS_KEYS - CONFIG_NAME_KEYS
-                                    - SRV_WARP_CASCADE_KEYS - CONN_MONITOR_KEYS))
+                                    - SRV_WARP_CASCADE_KEYS - CONN_MONITOR_KEYS
+                                    - SUPPORT_READ_ONLY_UI_KEYS))
         self.assertEqual(hashlib.sha256(previous.encode('utf-8')).hexdigest(),
                          PRE_PANEL_ACCESS_KEYS_SHA256,
                          'Existing catalogue changed outside the declared additions')
@@ -856,7 +865,8 @@ class TestC6Translations(unittest.TestCase):
                         | SRV_WARP_INSTANCE_KEYS | SRV_CARD_CONTAINER_KEYS
                         | SELF_SERVICE_DELETE_KEYS | PROXY_KEYS | LAZY_EDITOR_KEYS
                         | XRAY_WARP_EGRESS_KEYS | CONFIG_NAME_KEYS
-                        | SRV_WARP_CASCADE_KEYS | CONN_MONITOR_KEYS):
+                        | SRV_WARP_CASCADE_KEYS | CONN_MONITOR_KEYS
+                        | SUPPORT_READ_ONLY_UI_KEYS):
                 self.assertIn(key, data)
                 self.assertTrue(str(data[key]).strip(), "%s empty in %s" % (key, locale))
 
