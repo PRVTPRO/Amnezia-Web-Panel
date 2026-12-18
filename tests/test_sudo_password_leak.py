@@ -70,7 +70,7 @@ class SudoPasswordLeakTests(unittest.TestCase):
         channel = FakeChannel()
         def execute(command, **kwargs):
             stdout = (io.BytesIO(b'/tmp/amnezia-private.ABC123def0\n')
-                      if command.startswith('mktemp -d ') else FakeStream(channel))
+                      if 'mktemp -d ' in command else FakeStream(channel))
             if isinstance(stdout, io.BytesIO):
                 stdout.channel = channel
             return stdin, stdout, FakeStream(channel)
