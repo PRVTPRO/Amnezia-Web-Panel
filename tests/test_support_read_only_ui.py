@@ -21,7 +21,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 import app as panel
-from translation_keys import collect_used
+from translation_keys import collect_used, missing
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCALES = ('en', 'ru', 'fr', 'fa', 'zh')
@@ -384,13 +384,32 @@ class SupportUiI18nAndHygieneTests(unittest.TestCase):
             self.assertEqual(gaps, [])
 
     def test_missing_new_key_in_one_locale_is_detected(self):
-        # Негативный контроль: удаление ключа из одной локали обязано ломать паритет.
-        data = dict(self._locale('ru'))
-        data.pop('support_read_only_action')
-        self.assertNotIn('support_read_only_action', data)
-        baseline = self._locale('en')
-        self.assertIn('support_read_only_action', baseline)
-        self.assertTrue(set(baseline) - set(data))
+        # Негативный контроль на реальной копии набора: удаляем ключ в одной
+        # локали и прогоняем боевую функцию паритета translation_keys.missing.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(ROOT / 'translations', root / 'translations')
+            shutil.copytree(ROOT / 'templates', root / 'templates')
+            shutil.copytree(ROOT / 'static' / 'js', root / 'static' / 'js')
+            for path in ROOT.glob('*.py'):
+                shutil.copy2(path, root / path.name)
+            (root / 'managers').mkdir()
+            for path in (ROOT / 'managers').glob('*.py'):
+                shutil.copy2(path, root / 'managers' / path.name)
+            self.assertEqual(missing(root), {},
+                             'baseline copy must pass the real parity check')
+            locale_file = root / 'translations' / 'ru.json'
+            data = json.loads(locale_file.read_text(encoding='utf-8'))
+            data.pop('support_read_only_action')
+            locale_file.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2) + '\n',
+                encoding='utf-8',
+            )
+            gaps = missing(root)
+            self.assertIn('ru', gaps)
+            self.assertIn('support_read_only_action', gaps['ru'])
+            for other in ('en', 'fr', 'fa', 'zh'):
+                self.assertNotIn('support_read_only_action', gaps.get(other, []))
 
     def test_read_only_markup_uses_registered_shield_and_no_new_inline_styles(self):
         base = (ROOT / 'templates' / 'base.html').read_text(encoding='utf-8')
