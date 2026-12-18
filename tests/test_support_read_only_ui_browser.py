@@ -267,6 +267,34 @@ class SupportUiBrowserTests(SupportUiRenderFixture):
             finally:
                 browser.close()
 
+    def test_admin_page_has_no_read_only_gating_context(self):
+        stand = _BrowserStand({'/admin-server': self.pages['/admin-server']})
+        self.addCleanup(stand.close)
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                page, errors = self._open(browser, stand, '/admin-server')
+                state = page.evaluate("""() => {
+                    const probe = document.createElement('button');
+                    probe.className = 'btn';
+                    probe.hidden = true;
+                    probe.textContent = 'probe';
+                    document.body.appendChild(probe);
+                    const display = getComputedStyle(probe).display;
+                    probe.remove();
+                    return {
+                        readOnlyNodes: document.querySelectorAll('.is-read-only').length,
+                        probeDisplay: display,
+                    };
+                }""")
+                self.assertEqual(state['readOnlyNodes'], 0)
+                # Глобальное правило [hidden] больше не перекрывает .btn у admin.
+                self.assertNotEqual(state['probeDisplay'], 'none')
+                self.assertFalse(any('ReferenceError' in e for e in errors), errors)
+                page.close()
+            finally:
+                browser.close()
+
     def test_support_settings_save_guard_and_403_toast(self):
         stand = _BrowserStand({'/support-settings': self.pages['/support-settings']})
         self.addCleanup(stand.close)

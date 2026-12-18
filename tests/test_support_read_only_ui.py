@@ -424,6 +424,19 @@ class SupportUiI18nAndHygieneTests(unittest.TestCase):
         self.assertNotIn('.style.display', script)
         self.assertNotIn('style=', script)
 
+    def test_hidden_gating_css_is_scoped_to_read_only_context(self):
+        css = (ROOT / 'static' / 'css' / 'style.css').read_text(encoding='utf-8')
+        self.assertIn('.is-read-only[hidden]', css)
+        self.assertRegex(
+            css,
+            r'\.is-read-only\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}',
+        )
+        # Глобальные правила для [hidden] у всех ролей меняли admin-страницы.
+        self.assertNotRegex(
+            css,
+            r'(?m)^\s*(?:button|input|select|textarea|form)\[hidden\]\b',
+        )
+
     def test_static_helpers_available_in_macro(self):
         # Общий helper/macro должен возвращать атрибуты для disabled-контролов.
         self.assertTrue((ROOT / 'templates' / '_read_only.html').is_file())

@@ -3922,11 +3922,7 @@ body,
 .tp-grid-card__actions [hidden] { display: none !important; }
 
 /* ===== Support read-only UI (ТЗ §5) ===== */
-button[hidden],
-input[hidden],
-select[hidden],
-textarea[hidden],
-form[hidden] {
+.is-read-only[hidden] {
     display: none !important;
 }
 
