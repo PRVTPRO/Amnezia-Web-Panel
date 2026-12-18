@@ -25,7 +25,7 @@
                     autofocus>
             </div>
             {% if share_captcha_required %}
-            <div class="form-group">
+            <div class="form-group" id="shareCaptchaBox">
                 <label class="form-label" for="shareCaptcha">{{ _('captcha') }}</label>
                 <img id="shareCaptchaImage" class="share-captcha-image" src="/api/auth/captcha"
                     alt="{{ _('captcha') }}" onclick="refreshShareCaptcha()" title="{{ _('captcha_hint') }}">
@@ -110,6 +110,40 @@
 <script>
     const TOKEN = "{{ token }}";
 
+    const SHARE_CAPTCHA_PREFIX = 'share' + 'Captcha';
+
+    function ensureShareCaptcha() {
+        const form = document.getElementById('authForm');
+        if (!form) return null;
+        const existing = document.getElementById(SHARE_CAPTCHA_PREFIX + 'Box');
+        if (existing) return existing;
+        const group = document.createElement('div');
+        group.className = 'form-group';
+        group.id = SHARE_CAPTCHA_PREFIX + 'Box';
+        const label = document.createElement('label');
+        label.className = 'form-label';
+        label.htmlFor = SHARE_CAPTCHA_PREFIX;
+        label.textContent = _('captcha');
+        const img = document.createElement('img');
+        img.id = SHARE_CAPTCHA_PREFIX + 'Image';
+        img.className = 'share-captcha-image';
+        img.alt = _('captcha');
+        img.title = _('captcha_hint');
+        img.src = '/api/auth/captcha?' + new Date().getTime();
+        img.addEventListener('click', refreshShareCaptcha);
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.id = SHARE_CAPTCHA_PREFIX;
+        input.className = 'form-input share-captcha-input';
+        input.placeholder = _('captcha_placeholder');
+        input.autocomplete = 'off';
+        input.required = true;
+        group.append(label, img, input);
+        const button = form.querySelector('button[type="submit"]');
+        form.insertBefore(group, button);
+        return group;
+    }
+
     function refreshShareCaptcha() {
         const img = document.querySelector('.share-captcha-image');
         if (img) {
@@ -144,14 +178,22 @@
             if (data.status === 'success') {
                 window.location.reload();
             } else {
+                if (res.status === 400) {
+                    const hadCaptcha = Boolean(document.querySelector('.share-captcha-image'));
+                    ensureShareCaptcha();
+                    if (hadCaptcha) refreshShareCaptcha();
+                } else {
+                    refreshShareCaptcha();
+                }
                 alert(data.error || _('login_error'));
-                refreshShareCaptcha();
-                if (captchaEl) captchaEl.value = '';
+                const currentCaptcha = document.querySelector('.share-captcha-input');
+                if (currentCaptcha) currentCaptcha.value = '';
             }
         } catch (err) {
             alert(`${_('error')}: ` + err.message);
             refreshShareCaptcha();
-            if (captchaEl) captchaEl.value = '';
+            const currentCaptcha = document.querySelector('.share-captcha-input');
+            if (currentCaptcha) currentCaptcha.value = '';
         } finally {
             btn.disabled = false;
             text.classList.remove('hidden');

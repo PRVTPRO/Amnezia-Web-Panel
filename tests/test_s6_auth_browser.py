@@ -300,6 +300,48 @@ class S6AuthBrowserTests(unittest.TestCase):
             self.assertEqual(errors, [])
             page.close()
 
+    def _smoke_live_share_captcha(self, scheme):
+        with _PanelStack(self.data_file, scheme) as stack:
+            page, errors = self._new_page()
+            dialogs = []
+            page.on('dialog', lambda dialog: (dialogs.append(dialog.message),
+                                              dialog.accept()))
+            page.goto(stack.url('/share/browser-token'),
+                      wait_until='domcontentloaded')
+            page.wait_for_selector('#sharePassword')
+            self.assertEqual(page.locator('#shareCaptchaImage').count(), 0)
+            for _ in range(5):
+                before = len(dialogs)
+                page.fill('#sharePassword', 'wrong')
+                page.click('#authBtn')
+                deadline = time.monotonic() + 10
+                while len(dialogs) == before and time.monotonic() < deadline:
+                    page.wait_for_timeout(50)
+                self.assertGreater(len(dialogs), before)
+                page.wait_for_selector('#authBtn:not([disabled])')
+            self.assertEqual(page.locator('#shareCaptchaImage').count(), 0)
+            # The next attempt crosses the server threshold while the page is
+            # still open: the CAPTCHA field must be created after the error,
+            # without requiring a page reload.
+            before = len(dialogs)
+            page.fill('#sharePassword', 'share-secret')
+            page.click('#authBtn')
+            deadline = time.monotonic() + 10
+            while len(dialogs) == before and time.monotonic() < deadline:
+                page.wait_for_timeout(50)
+            self.assertGreater(len(dialogs), before)
+            page.wait_for_selector('#shareCaptchaImage', timeout=2000)
+            page.wait_for_function(
+                "() => { const i = document.getElementById('shareCaptchaImage');"
+                " return i && i.complete && i.naturalWidth > 0; }")
+            self.assertEqual(page.locator('#shareCaptcha').count(), 1)
+            page.fill('#shareCaptcha', ANSWER)
+            page.click('#authBtn')
+            page.wait_for_selector('#connectionsList', timeout=15000)
+            self.assertEqual(page.locator('#shareCaptchaImage').count(), 0)
+            self.assertEqual(errors, [])
+            page.close()
+
     def test_login_and_share_over_http(self):
         self._smoke_login('http')
         try:
@@ -317,6 +359,12 @@ class S6AuthBrowserTests(unittest.TestCase):
         except ImportError:
             pass
         self._smoke_share('https')
+
+    def test_share_captcha_appears_live_after_threshold_over_http(self):
+        self._smoke_live_share_captcha('http')
+
+    def test_share_captcha_appears_live_after_threshold_over_https(self):
+        self._smoke_live_share_captcha('https')
 
 
 if __name__ == '__main__':
