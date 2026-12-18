@@ -69,7 +69,7 @@ def _install_commands(commands):
 def kernel_handler(*, kernel=KVER, headers='yes', dkms='yes', gcc='yes',
                    make='yes', git='yes', manager='apt-get', secure_boot='',
                    install=None, depends='', kernels_with_headers='', refs='0',
-                   built_version=NEW):
+                   built_version=NEW, existing_target_version=''):
     """Scripted host state for preflight, dependency installation and update.
 
     Flags start as the *current* state.  A successful package install updates
@@ -138,13 +138,16 @@ def kernel_handler(*, kernel=KVER, headers='yes', dkms='yes', gcc='yes',
             return (BUILD_SRC, '', 0)
         if 'modinfo -F vermagic' in command:
             return ('%s SMP preempt mod_unload modversions' % kernel, '', 0)
+        if 'dkms install' in command and ' -k ' in command:
+            state['target_installed'] = True
+            return ('', '', 0)
         if command.startswith('modinfo -k '):
             parts = command.split()
             kern = parts[parts.index('-k') + 1] if '-k' in parts else ''
             if '-F vermagic' in command:
                 return (('%s SMP preempt mod_unload modversions' % kern) if kern else '', '', 0)
             if '-F version' in command:
-                return (built_version, '', 0)
+                return (built_version if state.get('target_installed') else existing_target_version, '', 0)
             if ' -n ' in command:
                 return (('/lib/modules/%s/updates/dkms/amneziawg.ko' % kern) if kern else '', '', 0)
             return ('', '', 0)
@@ -436,6 +439,20 @@ class OutdatedKernelTests(unittest.TestCase):
         self.assertFalse(ssh.find('git clone'))
         # No package-manager side effects before confirmation.
         self.assertEqual(_install_commands(ssh.commands), [])
+
+    def test_second_run_for_the_same_target_kernel_is_idempotent(self):
+        ssh = FakeSSH(kernel_handler(
+            headers='no', install=self._failing_headers,
+            kernels_with_headers='6.12.114+deb13-amd64\n',
+            existing_target_version=NEW,
+        ))
+
+        result = AwgPluginUpdater(ssh).update(KERNEL_MODULE, NEW)
+
+        self.assertEqual(result['state'], 'reboot_required')
+        self.assertEqual(result['target_kernel'], '6.12.114+deb13-amd64')
+        self.assertFalse(ssh.find('git clone'))
+        self.assertFalse(ssh.find('dkms remove'))
 
     def test_built_version_mismatch_aborts_the_other_kernel_build(self):
         ssh = FakeSSH(kernel_handler(

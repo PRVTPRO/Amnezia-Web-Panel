@@ -1139,12 +1139,26 @@ class AwgPluginUpdater:
                 self._dkms_remove(version, log, 'cleanup')
 
         try:
+            out, _, _ = self._run(
+                'modinfo -k %s -F version amneziawg 2>/dev/null || true' % quoted,
+                log, 'preflight',
+            )
+            existing = _VERSION_RE.search(out or '')
+            if existing and existing.group(1) == version:
+                log('preflight', 'module %s for kernel %s is already built; reboot required'
+                    % (version, kernel))
+                return {
+                    'component': KERNEL_MODULE,
+                    'previous': previous,
+                    'installed': version,
+                    'state': 'reboot_required',
+                    'target_kernel': kernel,
+                    'rolled_back': False,
+                }
             if self._secure_boot_enabled():
                 log('preflight', 'warning: Secure Boot is enabled; the new module must be '
                     'signed (MOK) to load after reboot')
             self._run('rm -rf /tmp/awg-plugin-update', log, 'prepare')
-            if version != previous:
-                self._dkms_remove(version, log, 'prepare')
             out, err, code = self._run(
                 'git clone --depth 1 --branch v%s %s /tmp/awg-plugin-update'
                 % (version, MODULE_REPO),
@@ -1152,6 +1166,8 @@ class AwgPluginUpdater:
             )
             if code != 0:
                 raise PluginUpdateError('update_failed', 'cannot download module sources')
+            if version != previous:
+                self._dkms_remove(version, log, 'prepare')
 
             self._run(
                 'cd /tmp/awg-plugin-update/src && '
