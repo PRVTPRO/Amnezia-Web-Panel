@@ -374,12 +374,6 @@ class UploadFileSudoContractTests(unittest.TestCase):
             if name.endswith('.py'):
                 files.append(os.path.join(managers_dir, name))
         missing = []
-        allowed = {
-            'app.py': {
-                '/opt/amnezia/egress-snat.sh': 0o600,
-                '/etc/systemd/system/amnezia-egress-snat.service': 0o644,
-            },
-        }
         for path in files:
             if os.path.basename(path) == 'backup_permissions.py':
                 continue
