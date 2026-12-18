@@ -106,7 +106,7 @@ class RepairEndpointTests(RknAppCase):
         ssh.upload_file = Mock()
 
         def run(command, timeout=60, **kwargs):
-            if command.startswith('mktemp -d'):
+            if 'mktemp -d ' in command:
                 return ('/tmp/amnezia-private.fixture', '', 0)
             return ('', '', 0)
 
