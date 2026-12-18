@@ -39,6 +39,21 @@
             + ' focusable="false">' + (set[name] || '') + '</svg>';
     }
 
+    function writable() {
+        return typeof window.canAdminWrite === 'function' ? window.canAdminWrite() : true;
+    }
+
+    function roClass(base) {
+        return writable() ? base : base + ' is-read-only';
+    }
+
+    function roAttr() {
+        if (writable()) return '';
+        const reason = _('support_read_only_action');
+        return ' disabled aria-disabled="true" aria-describedby="supportReadOnlyBanner" data-read-only-control="1" title="'
+            + String(reason).replace(/"/g, '&quot;') + '"';
+    }
+
     function render() {
         const el = document.getElementById('serverManagementContent');
         if (!el || !context) return;
@@ -55,33 +70,33 @@
         }
         el.innerHTML = `
             <div class="sm-stack">
-                <button class="btn btn-secondary sm-action" data-server-management-action="check">
+                <button class="${roClass('btn btn-secondary sm-action')}" data-server-management-action="check"${roAttr()}>
                     <span class="btn-text-with-icon">${icon('refresh', 16)} ${_('check_server_services')}</span>
                 </button>
-                <button class="btn btn-secondary sm-action" data-server-management-action="reboot">
+                <button class="${roClass('btn btn-secondary sm-action')}" data-server-management-action="reboot"${roAttr()}>
                     <span class="btn-text-with-icon">${icon('power', 16)} ${_('reboot_server')}</span>
                 </button>
-                <button class="btn btn-danger sm-action" data-server-management-action="clear">
+                <button class="${roClass('btn btn-danger sm-action')}" data-server-management-action="clear"${roAttr()}>
                     <span class="btn-text-with-icon">${icon('eraser', 16)} ${_('clear_server')}</span>
                 </button>
-                <button class="btn btn-danger sm-action" data-server-management-action="remove">
+                <button class="${roClass('btn btn-danger sm-action')}" data-server-management-action="remove"${roAttr()}>
                     <span class="btn-text-with-icon">${icon('trash', 16)} ${_('remove_server')}</span>
                 </button>
                 <div class="sm-section">
                     <label for="sshCooldownInput" class="sm-field-label">${_('ssh_cooldown_title')}</label>
                     <div class="sm-row">
-                        <input class="form-input sm-number" id="sshCooldownInput" type="number" min="5" max="300" step="1" value="${cooldown}">
-                        <button class="btn btn-secondary btn-sm btn-icon" data-server-management-action="save-cooldown" id="sshCooldownSaveBtn" title="${_('save')}" aria-label="${_('save')}">${icon('save', 16)}</button>
+                        <input class="${roClass('form-input sm-number')}" id="sshCooldownInput" type="number" min="5" max="300" step="1" value="${cooldown}"${roAttr()}>
+                        <button class="${roClass('btn btn-secondary btn-sm btn-icon')}" data-server-management-action="save-cooldown" id="sshCooldownSaveBtn" title="${writable() ? _('save') : _('support_read_only_action')}" aria-label="${_('save')}"${roAttr()}>${icon('save', 16)}</button>
                     </div>
                     <div class="text-muted sm-hint">${_('ssh_cooldown_hint')}</div>
                 </div>
                 <div class="sm-section">
                     <label for="peerPollSelect" class="sm-field-label">${_('peer_poll_title')}</label>
                     <div class="sm-row">
-                        <select class="form-select sm-select" id="peerPollSelect">
+                        <select class="${roClass('form-select sm-select')}" id="peerPollSelect"${roAttr()}>
                             ${pollOptions}
                         </select>
-                        <button class="btn btn-secondary btn-sm btn-icon" data-server-management-action="save-poll" id="peerPollSaveBtn" title="${_('save')}" aria-label="${_('save')}">${icon('save', 16)}</button>
+                        <button class="${roClass('btn btn-secondary btn-sm btn-icon')}" data-server-management-action="save-poll" id="peerPollSaveBtn" title="${writable() ? _('save') : _('support_read_only_action')}" aria-label="${_('save')}"${roAttr()}>${icon('save', 16)}</button>
                     </div>
                     <div class="text-muted sm-hint">${_('peer_poll_hint')}</div>
                 </div>
@@ -195,6 +210,10 @@
     document.addEventListener('click', event => {
         const button = event.target.closest('[data-server-management-action]');
         if (!button || !context) return;
+        if (!writable()) {
+            notify(_('support_read_only_toast'), 'warning');
+            return;
+        }
         const actions = {
             check: checkServer,
             reboot: rebootServer,

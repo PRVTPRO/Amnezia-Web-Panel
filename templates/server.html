@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_ui_icons.html" import ui_icon %}
+{% from "_read_only.html" import ro_attrs, ro_class with context %}
 
 {% block title_extra %} — {{ server.name }}{% endblock %}
 {% block page_class %}page page--server-detail{% endblock %}
@@ -2794,7 +2795,7 @@
             </button>
         </div>
         <div id="rknblock-installed-actions" style="display:none;">
-            <button class="btn btn-secondary btn-sm" id="rknblock-toggle-btn"
+            <button class="btn btn-secondary btn-sm" id="rknblock-toggle-btn" data-write-action="1"
                 style="flex:1">
                 {{ _('rknblock_stop') }}
             </button>
@@ -3619,7 +3620,7 @@
 
             <div class="modal-footer">
                 <button class="btn btn-secondary" onclick="closeModal('installModal')">{{ _('cancel') }}</button>
-                <button class="btn btn-primary" onclick="installProtocol()" id="installBtn">
+                <button class="{{ ro_class('btn btn-primary') }}" onclick="installProtocol()" id="installBtn" {{ ro_attrs() }}>
                     <span id="installBtnText">{{ _('install') }}</span>
                     <div class="spinner hidden" id="installSpinner"></div>
                 </button>
@@ -3868,7 +3869,7 @@
         </div>
         <div class="modal-footer">
             <button class="btn btn-secondary" onclick="closeModal('awgSettingsModal')">{{ _('cancel') }}</button>
-            <button class="btn btn-primary" onclick="saveAwgSettings()" id="awgSaveBtn">
+            <button class="{{ ro_class('btn btn-primary') }}" onclick="saveAwgSettings()" id="awgSaveBtn" {{ ro_attrs() }}>
                 <span id="awgSaveBtnText">{{ _('save') }}</span>
                 <div class="spinner hidden" id="awgSaveSpinner"></div>
             </button>
@@ -4649,7 +4650,7 @@
                     <button class="btn btn-secondary btn-sm" onclick="copyToClipboard(document.getElementById('configText').value)" style="flex:1">
                         {{ _('copy') }}
                     </button>
-                    <button class="btn btn-primary btn-sm" id="saveConnConfigBtn" onclick="saveConnectionConfig()" style="flex:1">
+                    <button class="{{ ro_class('btn btn-primary btn-sm') }}" id="saveConnConfigBtn" onclick="saveConnectionConfig()" style="flex:1" {{ ro_attrs() }}>
                         {{ _('save') }}
                     </button>
                     <button class="btn btn-primary btn-sm"
@@ -8130,6 +8131,7 @@
     }
 
     async function createProtocolBackup() {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const proto = document.getElementById('backupProto').value;
         const btn = document.getElementById('createBackupBtn');
         const oldText = btn.textContent;
@@ -8150,6 +8152,7 @@
     document.getElementById('backupUploadFile').addEventListener('change', uploadProtocolBackup);
 
     async function uploadProtocolBackup(event) {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const file = event.target.files && event.target.files[0];
         event.target.value = '';
         if (!file) return;
@@ -8184,6 +8187,7 @@
     }
 
     async function downloadProtocolBackup(proto, filename) {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         try {
             const res = await fetch(`/api/servers/${SERVER_ID}/backups/download`, {
                 method: 'POST',
@@ -9807,19 +9811,19 @@
             + '<div class="client-meta">' + meta + '</div>'
             + '</div></div>'
             + '<div class="client-actions proxy-actions">'
-            + '<button class="btn btn-secondary btn-sm btn-icon" type="button"'
+            + '<button class="btn btn-secondary btn-sm btn-icon" type="button" data-write-action="1"'
             + ' onclick="openProxyKeyModal(\'' + escapeJs(id) + '\')"'
             + ' title="' + escapeHtml(_('proxy_key_btn')) + '"'
             + ' aria-label="' + escapeHtml(_('proxy_key_btn')) + '">' + proxyIcon('key', 15) + '</button>'
-            + '<button class="btn btn-secondary btn-sm btn-icon" type="button"'
+            + '<button class="btn btn-secondary btn-sm btn-icon" type="button" data-write-action="1"'
             + ' onclick="openProxyAccountModal(\'edit\', \'' + escapeJs(id) + '\')"'
             + ' title="' + escapeHtml(_('proxy_edit_btn')) + '"'
             + ' aria-label="' + escapeHtml(_('proxy_edit_btn')) + '">' + proxyIcon('settings', 15) + '</button>'
-            + '<button class="btn btn-secondary btn-sm btn-icon ' + toggleClass + '" type="button"'
+            + '<button class="btn btn-secondary btn-sm btn-icon ' + toggleClass + '" type="button" data-write-action="1"'
             + ' onclick="toggleProxyAccount(\'' + escapeJs(id) + '\', this)"'
             + ' title="' + escapeHtml(toggleTitle) + '"'
             + ' aria-label="' + escapeHtml(toggleTitle) + '">' + proxyIcon('power', 15) + '</button>'
-            + '<button class="btn btn-danger btn-sm btn-icon" type="button"'
+            + '<button class="btn btn-danger btn-sm btn-icon" type="button" data-write-action="1" data-write-hide="1"'
             + ' onclick="deleteProxyAccount(\'' + escapeJs(id) + '\', \'' + escapeJs(name) + '\', this)"'
             + ' title="' + escapeHtml(_('delete')) + '"'
             + ' aria-label="' + escapeHtml(_('delete')) + '">' + proxyIcon('trash', 15) + '</button>'
@@ -10691,7 +10695,7 @@
                             .replace('{count}', ev.count);
                         return `<div class="conn-warning">${escapeHtml(text)}</div>`;
                     }).join('') +
-                    `<button class="btn btn-secondary btn-sm btn-icon conn-warning-clear" onclick="clearConnWarnings('${escapeJs(client.clientId)}')" title="${_('clear_warnings')}" style="margin-top:4px;">${ICON_TRASH}</button></div>`;
+                    `<button class="btn btn-secondary btn-sm btn-icon conn-warning-clear" data-write-action="1" data-write-hide="1" onclick="clearConnWarnings('${escapeJs(client.clientId)}')" title="${_('clear_warnings')}" style="margin-top:4px;">${ICON_TRASH}</button></div>`;
                 }
 
                 // Торрент-метки ключей рисует плагин «Защита от торрентов»:
@@ -10754,11 +10758,11 @@
                             </div>
                         </div>
                         <div class="client-actions">
-                            <button class="btn btn-secondary btn-sm btn-icon" onclick="startRenameConnection('${escapeJs(client.clientId)}', this)" title="${_('rename')}">${ICON_PENCIL}</button>
+                            <button class="btn btn-secondary btn-sm btn-icon" data-write-action="1" data-write-hide="1" onclick="startRenameConnection('${escapeJs(client.clientId)}', this)" title="${_('rename')}">${ICON_PENCIL}</button>
                             <button class="btn btn-secondary btn-sm btn-icon" onclick="showConnectionConfig('${escapeJs(client.clientId)}', '${escapeJs(name)}', ${!!userData.clientPrivateKey || proto === 'xray' || proto === 'telemt'})" title="${_('config')}">📄</button>
-                            ${proto === 'telemt' ? `<button class="btn btn-secondary btn-sm btn-icon" onclick="editConnection('${escapeJs(client.clientId)}')" title="${_('edit')}">⚙️</button>` : ''}
-                            <button class="btn btn-secondary btn-sm btn-icon ${toggleClass}" onclick="toggleConnection('${escapeJs(client.clientId)}', ${!enabled}, this)" title="${toggleTitle}">💡</button>
-                            <button class="btn btn-danger btn-sm btn-icon" onclick="removeConnection('${escapeJs(client.clientId)}', ${enabled})" title="${_('delete')}">${ICON_TRASH}</button>
+                            ${proto === 'telemt' ? `<button class="btn btn-secondary btn-sm btn-icon" data-write-action="1" onclick="editConnection('${escapeJs(client.clientId)}')" title="${_('edit')}">⚙️</button>` : ''}
+                            <button class="btn btn-secondary btn-sm btn-icon ${toggleClass}" data-write-action="1" onclick="toggleConnection('${escapeJs(client.clientId)}', ${!enabled}, this)" title="${toggleTitle}">💡</button>
+                            <button class="btn btn-danger btn-sm btn-icon" data-write-action="1" data-write-hide="1" onclick="removeConnection('${escapeJs(client.clientId)}', ${enabled})" title="${_('delete')}">${ICON_TRASH}</button>
                         </div>
                     </div>
                 `;

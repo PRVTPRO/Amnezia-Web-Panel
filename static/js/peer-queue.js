@@ -250,6 +250,17 @@
     }
 
     function enqueue(task) {
+        if (typeof window.canAdminWrite === 'function' && !window.canAdminWrite()) {
+            if (typeof _ === 'function') {
+                const toastMessage = _('support_read_only_toast');
+                if (typeof window.showToast === 'function') window.showToast(toastMessage, 'warning');
+                else if (typeof window.showToast !== 'function') {
+                    const fallback = document.getElementById('toastContainer');
+                    if (fallback) fallback.textContent = toastMessage;
+                }
+            }
+            return false;
+        }
         const t = Object.assign({
             serverId: 0, protocol: 'awg', clientId: '', peerName: '', action: 'enable',
             newName: '', maxSpeed: -1, uncertain: false,

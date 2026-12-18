@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_read_only.html" import ro_attrs, ro_class with context %}
 
 {% block page_class %}page page--servers{% endblock %}
 
@@ -298,7 +299,7 @@
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" onclick="closeModal('editServerModal')">{{ _('cancel')
                     }}</button>
-                <button type="submit" class="btn btn-primary" id="editServerBtn">
+                <button type="submit" class="{{ ro_class('btn btn-primary') }}" id="editServerBtn" {{ ro_attrs() }}>
                     <span id="editServerBtnText">{{ _('save') }}</span>
                     <div class="spinner hidden" id="editServerSpinner"></div>
                 </button>
@@ -619,6 +620,7 @@
         }
     }
     async function confirmOnboardingTrust(kind) {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const state = onboardingTrust[kind], button = document.getElementById(kind + '-trust-save');
         if (button.disabled || !state.token || !document.getElementById(kind + '-trust-verified').checked) return;
         if (JSON.stringify(state.endpoint) !== JSON.stringify(onboardingEndpoint(kind))) { resetOnboardingTrust(kind); return; }
@@ -777,6 +779,7 @@
     }
 
     async function acceptServerTrust() {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         if (serverTrust.busy || !serverTrust.detail || !serverTrust.detail.token) return;
         if (!document.getElementById('serverTrustVerified').checked) return;
 
@@ -879,6 +882,7 @@
     let draggedCard = null;
 
     async function persistServerOrder(grid) {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const newOrder = Array.from(grid.querySelectorAll('.server-card'))
             .map(c => parseInt(c.dataset.idx, 10));
         try {
@@ -912,6 +916,7 @@
     function setupDragAndDrop() {
         const grid = document.getElementById('serverGrid');
         if (!grid) return;
+        if (typeof canAdminWrite === 'function' && !canAdminWrite()) return;
 
         grid.addEventListener('dragstart', e => {
             const card = e.target.closest('.server-card');

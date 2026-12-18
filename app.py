@@ -135,6 +135,7 @@ from mail_service import (
 from protocol_names import protocol_display_name, server_protocol_names
 from managers.port_validation import InvalidPortError, canonical_port
 import config_naming
+from support_read_only_ui import gate_support_read_only_html
 from pwa import build_manifest
 from captcha_challenges import captcha_challenges
 from credential_store import CredentialError, CredentialStore, default_key_path
@@ -3941,7 +3942,24 @@ def tpl(request, template, **kwargs):
     else:
         ctx['current_user'] = get_current_user(request)
     ctx.update(kwargs)
-    return templates.TemplateResponse(template, ctx)
+    actor = ctx.get('current_user')
+    if isinstance(actor, dict):
+        role = str(actor.get('role') or '')
+    else:
+        role = str(getattr(actor, 'role', '') or '')
+    ctx['can_write'] = role == 'admin'
+    ctx['can_self_service_write'] = role not in ('support', 'none') and bool(actor)
+    response = templates.TemplateResponse(template, ctx)
+    if role == 'support' and template not in ('login.html', 'user_share.html', 'worker.html'):
+        body = gate_support_read_only_html(
+            response.body.decode('utf-8'),
+            lambda key: _t(key, lang),
+        )
+        headers = {k: v for k, v in response.headers.items()
+                   if k.lower() not in ('content-length', 'content-type')}
+        return HTMLResponse(body, status_code=response.status_code,
+                            headers=headers, background=response.background)
+    return response
 
 
 @app.get('/manifest.webmanifest')

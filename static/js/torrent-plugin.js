@@ -17,6 +17,16 @@
         return '/api/servers/' + SERVER_ID + '/plugins/torrent_guard';
     }
     const ICONS = window.TORRENT_PLUGIN_ICONS || {};
+
+    function adminWritable() {
+        return typeof window.canAdminWrite === 'function' ? window.canAdminWrite() : true;
+    }
+
+    function blockedReadOnly() {
+        if (adminWritable()) return false;
+        toast(_('support_read_only_toast'), 'warning');
+        return true;
+    }
     const POLL_STEPS = [0, 5, 15, 30, 60, 300];
     const MODES = ['on', 'count', 'off'];
     let state = window.TORRENT_PLUGIN_STATE || {};
@@ -115,7 +125,7 @@
                     <div class="tp-instance__head">
                         <span class="tp-instance__name">${esc(proto)}</span>
                         <select class="form-select tp-select" data-tp-proto="${esc(proto)}"
-                            aria-label="${esc(_('tp_mode_label'))}"${state.enabled ? '' : ' disabled'}>
+                            data-write-action="1" aria-label="${esc(_('tp_mode_label'))}"${state.enabled ? '' : ' disabled'}>
                             ${MODES.map(item => `<option value="${item}"${item === mode ? ' selected' : ''}>${modeLabel(item)}</option>`).join('')}
                         </select>
                     </div>
@@ -130,34 +140,34 @@
             <div class="tp-settings">
                 <div class="sm-section">
                     <label class="sm-field-label" for="tpDefaultMode">${esc(_('tp_default_mode'))}</label>
-                    <select class="form-select tp-select" id="tpDefaultMode">
+                    <select class="form-select tp-select" id="tpDefaultMode" data-write-action="1">
                         ${MODES.map(item => `<option value="${item}"${item === settings.default_mode ? ' selected' : ''}>${modeLabel(item)}</option>`).join('')}
                     </select>
                     <div class="text-muted sm-hint">${esc(_('tp_default_mode_hint'))}</div>
                 </div>
                 <label class="tp-check" for="tpIncludeWireguard">
-                    <input type="checkbox" id="tpIncludeWireguard"${settings.include_wireguard ? ' checked' : ''}>
+                    <input type="checkbox" id="tpIncludeWireguard" data-write-action="1"${settings.include_wireguard ? ' checked' : ''}>
                     <span>${esc(_('tp_include_wireguard'))}</span>
                 </label>
                 <div class="sm-section">
                     <label class="sm-field-label" for="tpMarksTtl">${esc(_('tp_marks_ttl'))}</label>
                     <div class="sm-row">
-                        <input class="form-input sm-number" type="number" id="tpMarksTtl"
+                        <input class="form-input sm-number" type="number" id="tpMarksTtl" data-write-action="1"
                             min="7" max="90" step="1" value="${esc(settings.marks_ttl_days)}">
                         <span class="text-muted">${esc(_('tp_days'))}</span>
                     </div>
                 </div>
                 <label class="tp-check" for="tpClearOnDisable">
-                    <input type="checkbox" id="tpClearOnDisable"${settings.clear_marks_on_disable ? ' checked' : ''}>
+                    <input type="checkbox" id="tpClearOnDisable" data-write-action="1"${settings.clear_marks_on_disable ? ' checked' : ''}>
                     <span>${esc(_('tp_clear_marks_on_disable'))}</span>
                 </label>
                 <div class="sm-section">
                     <label class="sm-field-label" for="tpPollSeconds">${esc(_('tp_poll_seconds'))}</label>
-                    <select class="form-select tp-select" id="tpPollSeconds">
+                    <select class="form-select tp-select" id="tpPollSeconds" data-write-action="1">
                         ${POLL_STEPS.map(item => `<option value="${item}"${item === settings.poll_seconds ? ' selected' : ''}>${item === 0 ? _('tp_poll_manual') : item + ' ' + _('peer_poll_sec')}</option>`).join('')}
                     </select>
                 </div>
-                <button class="btn btn-secondary btn-sm tp-save" id="tpSettingsSave">
+                <button class="btn btn-secondary btn-sm tp-save" id="tpSettingsSave" data-write-action="1">
                     <span class="btn-text-with-icon">${ICONS.save || ''} ${esc(_('tp_save'))}</span>
                 </button>
             </div>`;
@@ -170,7 +180,7 @@
                     <span>${esc(_('tp_marks_total'))}: <b>${Number(state.events) || 0}</b></span>
                     <span>${esc(_('tp_marks_last'))}: <b>${esc(when(state.last_at))}</b></span>
                 </div>
-                <button class="btn btn-secondary btn-sm tp-marks__clear" id="tpMarksClear">
+                <button class="btn btn-secondary btn-sm tp-marks__clear" id="tpMarksClear" data-write-action="1">
                     <span class="btn-text-with-icon">${ICONS.eraser || ''} ${esc(_('tp_marks_clear'))}</span>
                 </button>
             </div>`;
@@ -188,15 +198,15 @@
                 </div>
                 <div class="text-muted sm-hint">${esc(_('tp_limits_hint'))}</div>
                 <label class="tp-check tp-check--master" for="tpEnabled">
-                    <input type="checkbox" id="tpEnabled"${state.enabled ? ' checked' : ''}${state.supported ? '' : ' disabled'}>
+                    <input type="checkbox" id="tpEnabled" data-write-action="1"${state.enabled ? ' checked' : ''}${state.supported ? '' : ' disabled'}>
                     <span>${esc(_('tp_master_title'))}</span>
                 </label>
                 <div class="text-muted sm-hint">${esc(_('tp_master_hint'))}</div>
                 <div class="tp-actions">
-                    <button class="btn btn-secondary btn-sm" id="tpRefresh">
+                    <button class="btn btn-secondary btn-sm" id="tpRefresh" data-write-action="1">
                         <span class="btn-text-with-icon">${ICONS.refresh || ''} ${esc(_('tp_refresh'))}</span>
                     </button>
-                    <button class="btn btn-secondary btn-sm" id="tpReapply">
+                    <button class="btn btn-secondary btn-sm" id="tpReapply" data-write-action="1">
                         <span class="btn-text-with-icon">${ICONS.save || ''} ${esc(_('tp_reapply'))}</span>
                     </button>
                 </div>
@@ -213,11 +223,12 @@
                     <div class="sm-field-label">${esc(_('tp_marks_title'))}</div>
                     ${renderMarks()}
                 </div>
-                <button class="btn btn-danger btn-sm tp-uninstall" id="tpUninstall">
+                <button class="btn btn-danger btn-sm tp-uninstall" id="tpUninstall" data-write-action="1" data-write-hide="1">
                     <span class="btn-text-with-icon">${ICONS.trash || ''} ${esc(_('tp_uninstall'))}</span>
                 </button>
             </div>`;
         bind();
+        if (typeof applyPanelCapabilities === 'function') applyPanelCapabilities(el);
         updateHeaderBadge();
     }
 
@@ -270,6 +281,7 @@
     }
 
     async function setEnabled(enabled) {
+        if (blockedReadOnly()) return;
         const startBtn = document.getElementById('torrentPluginStart');
         const stopBtn = document.getElementById('torrentPluginStop');
         if (startBtn) startBtn.disabled = true;
@@ -289,6 +301,10 @@
     }
 
     async function toggleEnabled(box) {
+        if (blockedReadOnly()) {
+            box.checked = !box.checked;
+            return;
+        }
         const wanted = !!box.checked;
         box.disabled = true;
         setBusy(true);
@@ -305,6 +321,7 @@
     }
 
     async function changeMode(select) {
+        if (blockedReadOnly()) return;
         const proto = select.getAttribute('data-tp-proto');
         if (!proto) return;
         select.disabled = true;
@@ -327,6 +344,7 @@
     }
 
     async function saveSettings() {
+        if (blockedReadOnly()) return;
         const btn = document.getElementById('tpSettingsSave');
         if (btn) btn.disabled = true;
         setBusy(true);
@@ -356,6 +374,7 @@
     }
 
     async function refreshRules() {
+        if (blockedReadOnly()) return;
         setBusy(true);
         try {
             const res = await call('/refresh', 'POST', {});
@@ -373,6 +392,7 @@
     }
 
     async function reapplyRules() {
+        if (blockedReadOnly()) return;
         setBusy(true);
         try {
             const res = await call('/install', 'POST', {reapply: true});
@@ -390,6 +410,7 @@
     }
 
     async function clearMarks() {
+        if (blockedReadOnly()) return;
         if (!confirm(_('tp_marks_clear_confirm'))) return;
         setBusy(true);
         try {
@@ -404,6 +425,7 @@
     }
 
     async function uninstall() {
+        if (blockedReadOnly()) return;
         if (!confirm(_('tp_uninstall_confirm'))) return;
         setBusy(true);
         try {
@@ -479,6 +501,7 @@
             const html = '<div class="conn-warning torrent-warning tp-mark">' +
                 '<span>' + esc(text) + '</span>' +
                 '<button class="btn btn-secondary btn-sm btn-icon conn-warning-clear tp-mark__clear" ' +
+                'data-write-action="1" data-write-hide="1" ' +
                 'data-tp-clear="' + esc(id) + '" data-tp-ip="' + esc(client.torrentIp || '') + '" ' +
                 'title="' + esc(_('clear_warnings')) + '">' + (ICONS.trash || '') + '</button>' +
                 '</div>';
@@ -489,6 +512,7 @@
     document.addEventListener('click', event => {
         const button = event.target.closest('[data-tp-clear]');
         if (!button) return;
+        if (blockedReadOnly()) return;
         const clientId = button.getAttribute('data-tp-clear');
         const ip = button.getAttribute('data-tp-ip');
         if (!confirm(_('torrent_clear_confirm'))) return;

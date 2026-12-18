@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_read_only.html" import ro_attrs, ro_class with context %}
 
 {% block title_extra %} — {{ _('users_title') }}{% endblock %}
 {% block page_class %}page page--users{% endblock %}
@@ -207,7 +208,7 @@
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" onclick="closeModal('addUserModal')">{{ _('cancel')
                     }}</button>
-                <button type="submit" class="btn btn-primary" id="addUserBtn">
+                <button type="submit" class="{{ ro_class('btn btn-primary') }}" id="addUserBtn" {{ ro_attrs() }}>
                     <span id="addUserBtnText">{{ _('create') }}</span>
                     <div class="spinner hidden" id="addUserSpinner"></div>
                 </button>
@@ -257,7 +258,7 @@
                             <option value="weekly">{{ _('traffic_reset_weekly') }}</option>
                             <option value="monthly">{{ _('traffic_reset_monthly') }}</option>
                         </select>
-                        <button type="button" class="btn btn-secondary btn-sm" id="resetTrafficBtn" onclick="resetUserTraffic()">
+                        <button type="button" class="{{ ro_class('btn btn-secondary btn-sm') }}" id="resetTrafficBtn" onclick="resetUserTraffic()" {{ ro_attrs() }}>
                             <span id="resetTrafficBtnText">{{ _('reset_traffic') }}</span>
                             <div class="spinner hidden" id="resetTrafficSpinner"></div>
                         </button>
@@ -284,7 +285,7 @@
             <div class="flex justify-end" style="margin-top: var(--space-lg);">
                 <button type="button" class="btn btn-secondary" onclick="closeModal('editUserModal')"
                     style="margin-right: var(--space-sm);">{{ _('cancel') }}</button>
-                <button type="submit" class="btn btn-primary" id="saveEditBtn">
+                <button type="submit" class="{{ ro_class('btn btn-primary') }}" id="saveEditBtn" {{ ro_attrs() }}>
                     <div id="saveEditSpinner" class="spinner hidden"
                         style="width: 14px; height: 14px; border-width: 2px;"></div>
                     <span id="saveEditBtnText">{{ _('save') }}</span>
@@ -368,7 +369,7 @@
 
         <div class="modal-footer">
             <button class="btn btn-secondary" onclick="closeModal('addUserConnModal')">{{ _('cancel') }}</button>
-            <button class="btn btn-primary" onclick="doAddUserConnection()" id="ucAddBtn">
+            <button class="{{ ro_class('btn btn-primary') }}" onclick="doAddUserConnection()" id="ucAddBtn" {{ ro_attrs() }}>
                 <span id="ucAddBtnText">{{ _('add') }}</span>
                 <div class="spinner hidden" id="ucAddSpinner"></div>
             </button>
@@ -1338,11 +1339,11 @@
                     </div>
                 </div>
                 <div class="client-actions">
-                    <button class="btn btn-secondary btn-sm btn-icon" onclick="renameUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${_('rename')}">${ICON_PENCIL}</button>
+                    <button class="btn btn-secondary btn-sm btn-icon" data-write-action="1" onclick="renameUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${_('rename')}">${ICON_PENCIL}</button>
                     <button class="btn btn-secondary btn-sm btn-icon" onclick="showUserConnectionConfig(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${_('config')}">📄</button>
-                    <button class="btn btn-secondary btn-sm btn-icon ${state.toggleCls}" onclick="toggleUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', ${state.knownEnabled === false ? 'true' : 'false'}, this)" title="${state.toggleTitle}"${state.toggleDisabled}>💡</button>
-                    <button class="btn btn-secondary btn-sm btn-icon" onclick="unlinkUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${escapeHtml(_('unlink_key_title').replace('{}', name).replace('{}', currentConnsUsername))}">✂️</button>
-                    <button class="btn btn-danger btn-sm btn-icon" onclick="removeUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${_('delete')}">${ICON_TRASH}</button>
+                    <button class="btn btn-secondary btn-sm btn-icon ${state.toggleCls}" data-write-action="1" onclick="toggleUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', ${state.knownEnabled === false ? 'true' : 'false'}, this)" title="${state.toggleTitle}"${state.toggleDisabled}>💡</button>
+                    <button class="btn btn-secondary btn-sm btn-icon" data-write-action="1" data-write-hide="1" onclick="unlinkUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${escapeHtml(_('unlink_key_title').replace('{}', name).replace('{}', currentConnsUsername))}">✂️</button>
+                    <button class="btn btn-danger btn-sm btn-icon" data-write-action="1" data-write-hide="1" onclick="removeUserConnection(${sid}, '${escapeJs(c.client_id)}', '${escapeJs(proto)}', '${escapeJs(name)}')" title="${_('delete')}">${ICON_TRASH}</button>
                 </div>
             </div>`;
     }
@@ -1791,7 +1792,7 @@
         <div class="divider"></div>
         <div style="display: flex; gap: var(--space-md); justify-content: flex-end;">
             <button class="btn btn-secondary" onclick="closeModal('shareUserModal')">{{ _('cancel') }}</button>
-            <button class="btn btn-primary" onclick="saveShareSetup()" id="saveShareBtn">
+            <button class="{{ ro_class('btn btn-primary') }}" onclick="saveShareSetup()" id="saveShareBtn" {{ ro_attrs() }}>
                 <span id="saveShareBtnText">{{ _('save') }}</span>
                 <div class="spinner hidden" id="saveShareSpinner"></div>
             </button>
@@ -1859,7 +1860,7 @@
         <div class="divider"></div>
         <div style="display: flex; gap: var(--space-md); justify-content: flex-end;">
             <button class="btn btn-secondary" onclick="closeModal('mailModal')">{{ _('cancel') }}</button>
-            <button class="btn btn-primary" onclick="submitMail()" id="mailSendBtn">
+            <button class="{{ ro_class('btn btn-primary') }}" onclick="submitMail()" id="mailSendBtn" {{ ro_attrs() }}>
                 <span id="mailSendBtnText">{{ _('mail_send_action') }}</span>
                 <div class="spinner hidden" id="mailSendSpinner"></div>
             </button>

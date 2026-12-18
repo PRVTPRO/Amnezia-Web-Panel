@@ -1953,5 +1953,10 @@
   "peer_queue_error_uncertain": "Исход операции неизвестен — возможно, она была применена. Повторите позже.",
   "peer_queue_state_uncertain": "Неизвестно",
   "owner_change_cancelled": "Соединение переименовано, владелец не изменён.",
-  "dns_via_exit_disabled_for_smart_route": "Split Smart Route управляет DNS клиентов; DNS через выход выключен."
+  "dns_via_exit_disabled_for_smart_route": "Split Smart Route управляет DNS клиентов; DNS через выход выключен.",
+  "support_read_only_badge": "Доступ только для чтения",
+  "support_read_only_banner": "Роль support имеет доступ к панели только для чтения. Изменения и опасные действия отключены.",
+  "support_read_only_action": "Действие недоступно для роли support: доступ только для чтения.",
+  "support_read_only_toast": "Роль support работает только для чтения: изменения запрещены.",
+  "support_read_only_self_service": "Роль support не может создавать или удалять личные подключения."
 }
