@@ -195,6 +195,66 @@ class ExitManager(AWGManager):
             return None
         return '3.1' if is_awg31_params(awg_params) else '2.0'
 
+    def _ensure_awg3_kernel_module(self, results):
+        """Install/upgrade the amneziawg kernel module for AWG 3.1.
+
+        The operator chose AmneziaWG 3.1, which only works on the kernel
+        datapath.  Use the same fail-safe plugin updater as the plugin modal
+        instead of refusing the install when the module is missing or old.
+        Returns ``(ok, module_version_or_none, error_message_or_none)``.
+        """
+        from managers.awg_plugin_updater import (
+            AwgPluginUpdater,
+            KERNEL_MODULE as PLUGIN_KERNEL_MODULE,
+            PluginUpdateError,
+        )
+
+        results.append("Installing amneziawg kernel module...")
+
+        def log(stage, message):
+            results.append(f"Kernel module ({stage}): {message}")
+
+        updater = AwgPluginUpdater(self.ssh)
+        try:
+            latest = updater.latest_versions(PLUGIN_KERNEL_MODULE) or {}
+            target = latest.get(PLUGIN_KERNEL_MODULE)
+        except PluginUpdateError as err:
+            return False, None, (
+                'AmneziaWG 3.1 needs the amneziawg kernel module 3.0+ and its '
+                f'version could not be resolved: {err.message}')
+        if not target:
+            return False, None, (
+                'AmneziaWG 3.1 needs the amneziawg kernel module 3.0+ and no '
+                'published module version was found')
+        try:
+            outcome = updater.update(
+                PLUGIN_KERNEL_MODULE, target, allow_interrupt=False, log=log)
+        except PluginUpdateError as err:
+            if err.code == 'requires_confirmation':
+                return False, None, (
+                    'AmneziaWG 3.1 needs the amneziawg kernel module 3.0+; the '
+                    'current module is in use by running tunnels and cannot be '
+                    'replaced without stopping them. Update the kernel module '
+                    'separately first.')
+            return False, None, (
+                'AmneziaWG 3.1 needs the amneziawg kernel module 3.0+ and it '
+                f'could not be installed: {err.message}')
+        if outcome.get('state') == 'reboot_required':
+            kernel = outcome.get('target_kernel') or 'the new kernel'
+            return False, None, (
+                'AmneziaWG 3.1 needs the amneziawg kernel module 3.0+; '
+                f'module {outcome.get("installed") or target} was built for '
+                f'kernel {kernel} and will load after a reboot. Reboot the '
+                'server and retry the Exit Node install.')
+        module = self._host_awg_module_version()
+        if not self._module_supports_awg3(module):
+            return False, None, (
+                'AmneziaWG 3.1 needs the amneziawg kernel module 3.0+ '
+                f'(this host has {module or "no amneziawg module"}). '
+                'The link would fall back to userspace amneziawg-go.')
+        results.append(f"Kernel module installed ({module})")
+        return True, module, None
+
     def _configure_exit_container(self, port, net, awg_params):
         """Generate the key pair (kept if present) and write transit0.conf.
 
@@ -252,6 +312,7 @@ fi
             return {'status': 'error',
                     'message': 'Transit subnet must be an IPv4 /24 (peers get the last octet)'}
 
+        results = []
         if obfuscation and awg3 is None:
             # 3.1 is the default transit set; a host whose kernel cannot take
             # it silently keeps the 2.0 set instead of failing the install.
@@ -259,13 +320,9 @@ fi
         if obfuscation and awg3:
             module = self._host_awg_module_version()
             if not self._module_supports_awg3(module):
-                return {
-                    'status': 'error',
-                    'message': (
-                        'AmneziaWG 3.1 needs the amneziawg kernel module 3.0+ '
-                        f'(this host has {module or "no amneziawg module"}). '
-                        'The link would fall back to userspace amneziawg-go.'),
-                }
+                ok, _installed, error = self._ensure_awg3_kernel_module(results)
+                if not ok:
+                    return {'status': 'error', 'message': error}
 
         awg_params = None
         if obfuscation:
@@ -275,7 +332,6 @@ fi
             # записи transit0.conf или перезапуска сервиса.
             mtu_or_fail(transit_mtu(awg_params))
 
-        results = []
         if not self.check_docker_installed():
             results.append("Installing Docker...")
             self.install_docker()
@@ -439,10 +495,9 @@ fi
         if params and is_awg31_params(params):
             module = self._host_awg_module_version()
             if not self._module_supports_awg3(module):
-                raise RuntimeError(
-                    'AmneziaWG 3.1 needs the amneziawg kernel module 3.0+ '
-                    f'(this host has {module or "no amneziawg module"}); '
-                    'the transit would come up on userspace amneziawg-go')
+                ok, _installed, error = self._ensure_awg3_kernel_module([])
+                if not ok:
+                    raise RuntimeError(error)
         self._configure_exit_container(port, net, params)
         # The container config was rewritten behind the cached copy: drop it
         # before reading the result, otherwise get_info() (and the record the

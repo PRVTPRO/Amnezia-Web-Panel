@@ -1414,6 +1414,7 @@
             'kept': _('awg_plugin_kept_working'),
             'confirm': _('awg_plugin_requires_confirmation'),
             'manual': _('awg_plugin_manual_step'),
+            'reboot_required': _('awg_plugin_reboot_required'),
             'no_update': _('awg_plugin_no_update'),
             'error': _('awg_plugin_check_failed'),
             'loading': _('awg_plugin_loading'),
@@ -2036,6 +2037,11 @@
                     stage.className = 'awg-plugin-stage awg-plugin-updated';
                 } else if (data.state === 'manual_step_required') {
                     stage.textContent = labels.manual;
+                } else if (data.state === 'reboot_required') {
+                    const kernel = data.result && data.result.target_kernel
+                        ? ' — ' + data.result.target_kernel : '';
+                    stage.textContent = labels.reboot_required + kernel;
+                    stage.className = 'awg-plugin-stage awg-plugin-updated';
                 } else if (data.state === 'cancelled') {
                     stage.textContent = labels.cancelled;
                 } else {
@@ -2071,6 +2077,7 @@
                 if (logBox) logBox.open = true;
             }
             if (data.state === 'success' || data.state === 'manual_step_required' ||
+                    data.state === 'reboot_required' ||
                     data.state === 'failed' || data.state === 'cancelled') {
                 // A failed run may still have changed the host (or proven that
                 // the version is already in place), so the "Installed" line is
