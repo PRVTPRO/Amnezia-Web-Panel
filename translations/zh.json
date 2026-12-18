@@ -1957,5 +1957,10 @@
   "peer_queue_error_uncertain": "结果未知——操作可能已生效，请稍后重试。",
   "peer_queue_state_uncertain": "状态不确定",
   "owner_change_cancelled": "连接已重命名，所有者未更改。",
-  "dns_via_exit_disabled_for_smart_route": "Smart Route 分流负责客户端 DNS；经出口的 DNS 已关闭。"
+  "dns_via_exit_disabled_for_smart_route": "Smart Route 分流负责客户端 DNS；经出口的 DNS 已关闭。",
+  "support_read_only_badge": "只读访问",
+  "support_read_only_banner": "support 角色对面板只有只读访问权限。更改和破坏性操作已禁用。",
+  "support_read_only_action": "该操作对只读 support 角色已禁用。",
+  "support_read_only_toast": "support 角色为只读：不允许更改。",
+  "support_read_only_self_service": "support 角色无法创建或删除个人连接。"
 }

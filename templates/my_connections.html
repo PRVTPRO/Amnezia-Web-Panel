@@ -1,4 +1,6 @@
 {% extends "base.html" %}
+{% from "_read_only.html" import ro_attrs, ro_class, ro_hidden with context %}
+{% from "_ui_icons.html" import ui_icon %}
 
 {% block title_extra %} — {{ _('my_connections_title') }}{% endblock %}
 {% block page_class %}page page--my-connections{% endblock %}
@@ -13,11 +15,18 @@
 
         <div id="selfServiceControls" class="page-header__actions hidden">
             <span id="connectionsCounter" class="badge badge-info" style="font-size:0.85rem;"></span>
-            <button class="btn btn-primary" onclick="openCreateConnectionModal()">
+            <button class="btn btn-primary{% if not can_self_service_write %} is-read-only{% endif %}" onclick="openCreateConnectionModal()"{% if not can_self_service_write %} data-self-service-action="create" aria-describedby="supportReadOnlySelfServiceNote"{% endif %}{{ ro_attrs('self') }}>
                 <span>＋</span> {{ _('create_connection') }}
             </button>
         </div>
     </div>
+
+    {% if not can_self_service_write %}
+    <div class="read-only-note" id="supportReadOnlySelfServiceNote" role="status">
+        <span aria-hidden="true">{{ ui_icon('shield', 16) }}</span>
+        <span>{{ _('support_read_only_self_service') }}</span>
+    </div>
+    {% endif %}
 
     <div id="selfServiceDisabledMsg" class="hidden" style="margin-bottom:var(--space-lg);">
         <div class="card" style="padding:var(--space-lg); text-align:center; color:var(--text-muted);">
@@ -57,7 +66,8 @@
             <button class="modal-close" onclick="closeModal('createConnectionModal')">×</button>
         </div>
 
-        <form id="createConnectionForm" onsubmit="return submitCreateConnection(event)">
+        <form id="createConnectionForm" onsubmit="return submitCreateConnection(event)"
+            data-self-service-action="form" {{ ro_attrs('self') }}>
             <div class="form-group">
                 <label class="form-label">{{ _('server_label') }}</label>
                 <select class="form-select" id="createConnServer" onchange="updateCreateConnProtocols()">
@@ -82,7 +92,8 @@
 
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" onclick="closeModal('createConnectionModal')">{{ _('cancel') }}</button>
-                <button type="submit" class="btn btn-primary" id="createConnBtn">
+                <button type="submit" class="btn btn-primary{% if not can_self_service_write %} is-read-only{% endif %}"
+                    id="createConnBtn" {{ ro_attrs('self') }}>
                     <span id="createConnBtnText">{{ _('create') }}</span>
                     <div class="spinner hidden" id="createConnSpinner"></div>
                 </button>
@@ -231,7 +242,7 @@
                     title="${_('show_config')}">
                     📄
                 </button>
-                ${c.created_by === 'self_service'
+                ${c.created_by === 'self_service' && canSelfServiceWrite()
                     ? `<button class="btn btn-danger btn-sm btn-icon"
                         onclick="deleteConnection('${escapeJs(c.id)}', '${escapeJs(c.name || 'Connection')}')"
                         title="${_('delete_connection')}">${ICON_TRASH}</button>`
@@ -248,7 +259,8 @@
             const controls = document.getElementById('selfServiceControls');
             const disabledMsg = document.getElementById('selfServiceDisabledMsg');
 
-            if (data.enabled && data.servers && data.servers.length > 0) {
+            const writable = canSelfServiceWrite();
+            if (writable && data.enabled && data.servers && data.servers.length > 0) {
                 controls.classList.remove('hidden');
                 controls.style.display = 'flex';
                 disabledMsg.classList.add('hidden');
@@ -257,10 +269,11 @@
             } else {
                 controls.classList.add('hidden');
                 controls.style.display = 'none';
-                if (!data.enabled) {
+                if (!data.enabled && writable) {
                     disabledMsg.classList.remove('hidden');
                 }
             }
+            applyPanelCapabilities(document);
         } catch (err) {
             const controls = document.getElementById('selfServiceControls');
             controls.classList.add('hidden');
@@ -306,6 +319,10 @@
     }
 
     function openCreateConnectionModal() {
+        if (!canSelfServiceWrite()) {
+            showToast(_('support_read_only_self_service'), 'warning');
+            return;
+        }
         document.getElementById('createConnName').value = '';
         document.getElementById('createConnectionError').textContent = '';
         populateCreateConnServers();
@@ -315,6 +332,10 @@
 
     async function submitCreateConnection(e) {
         e.preventDefault();
+        if (!canSelfServiceWrite()) {
+            showToast(_('support_read_only_self_service'), 'warning');
+            return false;
+        }
         const errEl = document.getElementById('createConnectionError');
         errEl.textContent = '';
 
@@ -371,6 +392,10 @@
     }
 
     async function deleteConnection(connectionId, name) {
+        if (!canSelfServiceWrite()) {
+            showToast(_('support_read_only_self_service'), 'warning');
+            return;
+        }
         if (!confirm(_('delete_connection_confirm'))) return;
 
         try {

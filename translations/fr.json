@@ -1957,5 +1957,10 @@
   "peer_queue_error_uncertain": "Résultat inconnu — l'opération a peut-être été appliquée. Réessayez plus tard.",
   "peer_queue_state_uncertain": "Incertain",
   "owner_change_cancelled": "Connexion renommée ; le propriétaire n'a pas été modifié.",
-  "dns_via_exit_disabled_for_smart_route": "Le split Smart Route gère le DNS des clients ; le DNS via la sortie a été désactivé."
+  "dns_via_exit_disabled_for_smart_route": "Le split Smart Route gère le DNS des clients ; le DNS via la sortie a été désactivé.",
+  "support_read_only_badge": "Accès en lecture seule",
+  "support_read_only_banner": "Le rôle support dispose d’un accès en lecture seule au panneau. Les modifications et actions destructrices sont désactivées.",
+  "support_read_only_action": "Cette action est désactivée pour le rôle support en lecture seule.",
+  "support_read_only_toast": "Le rôle support est en lecture seule : les modifications ne sont pas autorisées.",
+  "support_read_only_self_service": "Le rôle support ne peut pas créer ni supprimer de connexions personnelles."
 }

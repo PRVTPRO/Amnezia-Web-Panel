@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_read_only.html" import ro_attrs, ro_class with context %}
 
 {% block title_extra %} — {{ _('nav_settings') }}{% endblock %}
 {% block page_class %}page page--settings{% endblock %}
@@ -612,7 +613,7 @@
             <h3 class="card-title" style="margin-bottom: var(--space-lg);"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="margin-right: 6px; vertical-align: -2px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>{{ _('backup_title') }}</h3>
             <div style="display: flex; flex-direction: column; gap: var(--space-md);">
                 <div style="display: flex; gap: var(--space-sm);">
-                    <button type="button" id="downloadFullBackup" onclick="downloadFullBackup()" class="btn btn-secondary" {% if current_user.role != 'admin' %}disabled{% endif %}
+                    <button type="button" id="downloadFullBackup" onclick="downloadFullBackup()" class="{{ ro_class('btn btn-secondary') }}" {{ ro_attrs() }}
                         style="flex:1; text-decoration:none; display:flex; align-items:center; justify-content:center; gap:var(--space-sm);">
                         <span>⬇️</span> {{ _('download_backup') }}
                     </button>
@@ -625,9 +626,9 @@
                     <div style="display: flex; flex-direction: column; gap: var(--space-sm);">
                         <input type="file" id="backupFile" accept=".json" style="display: none;"
                             onchange="handleRestore(event)">
-                        <button type="button" class="btn btn-secondary"
+                        <button type="button" class="{{ ro_class('btn btn-secondary') }}"
                             onclick="document.getElementById('backupFile').click()" id="restoreBtn"
-                            style="gap:var(--space-sm);">
+                            style="gap:var(--space-sm);" {{ ro_attrs() }}>
                             <span>⬆️</span> {{ _('restore_backup') }}
                         </button>
                     </div>
@@ -1016,7 +1017,7 @@
 </div>
 
 <div style="margin-top: var(--space-xl); text-align: right;" class="btn-full-mobile">
-    <button class="btn btn-primary btn-lg" onclick="saveSettings()" id="saveBtn">
+    <button class="{{ ro_class('btn btn-primary btn-lg') }}" onclick="saveSettings()" id="saveBtn" {{ ro_attrs() }}>
         <span>{{ _('save_changes') }}</span>
         <div class="spinner hidden" id="saveSpinner"></div>
     </button>
@@ -1202,6 +1203,7 @@
     }
 
     async function connectWarp() {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const btn = document.getElementById('warpConnectBtn');
         const spinner = document.getElementById('warpConnectSpinner');
         const text = document.getElementById('warpConnectBtnText');
@@ -1222,6 +1224,7 @@
     }
 
     async function disconnectWarp() {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const btn = document.getElementById('warpDisconnectBtn');
         const spinner = document.getElementById('warpDisconnectSpinner');
         const text = document.getElementById('warpDisconnectBtnText');
@@ -1244,6 +1247,7 @@
     }
 
     async function enableTunnel(provider) {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const btn = document.getElementById(`${provider}TunnelBtn`);
         const spinner = document.getElementById(`${provider}TunnelSpinner`);
         const text = document.getElementById(`${provider}TunnelBtnText`);
@@ -1275,6 +1279,7 @@
     }
 
     async function stopTunnel(provider) {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const btn = document.getElementById(`${provider}StopBtn`);
         const spinner = document.getElementById(`${provider}StopSpinner`);
         const text = document.getElementById(`${provider}StopBtnText`);
@@ -1297,6 +1302,7 @@
     }
 
     async function deleteTunnel(provider) {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         if (!confirm(_('tunnel_delete_confirm'))) return;
         const btn = document.getElementById(`${provider}DeleteBtn`);
         const spinner = document.getElementById(`${provider}DeleteSpinner`);
@@ -1320,6 +1326,7 @@
     }
 
     async function syncRemnawaveNow() {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const btn = document.getElementById('syncNowBtn');
         const text = document.getElementById('syncNowBtnText');
         const spinner = document.getElementById('syncNowSpinner');
@@ -1347,6 +1354,7 @@
     }
 
     async function deleteSyncRemnawave() {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         if (!confirm(_('delete_sync_confirm'))) return;
 
         const btn = document.getElementById('syncDelBtn');
@@ -1381,6 +1389,7 @@
     }
 
     async function saveSettings() {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const btn = document.getElementById('saveBtn');
         const spinner = document.getElementById('saveSpinner');
         btn.disabled = true;
@@ -1491,6 +1500,7 @@
     }
 
     async function applyDuckDNS() {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const btn = document.getElementById('duckdnsApplyBtn');
         const spinner = document.getElementById('duckdnsApplySpinner');
         const status = document.getElementById('duckdnsStatus');
@@ -1531,6 +1541,7 @@
     }
 
     async function sendTestMail() {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const btn = document.getElementById('mailTestBtn');
         const spinner = document.getElementById('mailTestSpinner');
         const recipient = document.getElementById('mail_test_recipient').value.trim();
@@ -1554,6 +1565,7 @@
     }
 
     async function toggleBot() {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const btn = document.getElementById('toggleBotBtn');
         const text = document.getElementById('toggleBotBtnText');
         const spinner = document.getElementById('toggleBotSpinner');
@@ -1581,6 +1593,7 @@
     }
 
     async function downloadFullBackup() {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const button = document.getElementById('downloadFullBackup');
         if (button.disabled) return;
         button.disabled = true;
@@ -1606,6 +1619,7 @@
     }
 
     async function handleRestore(e) {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const file = e.target.files[0];
         if (!file) return;
 
@@ -1724,7 +1738,7 @@
                         ${t.owner ? `<span>${_('api_tokens_owner')}: ${escapeHTML(t.owner)}</span>` : ''}
                     </div>
                 </div>
-                <button class="btn btn-danger btn-sm" onclick="revokeToken('${t.id}', '${escapeHTML(t.name)}')">
+                <button class="btn btn-danger btn-sm" data-write-action="1" data-write-hide="1" onclick="revokeToken('${t.id}', '${escapeHTML(t.name)}')">
                     ${_('api_tokens_revoke')}
                 </button>
             </div>
@@ -1745,6 +1759,7 @@
     }
 
     async function submitCreateToken() {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const name = document.getElementById('createTokenName').value.trim();
         const errEl = document.getElementById('createTokenError');
         if (!name) {
@@ -1776,6 +1791,7 @@
     }
 
     async function revokeToken(id, name) {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         if (!confirm(_('api_tokens_revoke_confirm').replace('{}', name))) return;
         try {
             await apiCall(`/api/settings/tokens/${id}`, 'DELETE');
@@ -1860,6 +1876,7 @@
     }
 
     async function saveSplitTunnel(fromToggle) {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         const enabledBox = document.getElementById('split_enabled');
         const textarea = document.getElementById('split_networks');
         const spinner = document.getElementById('splitSaveSpinner');
@@ -1894,6 +1911,7 @@
     }
 
     async function fetchSplitPublic() {
+        if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
         if (document.getElementById('split_networks').value.trim() && !confirm(_('split_replace_confirm'))) return;
         const btn = document.getElementById('splitFetchBtn');
         const spinner = document.getElementById('splitFetchSpinner');
@@ -2084,6 +2102,7 @@ async function checkCheburcheckToken() {
 }
 
 async function saveCheburcheckSettings() {
+    if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
     const st = document.getElementById('cb_status');
     const payload = collectCheburcheckSettings();
     try {
@@ -2208,6 +2227,7 @@ async function cbPollCheckProgress(total) {
 // Fire the batch run in the background (each probe takes up to ~90s) and then
 // poll the flags endpoint until it reports the run finished.
 async function runAllCheburcheck() {
+    if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
     const st = document.getElementById('cb_status');
     const text = (key, fallback) => (window._(key) || fallback);
     if (st) st.textContent = '';
@@ -2287,6 +2307,7 @@ function renderSubscriptionStatus(res) {
 }
 
 async function saveSubscription() {
+    if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
     const btn = document.getElementById('subSaveBtn');
     btn.disabled = true;
     try {
@@ -2307,6 +2328,7 @@ async function saveSubscription() {
 }
 
 async function pushSubscriptions() {
+    if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
     const btn = document.getElementById('subPushBtn');
     btn.disabled = true;
     try {

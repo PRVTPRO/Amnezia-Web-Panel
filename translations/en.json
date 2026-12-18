@@ -1957,5 +1957,10 @@
   "peer_queue_error_uncertain": "Outcome unknown — the operation may have been applied. Try again later.",
   "peer_queue_state_uncertain": "Uncertain",
   "owner_change_cancelled": "Connection renamed; the owner was not changed.",
-  "dns_via_exit_disabled_for_smart_route": "Smart Route split owns the client DNS; DNS via the exit was turned off."
+  "dns_via_exit_disabled_for_smart_route": "Smart Route split owns the client DNS; DNS via the exit was turned off.",
+  "support_read_only_badge": "Read-only access",
+  "support_read_only_banner": "The support role has read-only access to the panel. Changes and destructive actions are disabled.",
+  "support_read_only_action": "This action is disabled for the read-only support role.",
+  "support_read_only_toast": "The support role is read-only: changes are not allowed.",
+  "support_read_only_self_service": "The support role cannot create or delete personal connections."
 }

@@ -1,0 +1,32 @@
+{#- Общий helper UI-гейтинга роли support (ТЗ §5).
+
+    Серверный boolean can_write = admin, can_self_service_write = не support/none
+    приходят из tpl(). Макросы добавляют только атрибуты и классы, без
+    inline-стилей и без новых иконок; причину для screen reader даёт
+    aria-describedby на видимый баннер/пояснение. При прямом рендере шаблона
+    без tpl() значения выводятся из current_user. -#}
+{% macro _ro_allowed(write='admin') -%}
+{%- set _actor = current_user if current_user is defined and current_user else none -%}
+{%- set _role = _actor.role if _actor else '' -%}
+{%- if write == 'self' -%}
+{{- (can_self_service_write if can_self_service_write is defined else (_role not in ['support', 'none'] and _actor is not none)) | string -}}
+{%- else -%}
+{{- (can_write if can_write is defined else (_role == 'admin')) | string -}}
+{%- endif -%}
+{%- endmacro %}
+
+{% macro ro_attrs(write='admin') -%}
+{%- if _ro_allowed(write) != 'True' -%} disabled aria-disabled="true" aria-describedby="{{ 'supportReadOnlySelfServiceNote' if write == 'self' else 'supportReadOnlyBanner' }}" data-read-only-control="1" title="{{ _('support_read_only_self_service') if write == 'self' else _('support_read_only_action') }}"{%- endif -%}
+{%- endmacro %}
+
+{% macro ro_class(base='', write='admin') -%}
+{{- base }}{% if _ro_allowed(write) != 'True' %} is-read-only{% endif -%}
+{%- endmacro %}
+
+{% macro ro_hidden(write='admin') -%}
+{%- if _ro_allowed(write) != 'True' %} hidden{% endif -%}
+{%- endmacro %}
+
+{% macro ro_title(write='admin') -%}
+{%- if _ro_allowed(write) != 'True' %}{{ _('support_read_only_self_service') if write == 'self' else _('support_read_only_action') }}{% endif -%}
+{%- endmacro %}

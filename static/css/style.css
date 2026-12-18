@@ -3920,3 +3920,68 @@ body,
 
 /* Кнопки Старт/Стоп скрываются атрибутом hidden, а .btn задаёт display. */
 .tp-grid-card__actions [hidden] { display: none !important; }
+
+/* ===== Support read-only UI (ТЗ §5) ===== */
+.is-read-only[hidden] {
+    display: none !important;
+}
+
+.read-only-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-sm);
+    max-width: 1440px;
+    margin: var(--space-sm) auto 0;
+    padding: 10px 16px;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    font-size: var(--text-sm);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.read-only-banner__icon {
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+    color: var(--accent);
+}
+
+.read-only-badge {
+    flex: 0 0 auto;
+    font-weight: 700;
+    color: var(--accent);
+}
+
+.read-only-banner__text {
+    flex: 1 1 220px;
+    min-width: 0;
+    color: var(--text-secondary);
+}
+
+.is-read-only,
+button.is-read-only,
+input.is-read-only,
+select.is-read-only,
+textarea.is-read-only {
+    cursor: not-allowed;
+}
+
+.read-only-note {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-sm);
+    margin-bottom: var(--space-lg);
+    padding: 10px 14px;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+    font-size: var(--text-sm);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}

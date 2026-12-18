@@ -1957,5 +1957,10 @@
   "peer_queue_error_uncertain": "نتیجه مشخص نیست — ممکن است عملیات اعمال شده باشد. بعداً دوباره تلاش کنید.",
   "peer_queue_state_uncertain": "نامشخص",
   "owner_change_cancelled": "اتصال تغییر نام داد؛ مالک تغییر نکرد.",
-  "dns_via_exit_disabled_for_smart_route": "مسیریابی Smart Route مالک DNS کلاینت است؛ DNS از طریق خروجی خاموش شد."
+  "dns_via_exit_disabled_for_smart_route": "مسیریابی Smart Route مالک DNS کلاینت است؛ DNS از طریق خروجی خاموش شد.",
+  "support_read_only_badge": "دسترسی فقط خواندنی",
+  "support_read_only_banner": "نقش پشتیبانی فقط دسترسی خواندنی به پنل دارد. تغییرات و اقدامات مخرب غیرفعال هستند.",
+  "support_read_only_action": "این اقدام برای نقش پشتیبانی فقط خواندنی غیرفعال است.",
+  "support_read_only_toast": "نقش پشتیبانی فقط خواندنی است: تغییرات مجاز نیستند.",
+  "support_read_only_self_service": "نقش پشتیبانی نمی‌تواند اتصال‌های شخصی ایجاد یا حذف کند."
 }

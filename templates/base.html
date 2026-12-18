@@ -1,3 +1,4 @@
+{% from "_ui_icons.html" import ui_icon %}
 <!DOCTYPE html>
 <html lang="{{ lang }}" {% if lang=='fa' %}dir="rtl" {% endif %}>
 
@@ -141,6 +142,14 @@
             {% endif %}
         </header>
 
+        {% if current_user and current_user.role == 'support' %}
+        <div class="read-only-banner" id="supportReadOnlyBanner" role="status" aria-live="polite">
+            <span class="read-only-banner__icon" aria-hidden="true">{{ ui_icon('shield', 18) }}</span>
+            <span class="read-only-badge">{{ _('support_read_only_badge') }}</span>
+            <span class="read-only-banner__text">{{ _('support_read_only_banner') }}</span>
+        </div>
+        {% endif %}
+
         <div class="lifecycle-fence" id="lifecycleFence" hidden role="alert">
             <span class="lifecycle-fence__icon" aria-hidden="true">⛔</span>
             <div class="lifecycle-fence__body">
@@ -221,6 +230,11 @@
     <script>
         window.I18N = {{ translations_json | safe }};
         window._ = function (key) { return window.I18N[key] || key; };
+        {% set _cap_actor = current_user if current_user is defined and current_user else none %}
+        {% set _cap_role = _cap_actor.role if _cap_actor else '' %}
+        {% set _cap_can_write = can_write if can_write is defined else (_cap_role == 'admin') %}
+        {% set _cap_can_self = can_self_service_write if can_self_service_write is defined else (_cap_role not in ['support', 'none'] and _cap_actor is not none) %}
+        window.PANEL_CAPABILITIES = {{ {'can_write': _cap_can_write, 'role': _cap_role, 'can_self_service_write': _cap_can_self} | tojson }};
 
         /* Shared stroke icons for JS-rendered buttons (matches logout SVG style) */
         window.ICON_PENCIL = '<svg class="btn-icon-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
@@ -374,8 +388,69 @@
             }
         });
 
+        /* ===== Support read-only capabilities (ТЗ §5) ===== */
+        const PANEL_SUPPORT_READ_POST_RE = /^\/api\/servers\/[^/]+\/(?:stats|exit\/peers|nginx\/site|connections\/config|awg\/settings|exit-link\/(?:status|check-egress))$|^\/api\/awg\/i1\/preview$|^\/api\/settings\/cheburcheck\/token_check$/;
+        const PANEL_SELF_SERVICE_READ_POST_RE = /^\/api\/my\/connections\/[^/]+\/config$/;
+
+        function canAdminWrite() {
+            return !!(window.PANEL_CAPABILITIES && window.PANEL_CAPABILITIES.can_write === true);
+        }
+
+        function canSelfServiceWrite() {
+            return !!(window.PANEL_CAPABILITIES && window.PANEL_CAPABILITIES.can_self_service_write === true);
+        }
+
+        function panelApiPath(url) {
+            const raw = String(url || '');
+            try {
+                return new URL(raw, (window.location && window.location.href) || 'http://localhost').pathname;
+            } catch (e) {
+                return raw.split('?')[0].split('#')[0];
+            }
+        }
+
+        function panelMutationAllowed(method, url) {
+            const verb = String(method || 'GET').toUpperCase();
+            if (verb === 'GET' || verb === 'HEAD' || verb === 'OPTIONS') return true;
+            const path = panelApiPath(url);
+            if (!path.startsWith('/api/')) return true;
+            if (path.startsWith('/api/auth/') || path.startsWith('/api/share/')) return true;
+            const caps = window.PANEL_CAPABILITIES || {};
+            if (path.startsWith('/api/my/')) {
+                if (PANEL_SELF_SERVICE_READ_POST_RE.test(path)) return true;
+                return canSelfServiceWrite();
+            }
+            if (caps.role === 'support') return PANEL_SUPPORT_READ_POST_RE.test(path);
+            return true;
+        }
+
+        function panelRejectReadOnly(isSelfService) {
+            const msg = isSelfService ? _('support_read_only_self_service') : _('support_read_only_toast');
+            if (typeof showToast === 'function') showToast(msg, 'warning');
+            const err = new Error(msg);
+            err.status = 403;
+            err.code = 'read_only_role';
+            err.readOnlyBlocked = true;
+            return err;
+        }
+
+        function panelBlockMutation(method, url) {
+            if (panelMutationAllowed(method, url)) return null;
+            return panelRejectReadOnly(panelApiPath(url).startsWith('/api/my/'));
+        }
+
+        function panelBlockAdminWrite() {
+            if (canAdminWrite()) return false;
+            if (typeof showToast === 'function') showToast(_('support_read_only_toast'), 'warning');
+            return true;
+        }
+
         /* ===== API Helper ===== */
         async function apiCall(url, method = 'GET', body = null) {
+            const verb = String(method || 'GET').toUpperCase();
+            if (typeof panelMutationAllowed === 'function' && !panelMutationAllowed(verb, url)) {
+                throw panelRejectReadOnly(panelApiPath(url).startsWith('/api/my/'));
+            }
             const opts = {
                 method,
                 headers: { 'Content-Type': 'application/json' },
@@ -409,6 +484,16 @@
                 const err = new Error(data.error || data.detail || `HTTP ${res.status}`);
                 err.status = res.status;
                 err.payload = data;  // keep extra fields (e.g. import log)
+                if (data && data.code === 'read_only_role') {
+                    err.code = 'read_only_role';
+                    const isSelf = typeof panelApiPath === 'function'
+                        ? panelApiPath(url).startsWith('/api/my/')
+                        : String(url || '').startsWith('/api/my/');
+                    const msg = typeof _ === 'function'
+                        ? (isSelf ? _('support_read_only_self_service') : _('support_read_only_toast'))
+                        : 'Read-only role';
+                    if (typeof showToast === 'function') showToast(msg, 'warning');
+                }
                 // A busy peer worker tells us when to retry; keep it in ms so
                 // callers (the action queue) can sleep without reparsing.
                 const retryAfter = res.headers.get('Retry-After');
@@ -419,6 +504,207 @@
                 throw err;
             }
             return data;
+        }
+
+        /* ===== Unified read-only gating for dynamic controls ===== */
+        const PANEL_READ_HANDLERS = new Set([
+            'closeModal', 'openModal', 'toggleTheme', 'closeIpSettings', 'closeAwgPluginModal', 'closeCopyInstance',
+            'closeServerLoad', 'copyToClipboard', 'copyElementText', 'copyProxyKey',
+            'copyNewToken', 'copyShareLink', 'copySubscriptionUrl', 'downloadFile',
+            'switchConfigTab', 'setQrFormat', 'changePage', 'handleSearch',
+            'switchAuthTab', 'switchEditAuthTab', 'togglePanelAccessFields',
+            'toggleSubscriptionFields', 'toggleQuietFields', 'toggleCheburcheckBody',
+            'updateProtocolsForSync', 'updateCreateConnProtocols',
+            'toggleNewUserPasswordReq', 'toggleUCMode', 'checkForUpdates',
+            'checkCheburcheckToken', 'openServerLoad', 'refreshServerLoad',
+            'openServerManagement', 'openIpSettings', 'openCheburcheckModal',
+            'openAwgPluginModal', 'openAwgSettings', 'openSmartRouteReadme',
+            'openSSHTrustModal', 'inspectSSHTrust', 'inspectOnboardingTrust',
+            'loadConnections', 'loadCopyPreview', 'showConnectionConfig',
+            'showUserConnectionConfig', 'showMyConfig', 'showEntityList',
+            'showNginxSite', 'showExitPeers',
+            'onConnectionSortChange', 'applyEntitySearch', 'toggleServerStats',
+            'onAwgI1ProfileChange', 'onAwgI1DomainChange', 'onAwgSetI1Input',
+            'previewAwgI1', 'updateAwgMtuSafeHint', 'updateAwgIpv6Dirty',
+            'updateConfigNamePreview', 'updateNginxDnsHint',
+            'onWarpImportSourceChange', 'startUserConnsLive', 'loadSplitFile',
+            'checkExitEgress', 'closeSmartRouteAck', 'clearDateTimeFields',
+            'openRknScansModal', 'openExitLinkModal', 'reload',
+        ]);
+        const PANEL_WRITE_HANDLERS = new Set([
+            'openSmartRouteModal', 'openProxyKeyModal', 'showServerConfig',
+            'showProtocolBackups',
+            'loadProtocolBackups', 'wgeasyDoImport', 'wgeasyPreview',
+            'doAddUserConnection', 'openShareModal', 'openMailModal',
+            'openBulkMailModal', 'handleRestore', 'downloadFullBackup',
+            'fetchSplitPublic', 'sendTestMail', 'submitCreateToken',
+            'confirmOnboardingTrust', 'acceptChangedKey', 'testConnection',
+            'addServer', 'saveEditUser', 'deleteUser', 'resetUserTraffic',
+            'checkProxyPort', 'onSmartRouteToggleChange', 'onWarpInstanceToggle',
+            'setInstanceIpv6', 'cancelProxyRecreate', 'updateShareSetup',
+        ]);
+        const PANEL_HIDE_HANDLER_RE = /^(?:add|create|delete|remove|install|uninstall|revoke|clear|unlink|import|upload|reboot|regenerate|reset|generate|move|start|stop|accept|sync)(?:[A-Z]|$)|^openCreateConnectionModal$|^openMarketplaceModal$|^openInstallModal$|^openEditServer$|^openCreateTokenModal$|^openAddConnectionModal$|^openWarpImportModal$/;
+        const PANEL_WRITE_HANDLER_RE = /^(?:add|apply|clear|confirm|connect|create|delete|disable|disconnect|edit|enable|generate|import|install|link|move|open(?:Add|Config|Copy|Host|Install|Marketplace|Proxy|Public|Rename|Selfsteal|Vless|Warp|WgEasy|Xray|ExitLink)|push|reboot|regenerate|remove|rename|repair|reset|resolve|restore|revoke|run|save|set|start|stop|submit|sync|toggle|uninstall|unlink|update|upload|warp|accept|downloadFullBackup|handleRestore|fetchSplitPublic)(?:[A-Z]|$)/;
+        const PANEL_IGNORED_JS_CALLS = new Set([
+            'event', 'stopPropagation', 'preventDefault', 'getElementById', 'click',
+            'forEach', 'setAttribute', 'removeAttribute', 'querySelector',
+            'querySelectorAll', 'reload',
+        ]);
+        const PANEL_JS_WRITE_IDS = new Set([
+            'tpEnabled', 'tpDefaultMode', 'tpIncludeWireguard', 'tpMarksTtl',
+            'tpClearOnDisable', 'tpPollSeconds', 'tpSettingsSave', 'tpReapply',
+            'tpMarksClear', 'tpUninstall',
+        ]);
+        const PANEL_SELF_SERVICE_HANDLERS = new Set([
+            'openCreateConnectionModal', 'deleteConnection', 'submitCreateConnection',
+        ]);
+
+        function panelOnclickNames(el) {
+            const onclick = (el && el.getAttribute && el.getAttribute('onclick')) || '';
+            const names = [];
+            const re = /([A-Za-z_$][\w$]*)\s*\(/g;
+            let match;
+            while ((match = re.exec(onclick)) !== null) {
+                if (!PANEL_IGNORED_JS_CALLS.has(match[1])) names.push(match[1]);
+            }
+            return names;
+        }
+
+        function panelIsSelfServiceElement(el) {
+            if (!el) return false;
+            if (el.hasAttribute && el.hasAttribute('data-self-service-action')) return true;
+            const names = panelOnclickNames(el);
+            if (names.some(n => PANEL_SELF_SERVICE_HANDLERS.has(n))) return true;
+            if (el.id === 'createConnectionForm') return true;
+            if (el.closest && el.closest('#createConnectionModal')) return true;
+            return false;
+        }
+
+        function panelIsWriteElement(el) {
+            if (!el || !el.tagName) return false;
+            const tag = el.tagName.toLowerCase();
+            if (el.hasAttribute('data-write-action')) return true;
+            if (el.hasAttribute('data-backup-action') || el.hasAttribute('data-server-management-action')) return true;
+            const action = el.getAttribute('data-action') || '';
+            if (action === 'add-connection' || action === 'edit-user' || action === 'delete-user') return true;
+            if (el.id && PANEL_JS_WRITE_IDS.has(el.id)) return true;
+            if (el.hasAttribute('data-tp-proto')) return true;
+            if (tag === 'form') return true;
+            if (tag === 'button') {
+                const onclick = el.getAttribute('onclick') || '';
+                if (onclick.includes('TorrentPlugin.open')) return false;
+                const names = panelOnclickNames(el);
+                if (names.length && names.every(n => PANEL_READ_HANDLERS.has(n))) return false;
+                if (names.some(n => PANEL_WRITE_HANDLERS.has(n))) return true;
+                if (names.some(n => PANEL_WRITE_HANDLER_RE.test(n))) return true;
+                if (el.getAttribute('data-write-action') !== null) return true;
+                if ((el.getAttribute('type') || '').toLowerCase() === 'submit') return true;
+                if (el.id === 'restoreBtn' || el.id === 'downloadFullBackup' ||
+                    el.id === 'createBackupBtn' || el.id === 'uploadBackupBtn') return true;
+                return false;
+            }
+            return false;
+        }
+
+        function panelShouldHide(el) {
+            if (!el) return false;
+            if (el.getAttribute('data-write-hide') === '1') return true;
+            const names = panelOnclickNames(el);
+            if (names.some(n => PANEL_HIDE_HANDLER_RE.test(n))) return true;
+            const action = el.getAttribute('data-action') || '';
+            if (action === 'add-connection' || action === 'edit-user' || action === 'delete-user') return true;
+            return false;
+        }
+
+        function panelGateControl(el, selfService, hide) {
+            const reason = selfService ? _('support_read_only_self_service') : _('support_read_only_action');
+            const describedBy = selfService ? 'supportReadOnlySelfServiceNote' : 'supportReadOnlyBanner';
+            el.classList.add('is-read-only');
+            el.setAttribute('aria-disabled', 'true');
+            el.setAttribute('title', reason);
+            el.setAttribute('aria-describedby', describedBy);
+            el.setAttribute('data-read-only-control', '1');
+            if (hide) {
+                el.hidden = true;
+                el.classList.add('hidden');
+            }
+            if (el.tagName && ['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName)) {
+                el.disabled = true;
+            }
+        }
+
+        function panelGateForm(form, selfService) {
+            const reason = selfService ? _('support_read_only_self_service') : _('support_read_only_action');
+            const describedBy = selfService ? 'supportReadOnlySelfServiceNote' : 'supportReadOnlyBanner';
+            form.classList.add('is-read-only');
+            form.setAttribute('aria-disabled', 'true');
+            form.setAttribute('title', reason);
+            form.setAttribute('aria-describedby', describedBy);
+            form.setAttribute('data-read-only-form', '1');
+            form.querySelectorAll('input, select, textarea, button').forEach(control => {
+                if (control.tagName === 'INPUT' && (control.getAttribute('type') || '').toLowerCase() === 'hidden') return;
+                if (control.tagName === 'BUTTON') {
+                    const type = (control.getAttribute('type') || '').toLowerCase();
+                    if (type !== 'submit' && !panelIsWriteElement(control)) return;
+                }
+                panelGateControl(control, selfService, false);
+            });
+        }
+
+        function applyPanelCapabilities(root) {
+            root = root || document;
+            const needPrivileged = !canAdminWrite();
+            const needSelf = !canSelfServiceWrite();
+            if (!needPrivileged && !needSelf) return root;
+            if (typeof root.querySelectorAll !== 'function') return root;
+            const selector = 'form, button, input, select, textarea, [data-write-action], ' +
+                '[data-self-service-action], [data-action], [data-backup-action], ' +
+                '[data-server-management-action], [data-tp-proto], #tpEnabled, #tpDefaultMode, ' +
+                '#tpIncludeWireguard, #tpMarksTtl, #tpClearOnDisable, #tpPollSeconds, ' +
+                '#tpSettingsSave, #tpReapply, #tpMarksClear, #tpUninstall';
+            const all = [];
+            if (typeof root.matches === 'function' && root.matches(selector)) all.push(root);
+            all.push.apply(all, root.querySelectorAll(selector));
+            const seen = new Set();
+            all.forEach(el => {
+                if (seen.has(el)) return;
+                seen.add(el);
+                if (el.tagName === 'FORM') {
+                    const self = panelIsSelfServiceElement(el);
+                    if (self ? !needSelf : !needPrivileged) return;
+                    panelGateForm(el, self);
+                    return;
+                }
+                const self = panelIsSelfServiceElement(el);
+                if (self ? !needSelf : !needPrivileged) return;
+                if (!panelIsWriteElement(el)) return;
+                panelGateControl(el, self, panelShouldHide(el));
+            });
+            return root;
+        }
+
+        window.applyPanelCapabilities = applyPanelCapabilities;
+        window.canAdminWrite = canAdminWrite;
+        window.canSelfServiceWrite = canSelfServiceWrite;
+        window.panelMutationAllowed = panelMutationAllowed;
+
+        function panelInitCapabilities() {
+            applyPanelCapabilities(document);
+            if (!(!canAdminWrite() || !canSelfServiceWrite())) return;
+            if (typeof MutationObserver === 'undefined' || !document.body) return;
+            if (window.__panelCapabilitiesObserver) return;
+            const observer = new MutationObserver(mutations => {
+                if (mutations.some(m => m.type === 'childList' && m.addedNodes && m.addedNodes.length)) {
+                    applyPanelCapabilities(document);
+                }
+            });
+            observer.observe(document.body, { childList: true, subtree: true });
+            window.__panelCapabilitiesObserver = observer;
+        }
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', panelInitCapabilities);
+        } else {
+            panelInitCapabilities();
         }
 
         /* ===== Copy to clipboard ===== */
