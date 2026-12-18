@@ -83,13 +83,24 @@ class ApiBase(unittest.TestCase):
 
     def put_fresh_ok_status(self):
         now = int(time.time())
-        self.ssh.files['counts'] = json.dumps({
-            '10.8.1.17': 5, 'fd00:1234::11': 3})
+        counts = {'10.8.1.17': 5, 'fd00:1234::11': 3}
+        self.ssh.files['counts'] = json.dumps(counts)
         self.ssh.files['status'] = json.dumps({
             'version': 1, 'status': 'ok', 'error_code': None,
             'error_stage': None, 'attempted_at': now,
             'last_success_at': now, 'last_source': 'conntrack',
-            'families': ['ipv4', 'ipv6']})
+            'families': ['ipv4', 'ipv6'],
+            'counts_digest': awg_module.AWGManager._counts_digest(counts)})
+
+    def put_ok_status(self, counts, families=('ipv4', 'ipv6'), source='procfs'):
+        now = int(time.time())
+        self.ssh.files['counts'] = json.dumps(counts)
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': now,
+            'last_success_at': now, 'last_source': source,
+            'families': list(families),
+            'counts_digest': awg_module.AWGManager._counts_digest(counts)})
 
 
 class ConnectionsApiTests(ApiBase):
@@ -143,14 +154,8 @@ class ConnectionsApiTests(ApiBase):
                          'conntrack_missing')
 
     def test_ok_sums_ipv4_and_ipv6_once(self):
-        self.ssh.files['counts'] = json.dumps({
-            '10.8.1.17': 5, 'fd00:1234::11': 3})
-        now = int(time.time())
-        self.ssh.files['status'] = json.dumps({
-            'version': 1, 'status': 'ok', 'error_code': None,
-            'error_stage': None, 'attempted_at': now,
-            'last_success_at': now, 'last_source': 'conntrack',
-            'families': ['ipv4', 'ipv6']})
+        self.put_ok_status({'10.8.1.17': 5, 'fd00:1234::11': 3},
+                           source='conntrack')
         self.clients[0]['userData']['allowedIps'] = (
             '10.8.1.17/32, fd00:1234:0:0::11/128')
         with TestClient(panel.app) as client:
@@ -225,20 +230,17 @@ class ConnectionsApiTests(ApiBase):
         self.assertIn('status', self.ssh.files)
 
     def test_valid_empty_snapshot_does_not_trigger_live_count(self):
-        now = int(time.time())
-        self.ssh.files['counts'] = '{}'
-        self.ssh.files['status'] = json.dumps({
-            'version': 1, 'status': 'ok', 'error_code': None,
-            'error_stage': None, 'attempted_at': now,
-            'last_success_at': now, 'last_source': 'procfs',
-            'families': ['ipv4', 'ipv6']})
+        self.put_ok_status({})
         with TestClient(panel.app) as client:
             self.login(client)
             payload = self.get_connections(client).json()
         self.assertEqual(payload['conn_monitor']['status'], 'ok')
         self.assertEqual(self.ssh.producer_calls, [])
 
-    def test_ipv4_only_snapshot_on_dual_stack_is_partial(self):
+    def test_ipv4_only_snapshot_on_dual_stack_is_partial_and_retries(self):
+        # A status written by an older panel claims ok for one family only:
+        # the snapshot demotes it to partial and asks for a refresh instead of
+        # serving the stale-looking ok until it expires.
         self.put_fresh_ok_status()
         self.ssh.files['counts'] = json.dumps({'10.8.1.17': 5})
         self.ssh.files['status'] = json.dumps({
@@ -251,37 +253,52 @@ class ConnectionsApiTests(ApiBase):
         self.assertEqual(snap.status['error_code'], 'ipv6_unavailable')
         self.assertEqual(snap.status['error_stage'], 'V6')
         self.assertEqual(snap.data, {'10.8.1.17': 5})
-        self.assertFalse(snap.stale)
-        # Admin fresh snapshot: partial, connCount null, no live refresh.
+        self.assertTrue(snap.stale)
+        self.assertEqual(snap.reason, 'families_partial')
+        # Admin read refreshes once and records the measured families.
+        self.ssh.proc_out = fb.PROC_OK
+        self.ssh.show_out = fb.SHOW_V6
         with TestClient(panel.app) as client:
             self.login(client)
+            payload = self.get_connections(client).json()
+        self.assertEqual(payload['conn_monitor']['status'], 'ok')
+        self.assertEqual(payload['conn_monitor']['families'],
+                         ['ipv4', 'ipv6'])
+        self.assertEqual(payload['clients'][0]['userData']['connCount'], 897)
+        self.assertIn('proc', self.ssh.producer_calls)
+        # Support read-only gets the synthesized partial, never the old ok.
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': int(time.time()),
+            'last_success_at': int(time.time()), 'last_source': 'conntrack',
+            'families': ['ipv4']})
+        with TestClient(panel.app) as client:
+            self.login(client, 'support', 'support')
             payload = self.get_connections(client).json()
         self.assertEqual(payload['conn_monitor']['status'], 'partial')
         self.assertEqual(payload['conn_monitor']['error_code'],
                          'ipv6_unavailable')
         self.assertIsNone(payload['clients'][0]['userData']['connCount'])
-        self.assertEqual(self.ssh.producer_calls, [])
-        # Support read-only gets the same partial status.
-        with TestClient(panel.app) as client:
-            self.login(client, 'support', 'support')
-            payload = self.get_connections(client).json()
-        self.assertEqual(payload['conn_monitor']['status'], 'partial')
-        self.assertIsNone(payload['clients'][0]['userData']['connCount'])
 
-    def test_dual_procfs_ipv4_only_marks_partial_and_null_conn_count(self):
+    def test_dual_procfs_ipv4_only_is_ok_and_updates_flood_warnings(self):
         self.ssh.config = fb.CONFIG_DUAL
         self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_DUAL)
-        self.ssh.proc_out = fb.PROC_OK
+        self.ssh.proc_out = '    950 10.8.1.17\n'
         self.ssh.proc_rc = 0
         self.ssh.show_out = fb.SHOW_V6
         with TestClient(panel.app) as client:
             self.login(client)
             payload = self.get_connections(client).json()
-        self.assertEqual(payload['conn_monitor']['status'], 'partial')
-        self.assertEqual(payload['conn_monitor']['error_code'],
-                         'ipv6_unavailable')
-        self.assertIsNone(payload['clients'][0]['userData']['connCount'])
-        self.assertNotIn('warnings', self.ssh.files)
+        self.assertEqual(payload['conn_monitor']['status'], 'ok')
+        self.assertEqual(payload['conn_monitor']['families'],
+                         ['ipv4', 'ipv6'])
+        self.assertEqual(payload['clients'][0]['userData']['connCount'], 950)
+        # Flood warnings are updated again for a fully measured procfs pass.
+        events = payload['clients'][0]['userData']['connWarnings']
+        self.assertEqual([e['count'] for e in events], [950])
+        self.assertEqual(
+            json.loads(self.ssh.files['warnings']),
+            {'10.8.1.17': [{'ts': events[0]['ts'], 'count': 950}]})
 
     def test_background_collector_refreshes_fresh_snapshot_on_schedule(self):
         now = int(time.time())
@@ -452,6 +469,244 @@ class ConnectionsApiTests(ApiBase):
                 self.assertNotEqual(smonitor['status'], 'ok')
                 self.assertIsNone(scounts)
 
+    def test_counts_write_busy_keeps_previous_ok_hidden(self):
+        now = int(time.time())
+        old_counts = {'10.8.1.17': 1}
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        self.ssh.files['counts'] = json.dumps(old_counts)
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': now,
+            'last_success_at': now, 'last_source': 'procfs',
+            'families': ['ipv4'],
+            'counts_digest': awg_module.AWGManager._counts_digest(
+                old_counts)})
+        self.ssh.proc_out = fb.PROC_OK
+        self.ssh.show_out = fb.SHOW_LIVE
+        self.ssh.busy_mv['counts'] = 'ssh_busy'
+        # The scheduled background pass attempts a write of the fresh counts.
+        with mock.patch.object(awg_module.logger, 'info'):
+            changed = self.mgr.collect_conn_stats('awg3')
+        self.assertFalse(changed)
+        # The attempt is transient-busy and the counts write never landed.
+        self.assertEqual(json.loads(self.ssh.files['counts']),
+                         {'10.8.1.17': 1})
+        self.assertEqual(json.loads(self.ssh.files['status'])['status'],
+                         'ok')
+        # The stuck busy state must not let the previous ok look fresh.
+        monitor, counts, _ = self.mgr._conn_monitor_state_for_api(
+            'awg3', allow_refresh=False)
+        self.assertNotEqual(monitor['status'], 'ok')
+        self.assertEqual(monitor['error_code'], 'snapshot_write_failed')
+        self.assertIsNone(counts)
+
+    def test_warnings_write_busy_keeps_previous_ok_hidden(self):
+        now = int(time.time())
+        old_counts = {'10.8.1.17': 1}
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        self.ssh.files['counts'] = json.dumps(old_counts)
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': now,
+            'last_success_at': now, 'last_source': 'procfs',
+            'families': ['ipv4'],
+            'counts_digest': awg_module.AWGManager._counts_digest(
+                old_counts)})
+        self.ssh.proc_out = '    950 10.8.1.17\n'
+        self.ssh.show_out = fb.SHOW_LIVE
+        self.ssh.busy_mv['warnings'] = 'ssh_busy'
+        with mock.patch.object(awg_module.logger, 'info'):
+            changed = self.mgr.collect_conn_stats('awg3')
+        self.assertFalse(changed)
+        self.assertEqual(json.loads(self.ssh.files['counts']),
+                         {'10.8.1.17': 950})
+        self.assertNotIn('warnings', self.ssh.files)
+        monitor, counts, _ = self.mgr._conn_monitor_state_for_api(
+            'awg3', allow_refresh=False)
+        self.assertNotEqual(monitor['status'], 'ok')
+        self.assertIsNone(counts)
+
+    def test_status_counts_mismatch_after_failed_write_is_stale(self):
+        now = int(time.time())
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        # Counts on disk no longer match the digest recorded in the status:
+        # the status write failed and even the invalidation did not land.
+        self.ssh.files['counts'] = json.dumps({'10.8.1.17': 897})
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': now,
+            'last_success_at': now, 'last_source': 'procfs',
+            'families': ['ipv4'],
+            'counts_digest': awg_module.AWGManager._counts_digest(
+                {'10.8.1.17': 1})})
+        snap = self.mgr._load_conn_snapshot('awg3')
+        self.assertTrue(snap.stale)
+        self.assertEqual(snap.reason, 'status_counts_mismatch')
+        # Fail-closed migration: a legacy status without the tie cannot
+        # prove it belongs to these counts, so it is not fresh either.
+        legacy = json.loads(self.ssh.files['status'])
+        legacy.pop('counts_digest')
+        self.ssh.files['status'] = json.dumps(legacy)
+        snap = self.mgr._load_conn_snapshot('awg3')
+        self.assertTrue(snap.stale)
+        self.assertEqual(snap.reason, 'status_counts_mismatch')
+
+    def test_invalidation_failure_after_status_write_error_stays_stale_after_restart(self):
+        now = int(time.time())
+        old_counts = {'10.8.1.17': 1}
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        self.ssh.files['counts'] = json.dumps(old_counts)
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': now,
+            'last_success_at': now, 'last_source': 'procfs',
+            'families': ['ipv4'],
+            'counts_digest': awg_module.AWGManager._counts_digest(
+                old_counts)})
+        self.ssh.proc_out = fb.PROC_OK
+        self.ssh.show_out = fb.SHOW_LIVE
+        self.ssh.fail_mv['status'] = True
+        self.ssh.fail_invalidate_status = True
+        with mock.patch.object(awg_module.logger, 'warning') as warn, \
+                mock.patch.object(awg_module.logger, 'info'):
+            changed = self.mgr.collect_conn_stats('awg3')
+        self.assertFalse(changed)
+        self.assertEqual(json.loads(self.ssh.files['counts']),
+                         {'10.8.1.17': 897})
+        self.assertEqual(json.loads(self.ssh.files['status'])['status'],
+                         'ok')
+        invalidation_logs = [
+            c for c in warn.call_args_list
+            if 'invalidat' in ' '.join(str(a) for a in c.args)]
+        self.assertTrue(invalidation_logs, warn.call_args_list)
+        # Simulated panel restart: in-memory force_stale is gone and the old
+        # status file survived; only the counts tie proves it is not fresh.
+        reset_state()
+        self.ssh.fail_mv.pop('status')
+        before = len(self.ssh.producer_calls)
+        monitor, counts, _ = self.mgr._conn_monitor_state_for_api(
+            'awg3', allow_refresh=True)
+        self.assertGreater(len(self.ssh.producer_calls), before)
+        self.assertEqual(monitor['status'], 'ok')
+        self.assertEqual(counts, {'10.8.1.17': 897})
+        self.assertEqual(
+            json.loads(self.ssh.files['status'])['counts_digest'],
+            awg_module.AWGManager._counts_digest({'10.8.1.17': 897}))
+
+    def test_snapshot_read_busy_stays_busy_with_retry_pending(self):
+        now = int(time.time())
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        self.ssh.files['counts'] = json.dumps({'10.8.1.17': 1})
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': now,
+            'last_success_at': now, 'last_source': 'procfs',
+            'families': ['ipv4']})
+        original = self.ssh.run_sudo_command
+
+        def sudo(command, timeout=60):
+            if '@@CONNSNAP_' in command:
+                return '', ('SSH to 203.0.113.5 is still busy with a '
+                            'previous command'), -1
+            return original(command, timeout)
+
+        self.ssh.run_sudo_command = sudo
+        monitor, counts, warnings = self.mgr._conn_monitor_state_for_api(
+            'awg3', allow_refresh=True)
+        # A busy composite snapshot read is a transient busy, not unknown.
+        self.assertEqual(monitor['status'], 'busy')
+        self.assertEqual(monitor['error_code'], 'ssh_busy')
+        self.assertEqual(monitor['error_stage'], 'snapshot')
+        self.assertTrue(monitor['retry_pending'])
+        self.assertIsNone(counts)
+        self.assertEqual(warnings, {})
+        self.assertEqual(self.ssh.producer_calls, [])
+        # Support read-only sees the same busy, and the background pass
+        # degrades quietly instead of treating the read as empty state.
+        smonitor, scounts, _ = self.mgr._conn_monitor_state_for_api(
+            'awg3', allow_refresh=False)
+        self.assertEqual(smonitor['status'], 'busy')
+        self.assertIsNone(scounts)
+        self.assertFalse(self.mgr.collect_conn_stats('awg3'))
+        self.assertEqual(self.ssh.producer_calls, [])
+
+    def test_corrupt_conn_warnings_do_not_break_connections(self):
+        samples = (
+            'not json at all',
+            json.dumps({'10.8.1.17': 'not-a-list'}),
+            json.dumps({'10.8.1.17': [{'ts': 'x', 'count': 5}]}),
+            json.dumps({'10.8.1.17': ['garbage']}),
+            json.dumps([1, 2, 3]),
+        )
+        for sample in samples:
+            with self.subTest(sample=sample):
+                reset_state()
+                self.ssh.proc_rc = 1
+                self.ssh.proc_out = ''
+                self.ssh.v4_rc = 1
+                self.ssh.v4_out = ''
+                self.ssh.config = fb.CONFIG_V4
+                self.mgr._get_server_config = mock.Mock(
+                    return_value=fb.CONFIG_V4)
+                self.put_ok_status({'10.8.1.17': 3}, families=('ipv4',))
+                self.ssh.files['warnings'] = sample
+                snap = self.mgr._load_conn_snapshot('awg3')
+                self.assertEqual(snap.warnings, {})
+                self.assertFalse(snap.warnings_present)
+                with TestClient(panel.app) as client:
+                    self.login(client)
+                    response = self.get_connections(client)
+                self.assertEqual(response.status_code, 200, response.text)
+                payload = response.json()
+                self.assertEqual(payload['conn_monitor']['status'], 'ok')
+                self.assertNotIn('connWarnings',
+                                 payload['clients'][0]['userData'])
+                self.assertEqual(
+                    payload['clients'][0]['userData']['connCount'], 3)
+
+    def test_legacy_status_without_digest_is_not_fresh_after_failed_write(self):
+        now = int(time.time())
+        old_counts = {'10.8.1.17': 1}
+        self.ssh.config = fb.CONFIG_V4
+        self.mgr._get_server_config = mock.Mock(return_value=fb.CONFIG_V4)
+        self.ssh.files['counts'] = json.dumps(old_counts)
+        # Legacy status: written by a panel without the counts tie, no
+        # digest field at all.
+        self.ssh.files['status'] = json.dumps({
+            'version': 1, 'status': 'ok', 'error_code': None,
+            'error_stage': None, 'attempted_at': now,
+            'last_success_at': now, 'last_source': 'procfs',
+            'families': ['ipv4']})
+        self.ssh.proc_out = fb.PROC_OK
+        self.ssh.show_out = fb.SHOW_LIVE
+        self.ssh.fail_mv['status'] = True
+        self.ssh.fail_invalidate_status = True
+        with mock.patch.object(awg_module.logger, 'warning'), \
+                mock.patch.object(awg_module.logger, 'info'):
+            changed = self.mgr.collect_conn_stats('awg3')
+        self.assertFalse(changed)
+        self.assertEqual(json.loads(self.ssh.files['counts']),
+                         {'10.8.1.17': 897})
+        # Simulated panel restart: the legacy ok cannot prove it belongs to
+        # the counts on disk, so it is not served as fresh.
+        reset_state()
+        self.ssh.fail_mv.pop('status')
+        monitor, counts, _ = self.mgr._conn_monitor_state_for_api(
+            'awg3', allow_refresh=False)
+        self.assertNotEqual(monitor['status'], 'ok')
+        self.assertIsNone(counts)
+        before = len(self.ssh.producer_calls)
+        monitor, counts, _ = self.mgr._conn_monitor_state_for_api(
+            'awg3', allow_refresh=True)
+        self.assertGreater(len(self.ssh.producer_calls), before)
+        self.assertEqual(monitor['status'], 'ok')
+        self.assertEqual(counts, {'10.8.1.17': 897})
+
     def test_snapshot_write_ssh_busy_is_transient_and_preserves_state(self):
         for stage, mode in (('upload', 'ssh_busy'),
                             ('upload', 'ssh_backoff'),
@@ -564,13 +819,7 @@ class ConnectionsApiTests(ApiBase):
         self.assertEqual(json.loads(self.ssh.files['warnings']), {})
 
     def test_client_warnings_merge_all_addresses_and_clear_removes_all(self):
-        self.ssh.files['counts'] = json.dumps({})
-        now = int(time.time())
-        self.ssh.files['status'] = json.dumps({
-            'version': 1, 'status': 'ok', 'error_code': None,
-            'error_stage': None, 'attempted_at': now,
-            'last_success_at': now, 'last_source': 'procfs',
-            'families': ['ipv4', 'ipv6']})
+        self.put_ok_status({})
         self.ssh.files['warnings'] = json.dumps({
             '10.8.1.17': [{'ts': 200, 'count': 950}],
             'fd00:1234::11': [{'ts': 100, 'count': 999}]})

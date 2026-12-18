@@ -12,6 +12,7 @@ import json
 import math
 import os
 import secrets
+import hashlib
 import struct
 import ipaddress
 import logging
@@ -68,6 +69,16 @@ CONN_SNAPSHOT_PATHS = {
     'status': '/opt/amnezia/awg/conn_monitor_status.json',
 }
 CONN_BUSY_CODES = ('ssh_busy', 'ssh_backoff', 'ssh_timeout', 'ssh_interrupted')
+CONN_ATTEMPT_DEADLINE_SECONDS = 60
+# Smallest timeout handed to one SSH call inside an attempt.
+CONN_SSH_TIMEOUT_FLOOR = 1.0
+# Worst-case wall clock a single run_sudo_command(timeout=T) can consume on
+# the real transport on top of 2*T: the kill switch allows
+# 2*T + _KILL_SWITCH_GRACE (15s), the stream drain 2*T + grace + 5, and a
+# worker may queue for the per-server exec lock for _EXEC_LOCK_SLACK (15s)
+# on top. Sizing the timeout with this overhead keeps that worst case
+# inside the remaining attempt budget.
+CONN_SSH_WORST_CASE_OVERHEAD = 35.0
 
 _CONN_MONITOR_REGISTRY_GUARD = threading.Lock()
 _CONN_MONITOR_LOCKS = {}
@@ -109,6 +120,7 @@ class ConnCountResult:
     secondary_error_code: str = None
     secondary_error_stage: str = None
     force_stale: bool = False
+    warnings: dict = None
 
 
 @dataclass
@@ -5052,7 +5064,7 @@ done < "$BW"
             raise RuntimeError(f"Speed limit was not applied: {warning}")
         return {'status': 'success', 'max_speed': mbps}
 
-    def _get_server_config(self, protocol_type):
+    def _get_server_config(self, protocol_type, timeout=None):
         """Get the server WireGuard config."""
         cached = self._server_config_cache.get(protocol_type)
         if cached and time.time() - cached[0] < self._CACHE_TTL:
@@ -5065,9 +5077,16 @@ done < "$BW"
             return config
         config_path = self._resolve_config_path(protocol_type)
 
-        out, err, code = self.ssh.run_sudo_command(
-            f"docker exec -i {container_name} cat {config_path}"
-        )
+        if timeout is None:
+            out, err, code = self.ssh.run_sudo_command(
+                f"docker exec -i {container_name} cat {config_path}"
+            )
+        else:
+            # An attempt that carries a deadline bounds this read too.
+            out, err, code = self.ssh.run_sudo_command(
+                f"docker exec -i {container_name} cat {config_path}",
+                timeout=timeout
+            )
         if code != 0:
             raise RuntimeError(f"Failed to get server config: {err}")
         self._server_config_cache[protocol_type] = (time.time(), out)
@@ -5511,8 +5530,10 @@ done < "$BW"
                     canonical = key
                 if canonical in address_set and canonical not in seen_keys:
                     seen_keys.add(canonical)
-                    events.extend(value or [])
-            events.sort(key=lambda ev: int(ev.get('ts', 0)))
+                    # Never trust stored event shapes: a damaged entry must
+                    # not take the whole /connections response down.
+                    events.extend(self._sanitize_warning_events(value))
+            events.sort(key=lambda ev: ev['ts'])
             if events:
                 user_data['connWarnings'] = events
             else:
@@ -5576,13 +5597,20 @@ done < "$BW"
                                    result.error_stage, result)
         return dict(result.counts or {})
 
-    def _peer_networks_strict(self, protocol_type):
+    def _peer_networks_strict(self, protocol_type, timeout=None):
         """Strict VPN networks from the actual Address line (no defaults)."""
         try:
-            config = self._get_server_config(protocol_type)
+            config = self._get_server_config(protocol_type, timeout=timeout)
         except (SSHBusy, SSHBackoff, TimeoutError):
             raise
+        except ConnMonitorError:
+            raise
         except Exception as exc:
+            # A busy transport during the config read is a transient busy,
+            # never an invalid peer network.
+            busy = self._write_transport_busy(exc)
+            if busy:
+                raise busy from exc
             raise ConnMonitorError('invalid_peer_network', 'network') from exc
         address = None
         for line in (config or '').split('\n'):
@@ -5759,7 +5787,7 @@ done < "$BW"
         def finish_peer():
             if current is None:
                 return True
-            if not current['allowed']:
+            if not current['allowed'] and not current['allowed_none']:
                 return False
             age = current['age']
             if age is not None and age <= CONN_LIVE_HANDSHAKE_SECONDS:
@@ -5788,7 +5816,8 @@ done < "$BW"
                     if not key:
                         return None
                     current = {'allowed': set(), 'age': None,
-                               'handshake_seen': False}
+                               'handshake_seen': False,
+                               'allowed_none': False}
                     continue
                 return None
             if current is None:
@@ -5804,6 +5833,10 @@ done < "$BW"
             if key == 'allowed ips':
                 if current['allowed'] or not value:
                     return None
+                if value == '(none)':
+                    # An explicitly empty peer is valid output, not truncation.
+                    current['allowed_none'] = True
+                    continue
                 for token in value.split(','):
                     token = token.strip()
                     if not token:
@@ -5817,6 +5850,10 @@ done < "$BW"
                 if current['handshake_seen']:
                     return None
                 current['handshake_seen'] = True
+                if value == '(none)':
+                    # Valid output for a peer that never completed a
+                    # handshake: it stays offline, the show stays parseable.
+                    continue
                 age = self._parse_handshake_age(value)
                 if age is None:
                     return None
@@ -5833,15 +5870,18 @@ done < "$BW"
         if not isinstance(text, str):
             return None
         text = text.strip()
+        if text == 'Now':
+            return 0
         if not re.fullmatch(
-                r'\d+ (?:second|minute|hour|day)s?'
-                r'(?:, \d+ (?:second|minute|hour|day)s?)* ago', text):
+                r'\d+ (?:second|minute|hour|day|year)s?'
+                r'(?:, \d+ (?:second|minute|hour|day|year)s?)* ago', text):
             return None
         total = 0
         for value, unit in re.findall(
-                r'(\d+) (second|minute|hour|day)s?', text):
+                r'(\d+) (second|minute|hour|day|year)s?', text):
             total += int(value) * {'second': 1, 'minute': 60,
-                                   'hour': 3600, 'day': 86400}[unit]
+                                   'hour': 3600, 'day': 86400,
+                                   'year': 365 * 86400}[unit]
         return total
 
     @staticmethod
@@ -5866,7 +5906,7 @@ done < "$BW"
             return 'ssh_timeout'
         return 'ssh_interrupted'
 
-    def _liveness_lookup(self, protocol_type):
+    def _liveness_lookup(self, protocol_type, timeout=None):
         """('ok', live_set) | ('busy', code) | ('unavailable', None)."""
         container = self._container_name(protocol_type)
         iface = self._interface_name(protocol_type)
@@ -5878,7 +5918,8 @@ done < "$BW"
             out, err, code = self.ssh.run_sudo_command(
                 f'docker exec -i {container} sh -c "'
                 f'{wg_bin} show {iface} 2>/dev/null || '
-                f'wg show {iface} 2>/dev/null"'
+                f'wg show {iface} 2>/dev/null"',
+                timeout=60.0 if timeout is None else timeout
             )
         except SSHBackoff:
             return 'busy', 'ssh_backoff'
@@ -5908,7 +5949,7 @@ done < "$BW"
         return value if kind == 'ok' else None
 
     def _run_collect_script(self, protocol_type, dual, fallback_only,
-                            attempted):
+                            attempted, timeout=None):
         from managers.ssh_manager import SSHBusy, SSHBackoff
         container = self._container_name(protocol_type)
         marker = '@@CONN1_' + uuid.uuid4().hex + '@@'
@@ -5916,7 +5957,10 @@ done < "$BW"
         script = self._build_conn_collect_script(
             container, marker, uid, dual, fallback_only=fallback_only)
         try:
-            out, err, code = self._run_script(script, timeout=60)
+            # The remaining attempt budget, not a fresh fixed one: the
+            # deadline is only real if the transport can abort inside it.
+            out, err, code = self._run_script(
+                script, timeout=60.0 if timeout is None else timeout)
         except SSHBackoff as exc:
             return None, None, ConnCountResult(
                 status='busy', error_code='ssh_backoff', error_stage='transport',
@@ -5969,8 +6013,17 @@ done < "$BW"
     def _collect_conn_count_result(self, protocol_type):
         """Non-raising structured per-peer count collection."""
         attempted = int(time.time())
+        # One wall-clock budget for the whole attempt: config + collect +
+        # fallback + liveness. Each stage is bounded on its own, but their
+        # sum must still fit one sane attempt.
+        deadline = time.monotonic() + CONN_ATTEMPT_DEADLINE_SECONDS
+        if self._deadline_blocked(deadline):
+            # Even the first stage (the config read) must not open an SSH
+            # call when the budget cannot fit one.
+            return self._deadline_busy(attempted)
         try:
-            net4, net6 = self._peer_networks_strict(protocol_type)
+            net4, net6 = self._peer_networks_strict(
+                protocol_type, self._deadline_ssh_timeout(deadline))
         except SSHBackoff:
             return ConnCountResult(
                 status='busy', error_code='ssh_backoff',
@@ -5987,32 +6040,47 @@ done < "$BW"
                 error_stage='network', attempted_at=attempted,
                 retry_pending=True)
         except ConnMonitorError as exc:
+            if exc.code in CONN_BUSY_CODES:
+                return ConnCountResult(
+                    status='busy', error_code=exc.code,
+                    error_stage=exc.stage, attempted_at=attempted,
+                    retry_pending=True)
             return ConnCountResult(
                 status='degraded', error_code=exc.code,
                 error_stage=exc.stage, attempted_at=attempted)
         dual = net6 is not None
+        if self._deadline_blocked(deadline):
+            # The config read itself consumed the budget: no collect stage
+            # may open an SSH call now.
+            return self._deadline_busy(attempted)
         sections, codes, failed = self._run_collect_script(
-            protocol_type, dual, False, attempted)
+            protocol_type, dual, False, attempted,
+            timeout=self._deadline_ssh_timeout(deadline))
         if failed is not None:
             return failed
+        if self._deadline_blocked(deadline):
+            return self._deadline_busy(attempted)
         if codes.get('PROC') == 0:
             try:
                 counts = self._parse_conn_payload(
                     sections.get('PROC', ''), net4, net6)
             except ConnMonitorError:
+                if self._deadline_blocked(deadline):
+                    return self._deadline_busy(attempted)
                 fb_attempted = int(time.time())
                 fb_sections, fb_codes, fb_failed = self._run_collect_script(
-                    protocol_type, dual, True, fb_attempted)
+                    protocol_type, dual, True, fb_attempted,
+                    timeout=self._deadline_ssh_timeout(deadline))
                 if fb_failed is not None:
                     return fb_failed
                 return self._finish_cli_result(
                     fb_sections, fb_codes, net4, net6, fb_attempted,
-                    protocol_type)
-            has_ipv6_records = any(
-                ipaddress.ip_address(ip).version == 6 for ip in counts)
-            raw_nonempty = bool(counts)
+                    protocol_type, deadline)
             if counts:
-                kind, live = self._liveness_lookup(protocol_type)
+                if self._deadline_blocked(deadline):
+                    return self._deadline_busy(attempted)
+                kind, live = self._liveness_lookup(
+                    protocol_type, self._deadline_ssh_timeout(deadline))
                 if kind == 'busy':
                     return ConnCountResult(
                         status='busy', error_code=live,
@@ -6024,11 +6092,11 @@ done < "$BW"
                         error_stage='liveness', attempted_at=attempted)
                 counts = {ip: cnt for ip, cnt in counts.items()
                           if ip in live}
-            if dual and raw_nonempty and not has_ipv6_records:
-                return ConnCountResult(
-                    status='partial', counts=counts, source='procfs',
-                    error_code='ipv6_unavailable', error_stage='V6',
-                    attempted_at=attempted, families=['ipv4'])
+            # A successful procfs read is a complete measurement of the
+            # conntrack table for every configured family: a dual-stack tunnel
+            # without IPv6 flow records simply has no IPv6 peers online, so
+            # the absence of IPv6 records is not an unavailability signal and
+            # the result stays ok with the families actually measured.
             families = ['ipv4'] + (['ipv6'] if dual else [])
             return ConnCountResult(
                 status='ok', counts=counts, source='procfs',
@@ -6038,7 +6106,53 @@ done < "$BW"
                 status='degraded', error_code='conntrack_output_truncated',
                 error_stage='V4', attempted_at=attempted)
         return self._finish_cli_result(
-            sections, codes, net4, net6, attempted, protocol_type)
+            sections, codes, net4, net6, attempted, protocol_type, deadline)
+
+    @staticmethod
+    def _deadline_blocked(deadline):
+        """No further stage may start: budget spent or too small to fit.
+
+        Even the smallest SSH call still costs 2*CONN_SSH_TIMEOUT_FLOOR
+        plus the transport worst-case overhead, so a remaining budget below
+        that cannot honour the deadline no matter what timeout is handed
+        over. Such an attempt stops before opening any SSH call.
+        """
+        if deadline is None:
+            return False
+        remaining = deadline - time.monotonic()
+        return remaining < (CONN_SSH_WORST_CASE_OVERHEAD
+                            + 2 * CONN_SSH_TIMEOUT_FLOOR)
+
+    @staticmethod
+    def _remaining_budget(deadline):
+        """Seconds left for one SSH call inside the attempt deadline."""
+        if deadline is None:
+            return None
+        # Never a non-positive timeout, but never a padded one either: the
+        # budget that reaches the transport is the budget that is left.
+        return max(0.05, deadline - time.monotonic())
+
+    @staticmethod
+    def _deadline_ssh_timeout(deadline):
+        """Size one SSH timeout so the transport's worst case fits the budget.
+
+        A slow-but-healthy command may run for up to 2*timeout plus the
+        kill-switch grace, the stream drain and the exec-lock queue on the
+        real transport, so handing over the remaining budget verbatim would
+        let one call overshoot the attempt deadline by that overhead.
+        """
+        if deadline is None:
+            return None
+        remaining = deadline - time.monotonic()
+        return max(CONN_SSH_TIMEOUT_FLOOR,
+                   (remaining - CONN_SSH_WORST_CASE_OVERHEAD) / 2.0)
+
+    @staticmethod
+    def _deadline_busy(attempted):
+        return ConnCountResult(
+            status='busy', error_code='attempt_timeout',
+            error_stage='deadline', attempted_at=attempted,
+            retry_pending=True)
 
     @staticmethod
     def _producer_rc_code(rc, family):
@@ -6051,7 +6165,7 @@ done < "$BW"
         return 'conntrack_unavailable' if family == 'V4' else 'ipv6_unavailable'
 
     def _finish_cli_result(self, sections, codes, net4, net6, attempted,
-                           protocol_type):
+                           protocol_type, deadline=None):
         v4_rc = codes.get('V4', 1)
         if v4_rc != 0:
             return ConnCountResult(
@@ -6089,7 +6203,10 @@ done < "$BW"
         for ip, cnt in v6_counts.items():
             combined[ip] = combined.get(ip, 0) + cnt
         if combined:
-            kind, live = self._liveness_lookup(protocol_type)
+            if self._deadline_blocked(deadline):
+                return self._deadline_busy(attempted)
+            kind, live = self._liveness_lookup(
+                protocol_type, self._deadline_ssh_timeout(deadline))
             if kind == 'busy':
                 return ConnCountResult(
                     status='busy', error_code=live, error_stage='liveness',
@@ -6138,15 +6255,79 @@ done < "$BW"
                   f'sh -c {shlex.quote(inner)}')
         try:
             out, err, code = self._run_script(script, timeout=30)
-        except Exception:
+        except Exception as exc:
+            busy = self._write_transport_busy(exc)
+            if busy:
+                raise busy
             return {}, {}
         if code is None or code < 0:
+            # A busy transport during the composite read is a transient
+            # busy, not an empty or unknown snapshot.
+            busy_code = self._classify_transport_error(self.ssh, err, code)
+            if busy_code:
+                raise ConnMonitorError(busy_code, 'snapshot')
             return {}, {}
         sections, codes, problem = _parse_conn_sections(
             out, marker, {'COUNTS', 'WARNINGS', 'STATUS'})
         if problem:
             return {}, {}
         return sections, codes
+
+    @staticmethod
+    def _counts_digest(counts):
+        """Stable digest tying a persisted status to the counts it describes."""
+        return hashlib.sha256(json.dumps(
+            counts or {}, sort_keys=True, separators=(',', ':')
+        ).encode('utf-8')).hexdigest()
+
+    @staticmethod
+    def _validate_warnings_json(text):
+        """Strict schema for persisted flood warnings; None when invalid."""
+        try:
+            data = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        clean = {}
+        for key, value in data.items():
+            if not isinstance(key, str) or not isinstance(value, list):
+                return None
+            try:
+                canonical = str(ipaddress.ip_address(key))
+            except ValueError:
+                return None
+            events = []
+            for event in value:
+                if not isinstance(event, dict):
+                    return None
+                ts = event.get('ts')
+                count = event.get('count')
+                for number in (ts, count):
+                    if isinstance(number, bool) or not isinstance(number, int):
+                        return None
+                events.append({'ts': ts, 'count': count})
+            if events:
+                clean[canonical] = events
+        return clean
+
+    @staticmethod
+    def _sanitize_warning_events(value):
+        """Defensive projection: only events with int ts/count survive."""
+        if not isinstance(value, list):
+            return []
+        events = []
+        for event in value:
+            if not isinstance(event, dict):
+                continue
+            ts = event.get('ts', 0)
+            count = event.get('count', 0)
+            if isinstance(ts, bool) or isinstance(count, bool):
+                continue
+            if not isinstance(ts, int) or not isinstance(count, int):
+                continue
+            events.append({'ts': ts, 'count': count})
+        return events
 
     @staticmethod
     def _validate_counts_json(text):
@@ -6180,6 +6361,9 @@ done < "$BW"
         if not isinstance(data, dict) or data.get('version') != 1:
             return None
         if data.get('status') not in ('ok', 'partial', 'degraded'):
+            return None
+        digest = data.get('counts_digest')
+        if digest is not None and not isinstance(digest, str):
             return None
         for key in ('attempted_at', 'last_success_at'):
             value = data.get(key)
@@ -6233,12 +6417,12 @@ done < "$BW"
             else:
                 snap.status = status
         if codes.get('WARNINGS') == 0:
-            try:
-                parsed = json.loads(sections.get('WARNINGS', '').strip())
-            except Exception:
-                parsed = None
-            if isinstance(parsed, dict):
-                snap.warnings = parsed
+            raw = sections.get('WARNINGS', '').strip()
+            clean = self._validate_warnings_json(raw) if raw else None
+            if clean is not None:
+                # A corrupt warnings file is ignored, never fatal: counts and
+                # status stay usable and /connections keeps answering.
+                snap.warnings = clean
                 snap.warnings_present = True
         if not snap.valid:
             snap.stale = True
@@ -6262,7 +6446,6 @@ done < "$BW"
             snap.stale = True
             snap.reason = snap.reason or 'partial'
             return snap
-        families_incomplete = False
         if status.get('status') == 'ok' and counts_present:
             dual = self._snapshot_dual_stack(protocol_type)
             if dual and 'ipv6' not in (status.get('families') or []):
@@ -6271,12 +6454,30 @@ done < "$BW"
                               error_code='ipv6_unavailable',
                               error_stage='V6')
                 snap.status = status
-                families_incomplete = True
+                # A status persisted with only one measured family on a
+                # dual-stack tunnel is demoted, not trusted: it must stay
+                # stale so the next read refreshes the persisted status
+                # instead of serving the outdated ok until it expires.
+                snap.stale = True
+                snap.reason = 'families_partial'
+                return snap
         if not counts_present:
             snap.valid = False
             snap.data = None
             snap.stale = True
             snap.reason = 'counts_missing'
+            return snap
+        expected_digest = status.get('counts_digest')
+        # The status must describe exactly the counts stored next to it.
+        # A counts write that landed while the status write failed (even
+        # when the invalidation also failed) can never leave the old ok
+        # looking fresh - not even after a panel restart. A status written
+        # by an older panel carries no digest at all, and it cannot prove
+        # it belongs to these counts either, so it is not trusted as fresh:
+        # the next successful write records the digest and self-heals.
+        if expected_digest != self._counts_digest(snap.data):
+            snap.stale = True
+            snap.reason = 'status_counts_mismatch'
             return snap
         now = int(time.time())
         last_success = status.get('last_success_at')
@@ -6294,7 +6495,7 @@ done < "$BW"
             snap.reason = 'expired'
         else:
             snap.stale = False
-            snap.reason = 'families_partial' if families_incomplete else None
+            snap.reason = None
         return snap
 
     def _load_conn_counts(self, protocol_type):
@@ -6420,6 +6621,10 @@ done < "$BW"
     @staticmethod
     def _build_status_payload(result, previous_status):
         prev = previous_status or {}
+        if result.status in ('ok', 'partial'):
+            counts_digest = AWGManager._counts_digest(result.counts)
+        else:
+            counts_digest = prev.get('counts_digest')
         if result.status == 'ok':
             last_success = result.attempted_at
             last_source = result.source
@@ -6435,6 +6640,7 @@ done < "$BW"
             'last_success_at': last_success,
             'last_source': last_source,
             'families': list(result.families or []),
+            'counts_digest': counts_digest,
         }
 
     def _save_conn_status(self, protocol_type, result, previous_status):
@@ -6531,7 +6737,18 @@ done < "$BW"
                 'families': [], 'retry_pending': True,
             }, None, {})
         try:
-            snap = self._load_conn_snapshot(protocol_type)
+            try:
+                snap = self._load_conn_snapshot(protocol_type)
+            except ConnMonitorError as exc:
+                if exc.code in CONN_BUSY_CODES:
+                    return ({
+                        'status': 'busy', 'error_code': exc.code,
+                        'error_stage': exc.stage or 'snapshot',
+                        'attempted_at': None, 'last_success_at': None,
+                        'last_source': None, 'families': [],
+                        'retry_pending': True,
+                    }, None, {})
+                raise
             warnings = dict(snap.warnings or {})
             state = self._refresh_state(protocol_type)
             force_stale = bool(state.get('force_stale'))
@@ -6574,10 +6791,12 @@ done < "$BW"
             result = self._refresh_conn_monitor_locked(protocol_type, snap, now)
             self._record_refresh_state(
                 protocol_type, attempted_at=now,
-                force_stale=self._result_force_stale(result))
+                force_stale=self._next_force_stale(protocol_type, result))
             self._log_conn_result(protocol_type, result)
             counts = (dict(result.counts or {})
                       if result.status == 'ok' else None)
+            if result.warnings is not None:
+                warnings = dict(result.warnings)
             return (self._monitor_from_result(result, snap.status), counts,
                     warnings)
         finally:
@@ -6589,7 +6808,13 @@ done < "$BW"
         if not lock.acquire(timeout=CONN_LOCK_WAIT_SECONDS):
             return False
         try:
-            snap = self._load_conn_snapshot(protocol_type)
+            try:
+                snap = self._load_conn_snapshot(protocol_type)
+            except ConnMonitorError as exc:
+                if exc.code in CONN_BUSY_CODES:
+                    # A busy snapshot read is transient: nothing to refresh.
+                    return False
+                raise
             state = self._refresh_state(protocol_type)
             now = int(time.time())
             last_attempt = int(state.get('attempted_at') or 0)
@@ -6598,7 +6823,7 @@ done < "$BW"
             result = self._refresh_conn_monitor_locked(protocol_type, snap, now)
             self._record_refresh_state(
                 protocol_type, attempted_at=now,
-                force_stale=self._result_force_stale(result))
+                force_stale=self._next_force_stale(protocol_type, result))
             self._log_conn_result(protocol_type, result)
             return result.status in ('ok', 'partial')
         finally:
@@ -6625,6 +6850,19 @@ done < "$BW"
             result.error_stage in ('status', 'status_cleanup')
             and result.error_code in (
                 'snapshot_write_failed', 'snapshot_cleanup_failed'))
+
+    def _next_force_stale(self, protocol_type, result):
+        """Sticky force_stale: cleared only after a successful ok write.
+
+        A busy or degraded attempt must never resurrect a persisted ok that
+        this refresh failed to replace, so the flag survives every failed or
+        transient outcome until an actual ok write lands.
+        """
+        if result.status == 'ok':
+            return False
+        if self._result_force_stale(result):
+            return True
+        return bool(self._refresh_state(protocol_type).get('force_stale'))
 
     def _write_secondary_status(self, protocol_type, failed, previous_status):
         """Write failure status; log/attach a secondary status write error."""
@@ -6665,8 +6903,10 @@ done < "$BW"
                 self._save_conn_counts(protocol_type, result.counts or {})
             except ConnMonitorError as exc:
                 if exc.code in CONN_BUSY_CODES:
-                    return self._busy_result(
+                    busy = self._busy_result(
                         protocol_type, exc.code, attempted, exc.stage)
+                    busy.force_stale = True
+                    return busy
                 failed = self._write_failure_result(
                     exc, attempted, counts=result.counts,
                     source=result.source, families=result.families,
@@ -6690,8 +6930,10 @@ done < "$BW"
             self._save_conn_counts(protocol_type, result.counts or {})
         except ConnMonitorError as exc:
             if exc.code in CONN_BUSY_CODES:
-                return self._busy_result(
+                busy = self._busy_result(
                     protocol_type, exc.code, attempted, exc.stage)
+                busy.force_stale = True
+                return busy
             failed = self._write_failure_result(
                 exc, attempted, counts=result.counts,
                 source=result.source, families=result.families,
@@ -6707,8 +6949,10 @@ done < "$BW"
                 self._save_conn_warnings(protocol_type, updated)
             except ConnMonitorError as exc:
                 if exc.code in CONN_BUSY_CODES:
-                    return self._busy_result(
+                    busy = self._busy_result(
                         protocol_type, exc.code, attempted, exc.stage)
+                    busy.force_stale = True
+                    return busy
                 failed = self._write_failure_result(
                     exc, attempted, counts=result.counts,
                     source=result.source, families=result.families,
@@ -6716,6 +6960,9 @@ done < "$BW"
                 self._write_secondary_status(
                     protocol_type, failed, previous_status)
                 return failed
+        # The refreshed flood warnings travel with the result so the API
+        # shows what was just recorded instead of the pre-refresh snapshot.
+        result.warnings = updated
         exc = self._write_status_checked(
             protocol_type, result, previous_status)
         if exc:
