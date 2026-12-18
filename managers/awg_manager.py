@@ -5713,6 +5713,18 @@ done < "$BW"
             'transport packet junk size', 'init packet magic header',
             'response packet magic header', 'underload packet magic header',
             'transport packet magic header',
+            # AWG shows obfuscation parameters with short names
+            # (jc/jmin/jmax/s1..s4/i1..i5/h1..h4); AWG 3.0/3.1 also adds
+            # header-protection and timing fields. Real `awg show` inside an
+            # AWG3 container prints all of them, so rejecting them turned a
+            # valid liveness check into liveness_unavailable.
+            'jc', 'jmin', 'jmax', 's1', 's2', 's3', 's4',
+            'i1', 'i2', 'i3', 'i4', 'i5',
+            'h1', 'h2', 'h3', 'h4',
+            'header protection key', 'content padding addition',
+            'rekey after time', 'rekey timeout', 'reject after time',
+            'keepalive timeout', 'max handshake attempts',
+            'random trailers', 'disable cookies',
         }
         seen_interface = False
         live = set()
@@ -5831,9 +5843,16 @@ done < "$BW"
     def _liveness_lookup(self, protocol_type):
         """('ok', live_set) | ('busy', code) | ('unavailable', None)."""
         container = self._container_name(protocol_type)
+        iface = self._interface_name(protocol_type)
+        wg_bin = self._wg_binary(protocol_type)
         try:
+            # Ask for the tunnel interface only: plain `awg show` also prints
+            # auxiliary interfaces such as exit0, and the strict parser
+            # intentionally accepts one interface per output.
             out, err, code = self.ssh.run_sudo_command(
-                f'docker exec -i {container} sh -c "awg show 2>/dev/null || wg show 2>/dev/null"'
+                f'docker exec -i {container} sh -c "'
+                f'{wg_bin} show {iface} 2>/dev/null || '
+                f'wg show {iface} 2>/dev/null"'
             )
         except SSHBackoff:
             return 'busy', 'ssh_backoff'

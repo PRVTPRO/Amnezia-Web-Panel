@@ -43,6 +43,49 @@ peer: KEY_OFFLINE
   transfer: 0 B received, 0 B sent
 """
 
+AWG3_SHOW = """interface: awg0
+  public key: SERVERPUB
+  private key: (hidden)
+  listening port: 55424
+  jc: 10
+  jmin: 11
+  jmax: 41
+  s1: 40
+  s2: 14
+  s3: 39
+  s4: 26
+  i1: <r 2><b 0x858000010001>
+  i2: <r 2><b 0x858000010002>
+  i3: <r 2><b 0x858000010003>
+  i4: <r 2><b 0x858000010004>
+  i5: <r 2><b 0x858000010005>
+  h1: 2
+  h2: 3
+  h3: 1
+  h4: 4
+  header protection key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+  content padding addition: 14-44
+  rekey after time: 103-131
+  rekey timeout: 4-5
+  reject after time: 149-165
+  keepalive timeout: 10-15
+  max handshake attempts: 15-21
+  random trailers: on
+  disable cookies: on
+
+peer: KEY_LIVE
+  preshared key: (hidden)
+  endpoint: 203.0.113.10:5000
+  allowed ips: 10.8.1.17/32
+  latest handshake: 45 seconds ago
+  transfer: 1.2 MiB received, 3.4 MiB sent
+
+peer: KEY_IDLE
+  allowed ips: 10.8.1.4/32
+  latest handshake: 1 hour, 2 minutes ago
+  transfer: 0 B received, 0 B sent
+"""
+
 CONNTRACK_COUNTS = """    897 10.8.1.17
      42 10.8.1.4
     905 10.8.1.20
@@ -144,6 +187,25 @@ class ConnCountLivenessTests(unittest.TestCase):
     def test_connected_peer_ips_parses_show_output(self):
         mgr = manager(fake_ssh())
         self.assertEqual(mgr._connected_peer_ips('awg'), {'10.8.1.17'})
+
+    def test_awg3_show_interface_fields_are_accepted(self):
+        ssh = fake_ssh(show_out=AWG3_SHOW)
+        mgr = manager(ssh)
+        self.assertEqual(mgr._connected_peer_ips('awg'), {'10.8.1.17'})
+        self.assertEqual(mgr._count_connections_by_ip('awg'),
+                         {'10.8.1.17': 897})
+
+    def test_unknown_awg_show_interface_field_is_still_rejected(self):
+        bad = AWG3_SHOW.replace('  jc: 10', '  jc: 10\n  unexpected_field: 1')
+        self.assertIsNone(
+            manager(fake_ssh())._parse_awg_show_live_ips(bad))
+
+    def test_liveness_probes_tunnel_interface_only(self):
+        ssh = fake_ssh(show_out=AWG3_SHOW)
+        manager(ssh)._connected_peer_ips('awg')
+        show_cmds = [c for c in ssh.commands if 'awg show' in c]
+        self.assertTrue(show_cmds)
+        self.assertIn('awg show awg0', show_cmds[-1])
 
     def test_procfs_success_uses_no_cli_producer(self):
         ssh = fake_ssh()
