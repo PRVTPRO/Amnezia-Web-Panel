@@ -304,7 +304,12 @@ class CredentialStore:
         values = self._open_settings_envelope(settings[SETTINGS_SECRETS_FIELD])
         settings.pop(SETTINGS_SECRETS_FIELD, None)
         for (section, key), dotted in SETTINGS_SECRET_FIELDS:
-            block = settings.setdefault(section, {})
+            block = settings.get(section)
+            if block is None:
+                # Explicit null sections are normalized to mappings so the
+                # resolved application view keeps working (legacy load_data
+                # replaced null sections with defaults).
+                block = settings[section] = {}
             block.pop(key, None)
             block[key] = values[dotted]
         return True
@@ -348,6 +353,9 @@ class CredentialStore:
                 payload, SETTINGS_SECRETS_CONTEXT)
             changed = True
             for (section, key), _dotted in SETTINGS_SECRET_FIELDS:
+                if section in settings and settings[section] is None:
+                    settings[section] = {}
+                    changed = True
                 block = settings.get(section)
                 if isinstance(block, dict) and key in block:
                     block.pop(key, None)

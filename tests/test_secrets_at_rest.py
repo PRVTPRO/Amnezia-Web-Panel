@@ -217,6 +217,72 @@ class SettingsMigrationTests(SettingsFixture):
             self.assertNotIn(key, stored['settings'].get(section, {}))
 
 
+class NullSectionTests(SettingsFixture):
+    def test_null_sections_with_envelope_load_and_save(self):
+        doc = self.document()
+        doc['settings']['secrets'] = self.envelope()
+        for section, _key in SECRETS:
+            doc['settings'][section] = None
+        self.write_raw(doc)
+        before = self.raw_bytes()
+        loaded = panel.load_data()
+        self.assertEqual(self.raw_bytes(), before)
+        self.assertNotIn('secrets', loaded['settings'])
+        for (section, key), secret in SECRETS.items():
+            self.assertEqual(loaded['settings'][section][key], secret)
+
+        raw_doc = copy.deepcopy(doc)
+        panel.save_data(raw_doc)
+        stored = self.raw_json()
+        self.assertEqual(stored['settings']['secrets']['format'], ENVELOPE_FORMAT)
+        for section, _key in SECRETS:
+            self.assertIsInstance(stored['settings'][section], dict)
+        self.assertIsNone(raw_doc['settings']['telegram'])
+        saved = panel.load_data()
+        for (section, key), secret in SECRETS.items():
+            self.assertEqual(saved['settings'][section][key], secret)
+        text = self.raw_bytes().decode('utf-8')
+        for secret in SECRETS.values():
+            self.assertNotIn(secret, text)
+
+    def test_seal_does_not_write_unloadable_null_sections(self):
+        doc = self.document()
+        doc['settings'] = {
+            'appearance': {'title': 'Panel', 'logo': 'P', 'subtitle': 'Sub'},
+            'telegram': None,
+            'mail': {'enabled': True, 'host': 'smtp.example.test',
+                     'password': SECRETS[('mail', 'password')]},
+            'duckdns': None,
+            'sync': None,
+            'cheburcheck': None,
+            'ssl': None,
+        }
+        panel.save_data(doc)
+        stored = self.raw_json()
+        self.assertEqual(stored['settings']['secrets']['format'], ENVELOPE_FORMAT)
+        for section in ('telegram', 'mail', 'duckdns', 'sync', 'cheburcheck', 'ssl'):
+            self.assertIsInstance(stored['settings'][section], dict)
+        self.assertNotIn(SECRETS[('mail', 'password')],
+                         self.raw_bytes().decode('utf-8'))
+        loaded = panel.load_data()
+        self.assertEqual(loaded['settings']['telegram']['token'], '')
+        self.assertEqual(loaded['settings']['mail']['password'],
+                         SECRETS[('mail', 'password')])
+
+    def test_non_dict_target_section_with_envelope_fails_closed(self):
+        doc = self.document()
+        doc['settings']['secrets'] = self.envelope()
+        doc['settings']['telegram'] = ['not', 'a', 'mapping']
+        self.write_raw(doc)
+        before = self.raw_bytes()
+        with self.assertRaises(CredentialError):
+            panel.load_data()
+        self.assertEqual(self.raw_bytes(), before)
+        with self.assertRaises(CredentialError):
+            panel.save_data(copy.deepcopy(doc))
+        self.assertEqual(self.raw_bytes(), before)
+
+
 class SettingsFailClosedTests(SettingsFixture):
     def migrated_raw(self):
         self.write_raw(self.document())
