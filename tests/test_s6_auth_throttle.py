@@ -398,11 +398,17 @@ class ShareCaptchaTests(AuthFlowTestCase):
 
         captcha = client.get('/api/auth/captcha')
         self.assertEqual(captcha.status_code, 200)
+        challenge_cookie = client.cookies.get('session')
         ok = self.share_auth(client, 'token-1', 'share-secret',
                              captcha=_FakeGenerator.answer)
         self.assertEqual(ok.status_code, 200)
         self.assertEqual(ok.json(), {'status': 'success'})
-        replay = self.share_auth(client, 'token-1', 'share-secret',
+        # Replay the one-use challenge with a fresh session (the original
+        # client is already authorized and intentionally skips the CAPTCHA).
+        replay_client = self.client()
+        replay_client.cookies.set('session', challenge_cookie,
+                                  domain='testserver.local', path='/')
+        replay = self.share_auth(replay_client, 'token-1', 'share-secret',
                                  captcha=_FakeGenerator.answer)
         self.assertEqual(replay.status_code, 400)
         self.assertNotEqual(replay.status_code, 200)
@@ -433,6 +439,19 @@ class ShareCaptchaTests(AuthFlowTestCase):
         connections = client.get('/api/share/token-1/connections')
         self.assertEqual(connections.status_code, 200)
         self.assertEqual(connections.json()['connections'], [])
+
+    def test_authorized_session_skips_captcha_on_repeat_auth(self):
+        client = self.client()
+        first = self.share_auth(client, 'token-1', 'share-secret')
+        self.assertEqual(first.status_code, 200)
+        module = _throttle_required()
+        # The IP crosses the share threshold after the session is authorized
+        # (NAT neighbour or the owner's earlier failures).
+        for _ in range(5):
+            module.auth_throttle.record_failure('share', '203.0.113.50')
+        repeat = self.share_auth(client, 'token-1', 'share-secret')
+        self.assertEqual(repeat.status_code, 200)
+        self.assertEqual(repeat.json(), {'status': 'success'})
 
     def test_invalid_captcha_does_not_add_password_failure(self):
         client = self.client()

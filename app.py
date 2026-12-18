@@ -17363,14 +17363,17 @@ def api_share_auth(token: str, req: ShareAuthRequest, request: Request):
     if not user or not user.get('share_enabled'):
         return JSONResponse({'error': 'Link expired or disabled'}, status_code=404)
 
-    from auth_throttle import auth_throttle as _throttle, request_client_ip as _request_ip
-    state = getattr(request, 'state', None)
-    if state is not None and hasattr(state, '_auth_share_captcha_required'):
-        captcha_required = bool(state._auth_share_captcha_required)
-    else:
-        client_key = _request_ip(request)
-        captcha_required = bool(
-            _throttle.check('share', client_key).captcha_required) if client_key else False
+    already_authorized = _share_session_authorized(user, request)
+    captcha_required = False
+    if not already_authorized:
+        from auth_throttle import auth_throttle as _throttle, request_client_ip as _request_ip
+        state = getattr(request, 'state', None)
+        if state is not None and hasattr(state, '_auth_share_captcha_required'):
+            captcha_required = bool(state._auth_share_captcha_required)
+        else:
+            client_key = _request_ip(request)
+            captcha_required = bool(
+                _throttle.check('share', client_key).captcha_required) if client_key else False
     lang = request.cookies.get('lang', 'ru')
     if captcha_required:
         from captcha_challenges import captcha_challenges as _challenges
