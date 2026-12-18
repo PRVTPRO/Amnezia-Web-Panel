@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import app as panel
+from managers.awg_manager import AWGManager
 from managers.backup_manager import BackupManager
 from managers.ssh_manager import SSHManager
 
@@ -182,6 +183,24 @@ class BackupDirectoryModeTests(unittest.TestCase):
         self.assertEqual(result['status'], 'error')
         self.assertFalse(any('mv --' in c for c in ssh.sudo))
         self.assertTrue(any(('rm -rf -- ' + staging) in c for c in ssh.commands + ssh.sudo))
+
+
+class AwgContainerStateBackupTests(unittest.TestCase):
+    def test_container_state_backup_is_created_private(self):
+        ssh = ScriptSSH()
+        results = []
+        ok = AWGManager(ssh)._backup_container_state('amnezia-awg', results)
+        self.assertTrue(ok)
+        command = ssh.sudo[0]
+        self.assertIn('umask 077', command)
+        self.assertIn('mkdir -p -m 0700 -- /opt/amnezia/backups', command)
+        self.assertIn('chmod 0700 -- /opt/amnezia/backups', command)
+        self.assertIn('docker cp', command)
+        self.assertIn(':/opt/amnezia/awg', command)
+        self.assertIn('-type d -exec chmod 0700', command)
+        self.assertIn('-type f -exec chmod 0600', command)
+        self.assertTrue(any('Peer state backed up to /opt/amnezia/backups/amnezia-awg-'
+                            in item for item in results))
 
 
 class ValidateStagingTests(unittest.TestCase):

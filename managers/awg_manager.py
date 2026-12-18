@@ -4711,10 +4711,19 @@ x_warp_up() {
         warning line in the install log)."""
         ts = time.strftime('%Y%m%d-%H%M%S')
         dest = f"/opt/amnezia/backups/{container_name}-{ts}"
-        out, err, code = self.ssh.run_sudo_command(
-            f"mkdir -p /opt/amnezia/backups && "
-            f"docker cp {container_name}:/opt/amnezia/awg {dest}"
+        script = (
+            "set -eu\n"
+            "umask 077\n"
+            f"mkdir -p -m 0700 -- /opt/amnezia/backups\n"
+            f"chmod 0700 -- /opt/amnezia/backups\n"
+            f"docker cp {shlex.quote(container_name)}:/opt/amnezia/awg {shlex.quote(dest)}\n"
+            f"chmod 0700 -- {shlex.quote(dest)}\n"
+            f"find {shlex.quote(dest)} -type d -exec chmod 0700 -- {{}} +\n"
+            f"find {shlex.quote(dest)} -type f -exec chmod 0600 -- {{}} +\n"
         )
+        out, err, code = self.ssh.run_sudo_command(
+            'bash -c ' + shlex.quote(script))
+
         if code == 0:
             msg = f"Peer state backed up to {dest}"
         else:

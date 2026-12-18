@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shlex
 import stat
 import tarfile
@@ -19,7 +20,13 @@ BACKUP_ROOT = '/opt/amnezia/backups'
 ROLLBACK_BASE = '/var/backups/amnezia-web-panel/backup-permissions'
 MODE_DIR = 0o700
 MODE_ARCHIVE = 0o600
+MODE_STATE_FILE = 0o600
 ARCHIVE_SUFFIX = '.tar.gz'
+# AWGManager._backup_container_state snapshots /opt/amnezia/awg into
+# /opt/amnezia/backups/<container>-YYYYmmdd-HHMMSS. These are peer-state
+# directories, not protocol archive directories; they hold config/key files
+# that must also land at 0700 dirs / 0600 files.
+STATE_BACKUP_DIR_RE = re.compile(r'^amnezia-[A-Za-z0-9_.-]+-\d{8}-\d{6}$')
 MAX_PASSES = 6
 HEREDOC = 'AWPBACKUP_S3_EOF'
 
@@ -148,30 +155,38 @@ def scan_tree(root, fs=None):
     """Scan BACKUP_ROOT layout without following symlinks.
 
     Expected layout: root (depth 0) -> protocol directories (depth 1) ->
-    regular *.tar.gz archives (depth 2). Anything else is reported as a
-    blocker and never modified automatically.
+    regular *.tar.gz archives (depth 2), plus known AWG container-state
+    snapshot directories (amnezia-*-YYYYmmdd-HHMMSS) whose regular files and
+    nested directories are classified separately. Anything else is reported
+    as a blocker and never modified automatically.
     """
     fs = fs or RealFs()
     root = os.path.abspath(root)
     blockers = []
     entries = []
     archives = []
+    state_backup_dirs = []
+    state_files = []
     symlinks = []
     hardlinks = []
     misplaced = []
     unusual_owners = []
     unsafe_dirs = []
     unsafe_archives = []
+    unsafe_state_files = []
 
     try:
         root_st = fs.lstat(root)
     except FileNotFoundError:
         return {
             'exists': False, 'root': root, 'entries': [], 'archives': [],
+            'state_backup_dirs': [], 'state_files': [],
             'blockers': [], 'symlinks': [], 'hardlinks': [], 'misplaced': [],
             'unusual_owners': [], 'unsafe_dirs': [], 'unsafe_archives': [],
+            'unsafe_state_files': [],
             'counts': {'entries': 0, 'archives': 0, 'dirs': 0,
-                       'protocol_dirs': 0, 'symlinks': 0, 'hardlinks': 0,
+                       'protocol_dirs': 0, 'state_backup_dirs': 0,
+                       'state_files': 0, 'symlinks': 0, 'hardlinks': 0,
                        'misplaced': 0, 'unusual_owners': 0},
         }
 
@@ -182,12 +197,14 @@ def scan_tree(root, fs=None):
         block('.', 'root_symlink', 'backup root itself is a symlink')
         return _scan_result(root, entries, archives, blockers, symlinks,
                             hardlinks, misplaced, unusual_owners,
-                            unsafe_dirs, unsafe_archives, exists=True)
+                            unsafe_dirs, unsafe_archives, state_backup_dirs,
+                            state_files, unsafe_state_files, exists=True)
     if not stat.S_ISDIR(root_st.st_mode):
         block('.', 'root_not_directory', 'backup root is not a directory')
         return _scan_result(root, entries, archives, blockers, symlinks,
                             hardlinks, misplaced, unusual_owners,
-                            unsafe_dirs, unsafe_archives, exists=True)
+                            unsafe_dirs, unsafe_archives, state_backup_dirs,
+                            state_files, unsafe_state_files, exists=True)
 
     root_uid, root_gid = int(root_st.st_uid), int(root_st.st_gid)
     allowed_uids = {0, root_uid}
@@ -214,6 +231,43 @@ def scan_tree(root, fs=None):
             'uid': entry['uid'], 'gid': entry['gid'], 'nlink': entry['nlink'],
         })
         return entry
+
+    def scan_state_children(parent_rel, parent_path):
+        for child in fs.listdir(parent_path):
+            child_rel = parent_rel + '/' + child
+            child_path = fs.join(root, child_rel)
+            try:
+                cst = fs.lstat(child_path)
+            except FileNotFoundError:
+                continue
+            cmode = stat.S_IMODE(cst.st_mode)
+            if stat.S_ISLNK(cst.st_mode):
+                entries.append(_entry(child_rel, cst, 'symlink'))
+                symlinks.append(child_rel)
+                block(child_rel, 'symlink', 'symlink is not followed')
+                check_owner(child_rel, cst)
+                continue
+            if stat.S_ISDIR(cst.st_mode):
+                entries.append(_entry(child_rel, cst, 'dir'))
+                if cmode != MODE_DIR:
+                    unsafe_dirs.append(child_rel)
+                check_owner(child_rel, cst)
+                scan_state_children(child_rel, child_path)
+                continue
+            if not stat.S_ISREG(cst.st_mode):
+                entries.append(_entry(child_rel, cst, 'other'))
+                block(child_rel, 'special_file',
+                      'not a regular state backup file')
+                check_owner(child_rel, cst)
+                continue
+            if int(cst.st_nlink) > 1:
+                hardlinks.append(child_rel)
+                block(child_rel, 'hardlink', 'nlink > 1')
+            entries.append(_entry(child_rel, cst, 'file'))
+            state_files.append(child_rel)
+            if cmode != MODE_STATE_FILE:
+                unsafe_state_files.append(child_rel)
+            check_owner(child_rel, cst)
 
     for name in fs.listdir(root):
         rel = name
@@ -246,6 +300,10 @@ def scan_tree(root, fs=None):
         if mode != MODE_DIR:
             unsafe_dirs.append(rel)
         check_owner(rel, st)
+        if STATE_BACKUP_DIR_RE.match(name):
+            state_backup_dirs.append(rel)
+            scan_state_children(rel, path)
+            continue
         for child in fs.listdir(path):
             child_rel = name + '/' + child
             child_path = fs.join(root, child_rel)
@@ -289,22 +347,26 @@ def scan_tree(root, fs=None):
 
     entries.sort(key=lambda item: item['path'])
     archives.sort(key=lambda item: item['path'])
-    for listing in (symlinks, hardlinks, misplaced, unusual_owners,
-                    unsafe_dirs, unsafe_archives):
+    for listing in (state_backup_dirs, state_files, symlinks, hardlinks,
+                    misplaced, unusual_owners, unsafe_dirs, unsafe_archives,
+                    unsafe_state_files):
         listing.sort()
     return _scan_result(root, entries, archives, blockers, symlinks,
                         hardlinks, misplaced, unusual_owners,
-                        unsafe_dirs, unsafe_archives, exists=True)
+                        unsafe_dirs, unsafe_archives, state_backup_dirs,
+                        state_files, unsafe_state_files, exists=True)
 
 
 def _scan_result(root, entries, archives, blockers, symlinks, hardlinks,
                  misplaced, unusual_owners, unsafe_dirs, unsafe_archives,
-                 exists):
+                 state_backup_dirs, state_files, unsafe_state_files, exists):
     return {
         'exists': exists,
         'root': root,
         'entries': entries,
         'archives': archives,
+        'state_backup_dirs': state_backup_dirs,
+        'state_files': state_files,
         'blockers': blockers,
         'symlinks': symlinks,
         'hardlinks': hardlinks,
@@ -312,12 +374,15 @@ def _scan_result(root, entries, archives, blockers, symlinks, hardlinks,
         'unusual_owners': unusual_owners,
         'unsafe_dirs': unsafe_dirs,
         'unsafe_archives': unsafe_archives,
+        'unsafe_state_files': unsafe_state_files,
         'counts': {
             'entries': len(entries),
             'archives': len(archives),
             'dirs': sum(1 for item in entries if item['type'] == 'dir'),
             'protocol_dirs': max(0, sum(1 for item in entries
                                         if item['type'] == 'dir') - 1),
+            'state_backup_dirs': len(state_backup_dirs),
+            'state_files': len(state_files),
             'symlinks': len(symlinks),
             'hardlinks': len(hardlinks),
             'misplaced': len(misplaced),
@@ -332,11 +397,14 @@ def _manifest_from_scan(scan):
         'root': scan['root'],
         'entries': scan['entries'],
         'archives': scan['archives'],
+        'state_backup_dirs': scan['state_backup_dirs'],
+        'state_files': scan['state_files'],
         'blockers': scan['blockers'],
         'symlinks': scan['symlinks'],
         'hardlinks': scan['hardlinks'],
         'misplaced': scan['misplaced'],
         'unusual_owners': scan['unusual_owners'],
+        'unsafe_state_files': scan['unsafe_state_files'],
         'counts': scan['counts'],
     }
 
@@ -346,11 +414,14 @@ def _final_scan_summary(scan):
         'exists': scan['exists'],
         'unsafe_dirs': scan['unsafe_dirs'],
         'unsafe_archives': scan['unsafe_archives'],
+        'unsafe_state_files': scan['unsafe_state_files'],
         'blockers': scan['blockers'],
         'symlinks': scan['symlinks'],
         'hardlinks': scan['hardlinks'],
         'misplaced': scan['misplaced'],
         'unusual_owners': scan['unusual_owners'],
+        'state_backup_dirs': scan['state_backup_dirs'],
+        'state_files': scan['state_files'],
         'counts': scan['counts'],
         'archives': [{'path': a['path'], 'sha256': a['sha256']}
                      for a in scan['archives']],
@@ -369,15 +440,18 @@ def dry_run(root, fs=None):
             'manifest': None,
             'manifest_sha256': None,
             'blockers': [],
+            'state_backup_dirs': [], 'state_files': [],
             'symlinks': [], 'hardlinks': [], 'misplaced': [],
             'unusual_owners': [],
             'unsafe_dirs': [], 'unsafe_archives': [],
+            'unsafe_state_files': [],
             'counts': scan['counts'],
         }
     manifest = _manifest_from_scan(scan)
     if scan['blockers']:
         status = 'blocked'
-    elif scan['unsafe_dirs'] or scan['unsafe_archives']:
+    elif (scan['unsafe_dirs'] or scan['unsafe_archives']
+          or scan['unsafe_state_files']):
         status = 'needs_migration'
     else:
         status = 'clean'
@@ -387,12 +461,15 @@ def dry_run(root, fs=None):
         'manifest': manifest,
         'manifest_sha256': manifest_sha256(manifest),
         'blockers': scan['blockers'],
+        'state_backup_dirs': scan['state_backup_dirs'],
+        'state_files': scan['state_files'],
         'symlinks': scan['symlinks'],
         'hardlinks': scan['hardlinks'],
         'misplaced': scan['misplaced'],
         'unusual_owners': scan['unusual_owners'],
         'unsafe_dirs': scan['unsafe_dirs'],
         'unsafe_archives': scan['unsafe_archives'],
+        'unsafe_state_files': scan['unsafe_state_files'],
         'counts': scan['counts'],
         'archives': [{'path': a['path'], 'sha256': a['sha256']}
                      for a in scan['archives']],
@@ -474,13 +551,13 @@ def _create_rollback_bundle(root, pending, rollback_base, fs, now=None):
     return bundle_dir, digest, None
 
 
-def _pending_changes(entries, archive_paths):
+def _pending_changes(entries, protected_file_paths):
     pending = []
     for entry in entries:
         rel = entry['path']
         if entry['type'] == 'dir' and entry['mode'] != MODE_DIR:
             pending.append((rel, MODE_DIR, entry['mode'], 'dir'))
-        elif entry['type'] == 'file' and rel in archive_paths \
+        elif entry['type'] == 'file' and rel in protected_file_paths \
                 and entry['mode'] != MODE_ARCHIVE:
             pending.append((rel, MODE_ARCHIVE, entry['mode'], 'file'))
     pending.sort(key=lambda item: (0 if item[3] == 'dir' else 1, item[0]))
@@ -553,7 +630,8 @@ def apply_migration(root, expected_manifest=None, rollback_base=None, fs=None,
             )
 
     initial_hashes = dict(before_archives)
-    pending_initial = _pending_changes(before['entries'], set(initial_hashes))
+    initial_files = set(initial_hashes) | set(before['state_files'])
+    pending_initial = _pending_changes(before['entries'], initial_files)
     bundle_dir = None
     rollback_sha = None
     if pending_initial:
@@ -597,7 +675,8 @@ def apply_migration(root, expected_manifest=None, rollback_base=None, fs=None,
                     rollback_manifest_sha256=rollback_sha, changed=changed)
             initial_hashes[rel] = scan_archives[rel]
 
-        pending = _pending_changes(scan['entries'], set(scan_archives))
+        protected_files = set(scan_archives) | set(scan.get('state_files') or [])
+        pending = _pending_changes(scan['entries'], protected_files)
         if not pending:
             final_scan = scan
             break
@@ -619,7 +698,7 @@ def apply_migration(root, expected_manifest=None, rollback_base=None, fs=None,
                 if kind == 'dir' and not stat.S_ISDIR(st.st_mode):
                     raise OSError('expected a directory')
                 if kind == 'file' and not stat.S_ISREG(st.st_mode):
-                    raise OSError('expected a regular archive')
+                    raise OSError('expected a regular file')
                 current_mode = stat.S_IMODE(st.st_mode)
                 if current_mode != target_mode:
                     fs.chmod(path, target_mode)
@@ -659,7 +738,8 @@ def apply_migration(root, expected_manifest=None, rollback_base=None, fs=None,
                 failed_path=sample, rollback_bundle=bundle_dir,
                 rollback_manifest_sha256=rollback_sha, changed=changed,
                 final_scan=_final_scan_summary(final_scan))
-    if final_scan['unsafe_dirs'] or final_scan['unsafe_archives']:
+    if (final_scan['unsafe_dirs'] or final_scan['unsafe_archives']
+            or final_scan['unsafe_state_files']):
         return _error_result(
             root, 'error', 'unsafe_permissions_remain',
             rollback_bundle=bundle_dir,

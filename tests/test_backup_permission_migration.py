@@ -343,6 +343,64 @@ class MigrationTests(MigrationTestCase):
         self.assertEqual(self.fs.chmod_calls, [])
         self.assertEqual(self.fs.modes[ModeFs.key(old)], 0o644)
 
+    def test_awg_container_state_scratch_is_classified_and_migrated(self):
+        state_rel = 'amnezia-awg-20261218-010203'
+        state_dir = os.path.join(self.root, state_rel)
+        os.makedirs(state_dir)
+        self.fs.set_meta(state_dir, 0o755)
+        warp_dir = os.path.join(state_dir, 'warp')
+        os.makedirs(warp_dir)
+        self.fs.set_meta(warp_dir, 0o755)
+        files = {
+            state_rel + '/awg0.conf': os.path.join(state_dir, 'awg0.conf'),
+            state_rel + '/clientsTable': os.path.join(state_dir, 'clientsTable'),
+            state_rel + '/warp/account.toml': os.path.join(warp_dir, 'account.toml'),
+        }
+        for _rel, path in files.items():
+            with open(path, 'w', encoding='utf-8') as handle:
+                handle.write('peer-state')
+            self.fs.set_meta(path, 0o644)
+
+        dry = dry_run(self.root, fs=self.fs)
+        self.assertEqual(dry['status'], 'needs_migration', dry)
+        self.assertEqual(dry['blockers'], [])
+        self.assertEqual(dry['state_backup_dirs'], [state_rel])
+        self.assertEqual(set(dry['state_files']), set(files))
+        self.assertEqual(set(dry['unsafe_state_files']), set(files))
+        applied = apply_migration(self.root, expected_manifest=dry['manifest'],
+                                  rollback_base=self.rollback_base, fs=self.fs)
+        self.assertEqual(applied['status'], 'migrated', applied)
+        self.assertTrue(applied['all_protected'])
+        self.assertEqual(applied['final_scan']['unsafe_dirs'], [])
+        self.assertEqual(applied['final_scan']['unsafe_state_files'], [])
+        self.assertEqual(self.fs.modes[ModeFs.key(state_dir)], 0o700)
+        self.assertEqual(self.fs.modes[ModeFs.key(warp_dir)], 0o700)
+        for path in files.values():
+            self.assertEqual(self.fs.modes[ModeFs.key(path)], 0o600)
+        calls_before = len(self.fs.chmod_calls)
+        second = apply_migration(self.root, expected_manifest=dry['manifest'],
+                                 rollback_base=self.rollback_base, fs=self.fs)
+        self.assertEqual(second['status'], 'unchanged', second)
+        self.assertEqual(len(self.fs.chmod_calls), calls_before)
+        with open(os.path.join(applied['rollback_bundle'], 'manifest.json'),
+                  'r', encoding='utf-8') as handle:
+            rollback = json.load(handle)
+        old_modes = {entry['path']: entry['old_mode'] for entry in rollback['entries']}
+        self.assertEqual(old_modes[state_rel + '/awg0.conf'], 0o644)
+        self.assertEqual(old_modes[state_rel], 0o755)
+
+    def test_symlink_inside_state_scratch_still_blocks(self):
+        state_rel = 'amnezia-awg-20261218-010204'
+        state_dir = os.path.join(self.root, state_rel)
+        os.makedirs(state_dir)
+        self.fs.set_meta(state_dir, 0o700)
+        link = os.path.join(state_dir, 'escape')
+        self.fs.add_symlink(link, '/etc/passwd')
+        dry = dry_run(self.root, fs=self.fs)
+        self.assertEqual(dry['status'], 'blocked', dry)
+        self.assertIn(state_rel + '/escape', dry['symlinks'])
+        self.assertEqual(self.fs.chmod_calls, [])
+
     def test_already_protected_host_is_clean_and_apply_is_unchanged(self):
         self.fs.set_meta(self.root, 0o700)
         proto = self.proto('awg', mode=0o700)
