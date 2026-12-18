@@ -42,6 +42,14 @@ import tempfile
 import threading
 import time
 
+from credential_store import (
+    CredentialError,
+    CredentialStore,
+    ENCRYPTED_STATE_FORMAT,
+    WARP_STATE_CONTEXT,
+    default_key_path,
+)
+
 logger = logging.getLogger(__name__)
 
 # --- constants (single source of truth) -------------------------------------
@@ -465,58 +473,140 @@ def migrate_state(raw):
     return state, changed
 
 
+def _open_state_envelope(envelope, store):
+    if not isinstance(envelope, dict):
+        raise CredentialError('invalid_warp_state_envelope')
+    if envelope.get('format') != ENCRYPTED_STATE_FORMAT:
+        raise CredentialError('unsupported_state_envelope')
+    raw = store.open_bytes(envelope, WARP_STATE_CONTEXT)
+    try:
+        payload = json.loads(raw.decode('utf-8'))
+    except (ValueError, UnicodeError):
+        raise CredentialError('invalid_warp_state_payload') from None
+    if not isinstance(payload, dict):
+        raise CredentialError('invalid_warp_state_payload')
+    return payload
+
+
+def decode_warp_state_document(raw, store):
+    """Validate plaintext or encrypted WARP state bytes with ``store``.
+
+    Used by backup staging before a restored tree is published. Raises
+    CredentialError for malformed or undecryptable envelopes.
+    """
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = json.loads(raw.decode('utf-8'))
+        except (ValueError, UnicodeError):
+            raise CredentialError('invalid_warp_state') from None
+    if not isinstance(raw, dict):
+        raise CredentialError('invalid_warp_state')
+    if 'format' in raw:
+        return _open_state_envelope(raw, store)
+    return raw
+
+
 class WarpStateStore:
-    """Atomic JSON store for operational warp state.
+    """Atomic encrypted JSON store for operational warp state.
 
     Kept separate from ``data.json`` on purpose: dozens of panel writers save
     their own stale ``data.json`` snapshots, so warp records would be silently
-    overwritten. This file has a single writer discipline and tmp+rename
-    atomicity.
+    overwritten. This file has a single writer discipline, an AES-GCM envelope
+    authenticated with the panel credential key and tmp+rename atomicity.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, key_path=None):
         self.path = path
+        if key_path is None:
+            base = str(path)
+            suffix = '.srv_warp_state.json'
+            data_file = base[:-len(suffix)] if base.endswith(suffix) else base
+            key_path = default_key_path(data_file)
+        self._credentials = CredentialStore(key_path)
         self._lock = threading.RLock()
+
+    def _read_existing(self):
+        try:
+            with open(self.path, 'rb') as fh:
+                payload = fh.read()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise CredentialError('warp_state_unreadable') from None
+        try:
+            parsed = json.loads(payload.decode('utf-8'))
+        except (ValueError, UnicodeError):
+            raise CredentialError('invalid_warp_state') from None
+        if not isinstance(parsed, dict):
+            raise CredentialError('invalid_warp_state')
+        return parsed
+
+    def _check_existing_before_save(self):
+        if not os.path.exists(self.path):
+            return
+        raw = self._read_existing()
+        if raw is None:
+            return
+        if 'format' in raw:
+            payload = _open_state_envelope(raw, self._credentials)
+            version = _coerce_state_version(payload)
+            if version is None or version > STATE_VERSION:
+                raise WarpStateUnsupportedVersion(version)
+            return
+        version = _coerce_state_version(raw)
+        if version is None or version > STATE_VERSION:
+            raise WarpStateUnsupportedVersion(version)
 
     def load(self):
         with self._lock:
-            try:
-                with open(self.path, 'r', encoding='utf-8') as fh:
-                    raw = json.load(fh)
-            except (OSError, ValueError):
+            raw = self._read_existing()
+            if raw is None:
                 return _empty_state()
-            if not isinstance(raw, dict):
-                return _empty_state()
-            version = _coerce_state_version(raw)
+            encrypted = 'format' in raw
+            state = (_open_state_envelope(raw, self._credentials)
+                     if encrypted else raw)
+            version = _coerce_state_version(state)
             if version is None or version > STATE_VERSION:
-                state = dict(raw)
+                state = dict(state)
                 if not isinstance(state.get('servers'), dict):
                     state['servers'] = {}
                 state[STATE_VERSION_MARKER] = version
                 return state
-            state, changed = migrate_state(raw)
-            if changed:
+            state, changed = migrate_state(state)
+            if encrypted and not changed:
+                # Already encrypted and normalized: a read never rewrites it.
+                return state
+            try:
+                self.save(state)
+            except OSError:
                 # Read paths must keep working on a read-only or full disk.
-                try:
-                    self.save(state)
-                except OSError:
-                    logger.warning("warp state migration could not be saved",
-                                   exc_info=True)
+                logger.warning("warp state migration could not be saved",
+                               exc_info=True)
             return state
 
     def save(self, state):
         if isinstance(state, dict) and STATE_VERSION_MARKER in state:
             raise WarpStateUnsupportedVersion(state.get(STATE_VERSION_MARKER))
+        if not isinstance(state, dict) or 'format' in state:
+            raise CredentialError('invalid_warp_state_state')
+        payload = json.dumps(state, ensure_ascii=False, sort_keys=True).encode('utf-8')
         directory = os.path.dirname(os.path.abspath(self.path))
         with self._lock:
+            # Refuse to overwrite an unreadable or foreign state before any
+            # temporary file is created.
+            self._check_existing_before_save()
+            envelope = self._credentials.seal_bytes(payload, WARP_STATE_CONTEXT)
+            encoded = json.dumps(envelope, ensure_ascii=False, sort_keys=True)
             os.makedirs(directory, exist_ok=True)
             fd, tmp = tempfile.mkstemp(
                 prefix=os.path.basename(self.path) + '.', suffix='.tmp',
                 dir=directory,
             )
             try:
+                if hasattr(os, 'fchmod'):
+                    os.fchmod(fd, 0o600)
                 with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-                    json.dump(state, fh, ensure_ascii=False, sort_keys=True)
+                    fh.write(encoded)
                     fh.flush()
                     os.fsync(fh.fileno())
                 os.replace(tmp, self.path)

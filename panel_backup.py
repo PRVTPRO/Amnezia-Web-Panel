@@ -1,4 +1,5 @@
 """Bounded panel-state archives. No SSH, live restore or arbitrary host trees."""
+import copy
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
@@ -16,7 +17,7 @@ import zipfile
 import zlib
 
 from peer_recovery import STATE_FILE_LOCK, RecoveryStore, DISASTER_HOLD, digest
-from credential_store import default_key_path
+from credential_store import SETTINGS_SECRET_FIELDS, default_key_path
 
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_TOTAL_BYTES = 128 * 1024 * 1024
@@ -181,6 +182,12 @@ def _require_migrated_content(name, raw):
         for server in state.get('servers', []):
             if isinstance(server, dict) and (server.get('password') or server.get('private_key')):
                 raise BackupError('plaintext_ssh_credentials_require_migration')
+        settings = state.get('settings')
+        if isinstance(settings, dict):
+            for (section, key), _dotted in SETTINGS_SECRET_FIELDS:
+                block = settings.get(section)
+                if isinstance(block, dict) and block.get(key) not in (None, ''):
+                    raise BackupError('plaintext_settings_secrets_require_migration')
     elif name.startswith('state/data.json.recovery/') and name.endswith('.json'):
         record = _json(raw)
         snapshot = record.get('peer_creates_snapshot') if isinstance(record, dict) else None
@@ -320,6 +327,62 @@ def read_archive(path):
 STAGE_CONFIRM = 'STAGE OFFLINE; NODES MUST BE RECONCILED; COUNTERS MAY REWIND'
 
 
+def _validate_restored_secrets(stage, files):
+    """Open every envelope with the key restored from the same archive.
+
+    An archive that carries sealed state without its matching key must never
+    be published, even offline: the panel would generate a fresh key on start
+    and permanently lose the restored secrets.
+    """
+    import credential_store
+    import warp_service
+    data = _json(files['state/data.json'])
+    servers = data.get('servers') if isinstance(data.get('servers'), list) else []
+    ssh_envelopes = [s for s in servers
+                     if isinstance(s, dict) and s.get('ssh_credentials')]
+    settings = data.get('settings') if isinstance(data.get('settings'), dict) else {}
+    settings_envelope = 'secrets' in settings
+    warp_name = 'state/data.json.srv_warp_state.json'
+    warp_raw = files.get(warp_name)
+    warp_envelope = False
+    if warp_raw is not None:
+        warp_doc = _json(warp_raw)
+        warp_envelope = isinstance(warp_doc, dict) and 'format' in warp_doc
+    recovery_envelopes = []
+    for name, raw in files.items():
+        if name.startswith('state/data.json.recovery/') and name.endswith('.json'):
+            record = _json(raw)
+            if isinstance(record, dict):
+                if isinstance(record.get('before_sealed'), dict):
+                    recovery_envelopes.append((record['before_sealed'], 'recovery-before'))
+                snapshot = record.get('peer_creates_snapshot')
+                if isinstance(snapshot, dict) and isinstance(snapshot.get('sealed'), dict):
+                    recovery_envelopes.append((snapshot['sealed'], 'peer-creates-snapshot'))
+    if not (ssh_envelopes or settings_envelope or warp_envelope or recovery_envelopes):
+        return
+    key_name = 'state/data.json.credential.key'
+    if key_name not in files:
+        raise BackupError('credential_key_missing')
+    key_path = stage.joinpath(*key_name.split('/'))
+    store = credential_store.CredentialStore(str(key_path))
+    try:
+        for server in ssh_envelopes:
+            store.resolve(server)
+        if settings_envelope:
+            store.resolve_settings_document(copy.deepcopy(data))
+        if warp_envelope:
+            warp_service.decode_warp_state_document(warp_raw, store)
+        for envelope, context in recovery_envelopes:
+            store.open_bytes(envelope, context)
+    except credential_store.CredentialError as error:
+        code = str(error)
+        if code == 'mixed_credential_formats':
+            raise BackupError('mixed_credential_formats') from None
+        if code in ('state_decryption_failed', 'credential_decryption_failed'):
+            raise BackupError('credential_key_mismatch') from None
+        raise BackupError('invalid_restored_envelope') from None
+
+
 def stage_restore(archive, destination, confirmation):
     """New private tree only. Never overwrite current state, trust or journals.
 
@@ -347,6 +410,7 @@ def stage_restore(archive, destination, confirmation):
                 stage.joinpath(*parts[:depth]).mkdir(mode=0o700, exist_ok=True)
             from peer_recovery import atomic_bytes
             atomic_bytes(target, raw)
+        _validate_restored_secrets(stage, files)
         data_file = stage / 'state/data.json'
         before = data_file.read_bytes()
         data = _json(before)
