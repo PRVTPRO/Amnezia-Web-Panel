@@ -2068,7 +2068,7 @@
             if (updateButton) updateButton.disabled = false;
             const cancelButton = document.getElementById('awgPluginCancel-' + component);
             if (cancelButton) cancelButton.remove();
-            if (data.state === 'success') {
+            if (data.state === 'success' || data.state === 'reboot_required') {
                 setAwgProgress(component, 10, 10, 100, false);
             }
             if (data.state === 'failed' || data.state === 'cancelled') {

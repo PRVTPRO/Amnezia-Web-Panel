@@ -68,7 +68,7 @@ def _install_commands(commands):
 
 def kernel_handler(*, kernel=KVER, headers='yes', dkms='yes', gcc='yes',
                    make='yes', git='yes', manager='apt-get', secure_boot='',
-                   install=None, depends='', kernels_with_headers=''):
+                   install=None, depends='', kernels_with_headers='', refs='0'):
     """Scripted host state for preflight, dependency installation and update.
 
     Flags start as the *current* state.  A successful package install updates
@@ -86,7 +86,7 @@ def kernel_handler(*, kernel=KVER, headers='yes', dkms='yes', gcc='yes',
     def handler(command):
         # preflight probes
         if 'awk' in command and '/proc/modules' in command:
-            return ('0', '', 0)
+            return (refs, '', 0)
         if 'for m in apt-get' in command:
             return (manager or '', '', 0)
         if 'mokutil --sb-state' in command:
@@ -338,18 +338,18 @@ class OutdatedKernelTests(unittest.TestCase):
     def test_installed_headers_for_another_kernel_build_and_require_reboot(self):
         ssh = FakeSSH(kernel_handler(
             headers='no', install=self._failing_headers,
-            kernels_with_headers='6.1.0-56-amd64\n',
-            depends='linux-headers-6.1.0-56-amd64',
+            kernels_with_headers='6.12.114+deb13-amd64\n',
+            depends='linux-headers-6.12.114+deb13-amd64',
         ))
 
         result = AwgPluginUpdater(ssh).update(KERNEL_MODULE, NEW)
 
         self.assertEqual(result['state'], 'reboot_required')
-        self.assertEqual(result['target_kernel'], '6.1.0-56-amd64')
+        self.assertEqual(result['target_kernel'], '6.12.114+deb13-amd64')
         self.assertEqual(result['installed'], NEW)
         self.assertTrue(ssh.find('git clone'))
-        self.assertTrue(ssh.find('dkms build amneziawg/%s -k 6.1.0-56-amd64' % NEW))
-        self.assertTrue(ssh.find('dkms install amneziawg/%s -k 6.1.0-56-amd64' % NEW))
+        self.assertTrue(ssh.find('dkms build amneziawg/%s -k 6.12.114+deb13-amd64' % NEW))
+        self.assertTrue(ssh.find('dkms install amneziawg/%s -k 6.12.114+deb13-amd64' % NEW))
         self.assertFalse(ssh.find('modprobe -r'))
         self.assertFalse(ssh.find('modprobe -n'))
 
@@ -391,15 +391,48 @@ class OutdatedKernelTests(unittest.TestCase):
 
         ssh = FakeSSH(kernel_handler(
             headers='no', install=install,
-            kernels_with_headers='6.1.0-56-amd64\n',
+            kernels_with_headers='6.12.114+deb13-amd64\n',
         ))
 
         result = AwgPluginUpdater(ssh).update(KERNEL_MODULE, NEW)
 
         self.assertEqual(result['state'], 'reboot_required')
-        self.assertEqual(result['target_kernel'], '6.1.0-56-amd64')
-        self.assertTrue(ssh.find('dkms build amneziawg/%s -k 6.1.0-56-amd64' % NEW))
+        self.assertEqual(result['target_kernel'], '6.12.114+deb13-amd64')
+        self.assertTrue(ssh.find('dkms build amneziawg/%s -k 6.12.114+deb13-amd64' % NEW))
         self.assertFalse(ssh.find('modprobe -r'))
+
+    def test_older_kernel_headers_are_ignored(self):
+        ssh = FakeSSH(kernel_handler(
+            headers='no', install=self._failing_headers,
+            kernels_with_headers='6.1.0-56-amd64\n',
+        ))
+
+        with self.assertRaises(PluginUpdateError) as ctx:
+            AwgPluginUpdater(ssh).update(KERNEL_MODULE, NEW)
+
+        self.assertEqual(ctx.exception.code, 'preflight_failed')
+        self.assertFalse(ssh.find('git clone'))
+
+    def test_other_kernel_build_does_not_require_interruption(self):
+        ssh = FakeSSH(kernel_handler(
+            headers='no', install=self._failing_headers, refs='1',
+            kernels_with_headers='6.12.114+deb13-amd64\n',
+        ))
+
+        result = AwgPluginUpdater(ssh).update(
+            KERNEL_MODULE, NEW, allow_interrupt=False)
+
+        self.assertEqual(result['state'], 'reboot_required')
+        self.assertEqual(result['target_kernel'], '6.12.114+deb13-amd64')
+
+    def test_running_kernel_path_still_requires_confirmation(self):
+        ssh = FakeSSH(kernel_handler(refs='1'))
+
+        with self.assertRaises(PluginUpdateError) as ctx:
+            AwgPluginUpdater(ssh).update(KERNEL_MODULE, NEW, allow_interrupt=False)
+
+        self.assertEqual(ctx.exception.code, 'requires_confirmation')
+        self.assertFalse(ssh.find('git clone'))
 
     def test_no_hint_when_the_repositories_match_the_running_kernel(self):
         ssh = FakeSSH(kernel_handler(

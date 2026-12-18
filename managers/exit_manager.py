@@ -320,6 +320,9 @@ fi
         if obfuscation and awg3:
             module = self._host_awg_module_version()
             if not self._module_supports_awg3(module):
+                # Fail on an infeasible MTU budget before installing packages or
+                # building the kernel module.
+                mtu_or_fail(transit_mtu(generate_transit_params(awg3=bool(awg3))))
                 ok, _installed, error = self._ensure_awg3_kernel_module(results)
                 if not ok:
                     return {'status': 'error', 'message': error}
