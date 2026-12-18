@@ -150,6 +150,10 @@ from connection_service import (
     self_service_protocol_choices,
 )
 import panel_storage
+import auth_throttle as auth_throttle_module
+import client_ip_registry
+
+CLIENT_IP_UNKNOWN = client_ip_registry.CLIENT_IP_UNKNOWN
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -404,14 +408,165 @@ def _is_loopback_ip(value):
         return False
 
 
+def _first_forwarded_for(headers):
+    """First X-Forwarded-For token from Headers, dict or raw mapping."""
+    if not headers:
+        return ''
+    value = None
+    if hasattr(headers, 'get'):
+        value = headers.get('x-forwarded-for')
+        if value is None:
+            value = headers.get('X-Forwarded-For')
+    if value is None and hasattr(headers, 'items'):
+        for key, item in headers.items():
+            name = key.decode('latin1') if isinstance(key, (bytes, bytearray)) else str(key)
+            if name.lower() == 'x-forwarded-for':
+                value = item
+                break
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode('latin1', 'ignore')
+    if not value:
+        return ''
+    return str(value).split(',')[0].strip()
+
+
+def _resolve_scope_client_ip(scope):
+    """Resolve the canonical caller IP for an ASGI scope.
+
+    In PANEL_FRONT=1 mode an external X-Forwarded-For is never trusted: only
+    an active loopback relay record from the process-local registry wins.
+    Without it the request is `client_ip_unknown` (fail-closed).  Direct mode
+    keeps the legacy reverse-proxy rule for a loopback peer, with validation.
+    """
+    client = scope.get('client')
+    peer_host = peer_port = None
+    if isinstance(client, (tuple, list)) and len(client) >= 2:
+        peer_host, peer_port = client[0], client[1]
+    elif client is not None:
+        peer_host = getattr(client, 'host', None)
+        peer_port = getattr(client, 'port', None)
+    canonical_peer = client_ip_registry.canonical_ip(peer_host)
+    loopback = (canonical_peer is not None
+                and client_ip_registry.is_loopback_ip(canonical_peer))
+    front_mode = os.environ.get('PANEL_FRONT') == '1'
+    forwarded = ''
+    for name, value in scope.get('headers') or []:
+        header_name = (name.decode('latin1') if isinstance(name, (bytes, bytearray))
+                       else str(name)).lower()
+        if header_name == 'x-forwarded-for':
+            raw = (value.decode('latin1', 'ignore')
+                   if isinstance(value, (bytes, bytearray)) else str(value))
+            forwarded = raw.split(',')[0].strip()
+            break
+
+    trusted_xff = None
+    if front_mode:
+        if loopback and peer_port is not None:
+            try:
+                port_number = int(peer_port)
+            except (TypeError, ValueError):
+                port_number = None
+            recorded = (client_ip_registry.connection_registry.lookup(
+                (canonical_peer, port_number)) if port_number is not None else None)
+            if recorded:
+                resolved = client_ip_registry.canonical_ip(recorded)
+                if resolved:
+                    trusted_xff = resolved
+                else:
+                    resolved = CLIENT_IP_UNKNOWN
+            else:
+                resolved = CLIENT_IP_UNKNOWN
+        else:
+            # A public direct peer cannot change its identity with a header.
+            resolved = canonical_peer or CLIENT_IP_UNKNOWN
+    elif loopback:
+        valid_forwarded = client_ip_registry.canonical_ip(forwarded)
+        if valid_forwarded:
+            resolved = trusted_xff = valid_forwarded
+        else:
+            resolved = canonical_peer
+    else:
+        resolved = canonical_peer or str(peer_host or '')
+    return resolved, trusted_xff
+
+
+def _normalize_scope_client_ip(scope):
+    resolved, trusted_xff = _resolve_scope_client_ip(scope)
+    headers = []
+    for name, value in scope.get('headers') or []:
+        header_name = (name.decode('latin1') if isinstance(name, (bytes, bytearray))
+                       else str(name)).lower()
+        if header_name == 'x-forwarded-for':
+            continue
+        headers.append((name, value))
+    if trusted_xff:
+        headers.append((b'x-forwarded-for', trusted_xff.encode('ascii')))
+    normalized = dict(scope)
+    normalized['headers'] = headers
+    state = dict(scope.get('state') or {})
+    state['client_ip'] = resolved
+    normalized['state'] = state
+    return normalized
+
+
+class ClientIpMiddleware:
+    """Early ASGI normalization before panel-access, auth and limiter."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get('type') in ('http', 'websocket'):
+            scope = _normalize_scope_client_ip(scope)
+        await self.app(scope, receive, send)
+
+
 def _request_client_ip(request):
-    """Caller address. X-Forwarded-For is honoured only when the immediate
-    peer is loopback (a local reverse proxy); a public peer could forge it."""
-    peer = request.client.host if request.client else ''
-    forwarded = (request.headers.get('x-forwarded-for') or '').split(',')[0].strip()
-    if forwarded and _is_loopback_ip(peer):
-        return forwarded
-    return str(peer or '')
+    """Canonical caller address from the early middleware or its fallback."""
+    state = getattr(request, 'state', None)
+    if state is not None:
+        state_ip = getattr(state, 'client_ip', None)
+        if state_ip:
+            canonical = client_ip_registry.canonical_ip(state_ip)
+            if canonical:
+                return canonical
+            if state_ip == CLIENT_IP_UNKNOWN:
+                return CLIENT_IP_UNKNOWN
+            return str(state_ip)
+    client = getattr(request, 'client', None)
+    peer = ''
+    peer_port = None
+    if isinstance(client, (tuple, list)) and client:
+        peer = client[0] or ''
+        if len(client) > 1:
+            peer_port = client[1]
+    elif client is not None:
+        peer = getattr(client, 'host', None) or ''
+        peer_port = getattr(client, 'port', None)
+    canonical_peer = client_ip_registry.canonical_ip(peer)
+    front_mode = os.environ.get('PANEL_FRONT') == '1'
+    if front_mode:
+        if (canonical_peer is not None
+                and client_ip_registry.is_loopback_ip(canonical_peer)):
+            if peer_port is not None:
+                try:
+                    recorded = client_ip_registry.connection_registry.lookup(
+                        (canonical_peer, int(peer_port)))
+                except (TypeError, ValueError):
+                    recorded = None
+                if recorded:
+                    return (client_ip_registry.canonical_ip(recorded)
+                            or CLIENT_IP_UNKNOWN)
+            return CLIENT_IP_UNKNOWN
+        return canonical_peer or CLIENT_IP_UNKNOWN
+    if (canonical_peer is not None
+            and client_ip_registry.is_loopback_ip(canonical_peer)):
+        valid_forwarded = client_ip_registry.canonical_ip(
+            _first_forwarded_for(getattr(request, 'headers', None)))
+        if valid_forwarded:
+            return valid_forwarded
+        return canonical_peer
+    return canonical_peer or str(peer or '')
 
 
 def _host_header_name(value):
@@ -482,6 +637,36 @@ def _panel_access_gate(request):
         if not _ip_allowed(client_ip, entries):
             return _panel_access_denied('ip')
     return None
+
+
+async def auth_throttle_middleware(request, call_next):
+    """Soft per-IP pause before the two password auth routes.
+
+    Registered before panel_access_middleware (so panel-access is outer and
+    denies first) and inside the early IP normalization.  The delay is
+    evaluated before the handler (before the password check) and awaited
+    without blocking the event loop.  A failure is recorded only when the
+    route itself reports a completed wrong-password 401.
+    """
+    scope_name = auth_throttle_module.auth_route_scope(
+        request.method, request.url.path)
+    if scope_name is None:
+        return await call_next(request)
+    client_ip = _request_client_ip(request)
+    decision = auth_throttle_module.auth_throttle.check(scope_name, client_ip)
+    request.state._auth_throttle_client_ip = client_ip
+    request.state._auth_share_captcha_required = bool(
+        decision.captcha_required) if scope_name == 'share' else False
+    if decision.delay > 0:
+        await auth_throttle_module.sleep(decision.delay)
+    response = await call_next(request)
+    if (response.status_code == 401
+            and getattr(request.state, '_auth_password_failed', False)):
+        auth_throttle_module.auth_throttle.record_failure(scope_name, client_ip)
+    return response
+
+
+app.middleware('http')(auth_throttle_middleware)
 
 
 @app.middleware("http")
@@ -655,6 +840,10 @@ class TextGZipMiddleware:
 
 app.add_middleware(TextGZipMiddleware, minimum_size=1024, compresslevel=6)
 app.add_middleware(CompressionGate)
+
+# Registered last so Starlette wraps it outermost: IP normalization runs
+# before panel-access, SessionMiddleware/actor cache and the auth throttle.
+app.add_middleware(ClientIpMiddleware)
 
 class CachedStaticFiles(StaticFiles):
     """Static assets that carry ?v=<static mtime> (see static_version()) change
@@ -4663,6 +4852,7 @@ class ShareSetupRequest(BaseModel):
 
 class ShareAuthRequest(BaseModel):
     password: str
+    captcha: Optional[str] = None
 
 
 class TunnelStartRequest(BaseModel):
@@ -6119,6 +6309,10 @@ def api_login(request: Request, req: LoginRequest):
             request.session['user_id'] = u['id']
             return {'status': 'success', 'role': u['role']}
     lang = request.cookies.get('lang', 'ru')
+    try:
+        request.state._auth_password_failed = True
+    except Exception:
+        pass
     return JSONResponse({'error': _t('invalid_login', lang)}, status_code=401)
 
 
@@ -6185,9 +6379,13 @@ def _panel_host_allowlist(request):
             allowed.add(base_host.lower())
     except Exception:
         pass
-    # Client IP as a hostname (for direct IP access)
+    # Client IP as a hostname (for direct IP access); behind the front this
+    # is the normalized real client address, not the loopback relay.
     if request.client and request.client.host:
         allowed.add(request.client.host.lower())
+    client_ip = _request_client_ip(request)
+    if client_ip and client_ip != CLIENT_IP_UNKNOWN:
+        allowed.add(client_ip.lower())
     # PANEL_HOST env var (comma-separated, whitespace stripped)
     panel_host_env = os.environ.get('PANEL_HOST', '')
     for h in panel_host_env.split(','):
@@ -17204,10 +17402,18 @@ def share_page(token: str, request: Request):
         return HTMLResponse(f"<h1>{_t('share_not_found', lang)}</h1><p>{_t('share_not_found_desc', lang)}</p>", status_code=404)
     
     need_password = not _share_session_authorized(user, request)
+    share_captcha_required = False
+    if need_password:
+        from auth_throttle import auth_throttle as _throttle, request_client_ip as _request_ip
+        client_key = _request_ip(request)
+        if client_key:
+            share_captcha_required = bool(
+                _throttle.check('share', client_key).captcha_required)
     
     return tpl(request, 'user_share.html', 
                share_user=user, 
                need_password=need_password, 
+               share_captcha_required=share_captcha_required,
                token=token)
 
 
@@ -17217,12 +17423,33 @@ def api_share_auth(token: str, req: ShareAuthRequest, request: Request):
     user = next((u for u in data['users'] if u.get('share_token') == token), None)
     if not user or not user.get('share_enabled'):
         return JSONResponse({'error': 'Link expired or disabled'}, status_code=404)
+
+    already_authorized = _share_session_authorized(user, request)
+    captcha_required = False
+    if not already_authorized:
+        from auth_throttle import auth_throttle as _throttle, request_client_ip as _request_ip
+        state = getattr(request, 'state', None)
+        if state is not None and hasattr(state, '_auth_share_captcha_required'):
+            captcha_required = bool(state._auth_share_captcha_required)
+        else:
+            client_key = _request_ip(request)
+            captcha_required = bool(
+                _throttle.check('share', client_key).captcha_required) if client_key else False
+    lang = request.cookies.get('lang', 'ru')
+    if captcha_required:
+        from captcha_challenges import captcha_challenges as _challenges
+        challenge_id = request.session.pop('captcha_challenge_id', None)
+        if not _challenges.consume(challenge_id, getattr(req, 'captcha', None)):
+            return JSONResponse({'error': _t('invalid_captcha', lang)}, status_code=400)
     
     if verify_password(req.password, user.get('share_password_hash', '')):
         request.session[f'share_auth_{token}'] = user.get('share_auth_revision', 0)
         return {'status': 'success'}
     else:
-        lang = request.cookies.get('lang', 'ru')
+        try:
+            request.state._auth_password_failed = True
+        except Exception:
+            pass
         return JSONResponse({'error': _t('wrong_share_password', lang)}, status_code=401)
 
 
@@ -19128,6 +19355,10 @@ if __name__ == '__main__':
         # uvicorn's own "server: uvicorn" header fingerprints the panel; the
         # public front answers like an empty nginx instead.
         "server_header": False,
+        # Never let uvicorn's ProxyHeadersMiddleware overwrite scope['client']
+        # with a client-supplied X-Forwarded-For before our own early ASGI
+        # middleware resolves the address through the front registry.
+        "proxy_headers": False,
     }
     # s3 mode bounds uvicorn's graceful shutdown so the final S3 flush fits the pod's grace period.
     uvicorn_kwargs.update(panel_storage.uvicorn_overrides())
