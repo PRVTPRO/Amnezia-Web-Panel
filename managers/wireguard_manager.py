@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives import serialization
 from managers.clients_table import save_clients_table
 from managers.awg_manager import ICMP_ECHO_ALLOW_SCRIPT
+from managers.client_config_sync import sync_saved_client_config
 from managers import split_tunnel
 from managers.torrent_guard import TorrentGuard
 from managers import docker_image_cleanup
@@ -957,7 +958,31 @@ PersistentKeepalive = 25
 
         ud = client.get('userData', {})
         if ud.get('customConfig'):
-            return split_tunnel.apply_to_config(ud['customConfig'])
+            # Refresh server-owned fields of an old saved config: Endpoint,
+            # server PublicKey and PresharedKey. User fields stay as saved.
+            server_pub_key = None
+            try:
+                server_pub_key = self._get_server_public_key()
+            except Exception:
+                server_pub_key = None
+            psk = ud.get('psk', '') or None
+            if psk is None:
+                try:
+                    psk = self._get_server_psk()
+                except Exception:
+                    psk = None
+            target_port = public_port or port
+            if target_port is None:
+                try:
+                    target_port = self._get_listen_port()
+                except Exception:
+                    target_port = None
+            endpoint = (f'{server_host}:{target_port}'
+                        if server_host and target_port else None)
+            synced = sync_saved_client_config(
+                ud['customConfig'], endpoint=endpoint,
+                server_pub_key=server_pub_key, psk=psk)
+            return split_tunnel.apply_to_config(synced)
         client_priv_key = ud.get('clientPrivateKey', '')
         client_ip = ud.get('clientIp', '')
         psk = ud.get('psk', '')
