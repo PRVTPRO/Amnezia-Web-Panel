@@ -350,6 +350,13 @@ class ProxyStatusApiTests(unittest.TestCase):
         with open(panel.DATA_FILE, 'w', encoding='utf-8') as handle:
             json.dump(data, handle)
 
+    def _set_socks_log_format(self, value):
+        with open(panel.DATA_FILE, encoding='utf-8') as handle:
+            data = json.load(handle)
+        data['servers'][0]['protocols']['socks5']['log_format'] = value
+        with open(panel.DATA_FILE, 'w', encoding='utf-8') as handle:
+            json.dump(data, handle)
+
     def _ok_manager(self):
         manager = mock.Mock()
         manager.apply.return_value = {'status': 'success', 'log': ['applied'],
@@ -377,6 +384,65 @@ class ProxyStatusApiTests(unittest.TestCase):
         self.assertEqual(manager.apply.call_count, 1)
         applied = manager.apply.call_args.args[0]
         self.assertEqual([a['login'] for a in applied], ['alex_laptop', 'phone'])
+
+    def test_create_account_migrates_legacy_log_format(self):
+        """Хранимая буква ротации не ломает создание учётки и мигрирует."""
+        self._set_socks_log_format('L')
+        manager = self._ok_manager()
+        with mock.patch.object(panel, 'get_ssh', return_value=mock.Mock()), \
+                mock.patch.object(panel, 'get_protocol_manager', return_value=manager):
+            response = self.client.post('/api/servers/0/proxy/accounts', json={
+                'login': 'phone', 'password': 'phone-pw', 'type': 'socks5',
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(manager.apply.call_count, 1)
+        options = manager.apply.call_args.kwargs['options']
+        self.assertEqual(options['log_format'], panel.PROXY_DEFAULT_LOG_FORMAT)
+        record = self._servers()[0]['protocols']['socks5']
+        self.assertEqual(record['log_format'], panel.PROXY_DEFAULT_LOG_FORMAT)
+        self.assertEqual([a['login'] for a in record['accounts']],
+                         ['alex_laptop', 'phone'])
+
+    def test_apply_error_keeps_legacy_log_format_unchanged(self):
+        self._set_socks_log_format('L')
+        manager = self._ok_manager()
+        manager.apply.return_value = {'status': 'error', 'message': 'порт занят'}
+        with mock.patch.object(panel, 'get_ssh', return_value=mock.Mock()), \
+                mock.patch.object(panel, 'get_protocol_manager', return_value=manager):
+            response = self.client.post('/api/servers/0/proxy/accounts', json={
+                'login': 'phone', 'password': 'x', 'type': 'socks5',
+            })
+        self.assertEqual(response.status_code, 400, response.text)
+        record = self._servers()[0]['protocols']['socks5']
+        self.assertEqual(record['log_format'], 'L')
+        self.assertEqual([a['login'] for a in record['accounts']],
+                         ['alex_laptop'])
+
+    def test_status_normalizes_legacy_log_format(self):
+        self._set_socks_log_format('L')
+        fake_ssh = mock.Mock()
+        manager = self._ok_manager()
+        manager.get_server_status.return_value = {
+            'container_exists': True, 'container_running': True,
+            'port': 1080, 'http_port': 8312, 'http_enabled': True,
+        }
+        manager.read_stats.return_value = ({}, {})
+        with mock.patch.object(panel, 'get_ssh', return_value=fake_ssh), \
+                mock.patch.object(panel, 'get_protocol_manager', return_value=manager):
+            response = self.client.get('/api/servers/0/proxy/status')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['log_format'],
+                         panel.PROXY_DEFAULT_LOG_FORMAT)
+
+    def test_status_without_installed_proxy_normalizes_legacy_log_format(self):
+        self._replace_protocols({'socks5': {'installed': False,
+                                            'log_format': 'L'}})
+        with mock.patch.object(panel, 'get_ssh') as get_ssh:
+            response = self.client.get('/api/servers/0/proxy/status')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['log_format'],
+                         panel.PROXY_DEFAULT_LOG_FORMAT)
+        get_ssh.assert_not_called()
 
     def test_duplicate_login_is_rejected_before_apply(self):
         manager = self._ok_manager()
@@ -754,6 +820,42 @@ class ProxyListenerSettingsTests(unittest.TestCase):
                 settings, _ = panel.proxy_instance_settings(
                     {'log_format': fmt}, {})
                 self.assertEqual(settings['log_format'], fmt)
+
+
+class ProxyLegacyLogFormatTests(unittest.TestCase):
+    """Старые буквы ротации в log_format → дефолтный формат строки."""
+
+    LEGACY = ('D', 'L', 'E', 'H', 'W', 'M', 'Y', 'C')
+
+    def test_legacy_rotate_set_matches_manager(self):
+        self.assertEqual(panel.PROXY_LEGACY_LOG_ROTATE, set(self.LEGACY))
+
+    def test_legacy_or_empty_values_become_default(self):
+        for value in self.LEGACY + ('', None, '  '):
+            with self.subTest(value=value):
+                settings, options = panel.proxy_instance_settings(
+                    {'log_format': value}, {})
+                self.assertEqual(settings['log_format'],
+                                 panel.PROXY_DEFAULT_LOG_FORMAT)
+                self.assertEqual(options['log_format'],
+                                 panel.PROXY_DEFAULT_LOG_FORMAT)
+                settings, options = panel.proxy_instance_settings(
+                    {}, {'log_format': value})
+                self.assertEqual(settings['log_format'],
+                                 panel.PROXY_DEFAULT_LOG_FORMAT)
+                self.assertEqual(options['log_format'],
+                                 panel.PROXY_DEFAULT_LOG_FORMAT)
+
+    def test_custom_format_without_traffic_variables_still_rejected(self):
+        for fmt in ('L%Y-%m-%d %H:%M:%S %I %O',
+                    'L%Y-%m-%d %H:%M:%S %U %O',
+                    'L%Y-%m-%d %H:%M:%S %U %I',
+                    'L%Y-%m-%d %H:%M:%S'):
+            for payload, existing in (({'log_format': fmt}, {}),
+                                      ({}, {'log_format': fmt})):
+                with self.subTest(fmt=fmt, existing=bool(existing)), \
+                        self.assertRaises(ValueError):
+                    panel.proxy_instance_settings(payload, existing)
 
 
 class ProxyCounterTests(unittest.TestCase):
