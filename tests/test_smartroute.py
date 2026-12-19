@@ -1068,6 +1068,25 @@ class ManagerFlowTests(unittest.TestCase):
         self.assertIn('last_trigger', status)
         self.assertEqual(status['instances'], ['amnezia-awg2', 'amnezia-awg3'])
 
+    def test_host_status_prefers_aggregate_timestamp_over_legacy_updated_at(self):
+        ssh = FakeSSH()
+        ssh.hs_status_text = (
+            '{"prefixes_v4": 8000, "prefixes_v6": 300, '
+            '"updated_at": "2026-11-29T17:19:05", '
+            '"last_aggregate_at": "2026-12-19T11:24:56Z", "error": null}')
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(status['updated_at'], '2026-12-19T11:24:56Z')
+        self.assertEqual(status['status']['updated_at'], '2026-12-19T11:24:56Z')
+
+    def test_host_status_falls_back_when_aggregate_timestamp_is_empty(self):
+        ssh = FakeSSH()
+        ssh.hs_status_text = (
+            '{"prefixes_v4": 8000, "prefixes_v6": 300, '
+            '"updated_at": "2026-11-29T17:19:05", '
+            '"last_aggregate_at": "  ", "error": null}')
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(status['updated_at'], '2026-11-29T17:19:05')
+
     def test_host_status_reports_unarmed_timer(self):
         # An "active" timer with no next elapse (host-a 2026-11-19) must not look
         # healthy: the panel shows green otherwise while nothing re-applies.
