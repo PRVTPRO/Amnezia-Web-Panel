@@ -225,7 +225,11 @@ backup_dir={backup_dir_q}
 warp_throwaway={warp_throwaway_q}
 timestamp=$(date -u +%Y%m%dT%H%M%SZ)
 work_dir=$(mktemp -d /tmp/amnezia-backup-${{safe_proto}}.XXXXXX)
-cleanup() {{ rm -rf "$work_dir"; }}
+archive_tmp=""
+cleanup() {{
+  if [ -n "$archive_tmp" ]; then rm -f -- "$archive_tmp"; fi
+  rm -rf "$work_dir"
+}}
 trap cleanup EXIT
 mkdir -p -m 0700 -- "$backup_root" "$backup_dir"
 chmod 0700 -- "$backup_root" "$backup_dir"
@@ -350,10 +354,13 @@ for c in {containers_words}; do
   fi
 done
 archive="$backup_dir/${{safe_proto}}-${{timestamp}}.tar.gz"
-archive_tmp="$work_dir/archive.tar.gz"
+# Временный архив создаётся ВНЕ $work_dir: файл внутри архивируемого каталога
+# меняет его содержимое/mtime, и tar завершается с "file changed as we read it".
+archive_tmp=$(mktemp "$backup_dir/.${{safe_proto}}-${{timestamp}}.XXXXXX")
 tar -C "$work_dir" -czf "$archive_tmp" .
 chmod 0600 -- "$archive_tmp"
 mv -- "$archive_tmp" "$archive"
+archive_tmp=""
 printf '%s\n' "$archive"
 """.strip()
 
