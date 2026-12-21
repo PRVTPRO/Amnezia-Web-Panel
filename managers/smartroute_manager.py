@@ -3140,6 +3140,14 @@ class SmartRouteManager:
                       % codes.get('STATUS')}
         else:
             status = {}
+        # The legacy smartroute-update.sh writes updated_at when it rebuilds
+        # the old base lists, while the nightly aggregator rebuilds the live
+        # merged RU list and records last_aggregate_at.  Prefer the aggregator
+        # timestamp so the UI's "Updated" line reflects the live list.
+        aggregate_updated_at = status.get('last_aggregate_at')
+        if (isinstance(aggregate_updated_at, str)
+                and aggregate_updated_at.strip()):
+            status['updated_at'] = aggregate_updated_at.strip()
         next_run = ''
         if 'NEXT' in sections and codes.get('NEXT') == 0 \
                 and sections['NEXT'].strip():
