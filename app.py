@@ -2232,6 +2232,9 @@ PROXY_DEFAULT_HTTP_PORT = 8312
 PROXY_DEFAULT_DNS = ['8.8.8.8', '1.1.1.1']
 PROXY_DEFAULT_LOG_ROTATE_DAYS = 30
 PROXY_DEFAULT_LOG_FORMAT = 'L%Y-%m-%d %H:%M:%S %U %I %O %N'
+# Старые записи хранили в log_format голую букву типа ротации (селект D/L/E).
+# Набор совпадает с `_LOG_ROTATE_ONLY` в managers/socks5_manager.py.
+PROXY_LEGACY_LOG_ROTATE = {'D', 'L', 'E', 'H', 'W', 'M', 'Y', 'C'}
 # Учётка «в сети», если в логе 3proxy была активность не дольше 3 минут —
 # тот же порог, по которому пиры Amnezia считаются онлайн (свежий handshake).
 PROXY_ONLINE_SECONDS = 180
@@ -2249,6 +2252,18 @@ PROXY_ACCOUNT_FIELDS = (
     'quota_mb', 'quota_period', 'counter_in', 'counter_out', 'parent',
     'created_at',
 )
+
+
+def _normalize_proxy_log_format(value):
+    """Пустое значение или старая буква ротации → дефолтный формат строки.
+
+    3proxy не пишет лог с `logformat "L"`, поэтому legacy-значение из
+    data.json молча мигрирует в PROXY_DEFAULT_LOG_FORMAT.
+    """
+    text = str(value if value is not None else '').strip()
+    if not text or text in PROXY_LEGACY_LOG_ROTATE:
+        return PROXY_DEFAULT_LOG_FORMAT
+    return text
 
 
 def _proxy_strip_brackets(value):
@@ -2633,8 +2648,8 @@ def proxy_instance_settings(payload, existing=None):
     rotate = _proxy_optional_int(
         pick('log_rotate_days', existing.get('log_rotate_days')),
         'log_rotate_days', 1, 3650) or PROXY_DEFAULT_LOG_ROTATE_DAYS
-    log_format = str(pick('log_format', existing.get('log_format')) or '').strip() \
-        or PROXY_DEFAULT_LOG_FORMAT
+    log_format = _normalize_proxy_log_format(
+        pick('log_format', existing.get('log_format')))
     if len(log_format) > 200 or any(ch in log_format for ch in ('"', '\\', '\n', '\r')):
         raise ValueError('log_format: недопустимые символы')
     # Парсер статистики читает строку «дата время <логин> <in> <out>»: без
@@ -11592,6 +11607,10 @@ def _proxy_apply_accounts(server, record, accounts):
     if not isinstance(result, dict) or result.get('status') != 'success':
         message = (result or {}).get('message') or 'Failed to apply proxy settings'
         raise ProxyApplyError(message)
+    # Legacy-формат мигрирует в data.json только после успешного apply:
+    # вызывающий эндпоинт сохранит запись, а при ошибке состояние не меняется.
+    if record.get('log_format') != settings['log_format']:
+        record['log_format'] = settings['log_format']
     return result
 
 
@@ -11648,7 +11667,8 @@ def api_proxy_status(request: Request, server_id: int, protocol: str = 'socks5')
                 'maxconn': record.get('maxconn'),
                 'log_rotate_days': record.get('log_rotate_days')
                 or PROXY_DEFAULT_LOG_ROTATE_DAYS,
-                'log_format': record.get('log_format') or PROXY_DEFAULT_LOG_FORMAT,
+                'log_format': _normalize_proxy_log_format(
+                    record.get('log_format')),
                 'accounts': [proxy_account_view(server, protocol, account)
                              for account in accounts],
             }
@@ -11686,7 +11706,8 @@ def api_proxy_status(request: Request, server_id: int, protocol: str = 'socks5')
             'maxconn': record.get('maxconn'),
             'log_rotate_days': record.get('log_rotate_days')
             or PROXY_DEFAULT_LOG_ROTATE_DAYS,
-            'log_format': record.get('log_format') or PROXY_DEFAULT_LOG_FORMAT,
+            'log_format': _normalize_proxy_log_format(
+                record.get('log_format')),
             'accounts': [proxy_account_view(server, protocol, account, usage, activity)
                          for account in accounts],
         }
