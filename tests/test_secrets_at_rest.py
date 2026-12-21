@@ -81,7 +81,7 @@ class SettingsFixture(unittest.TestCase):
                          'security': 'starttls', 'username': 'mailer',
                          'password': SECRETS[('mail', 'password')],
                          'from_email': 'panel@example.test'},
-                'duckdns': {'enabled': True, 'domain': 'panel.duckdns.org',
+                'duckdns': {'enabled': True, 'domain': 'example.duckdns.org',
                             'token': SECRETS[('duckdns', 'token')]},
                 'sync': {'remnawave_url': 'https://rw.example.test',
                          'remnawave_api_key': SECRETS[('sync', 'remnawave_api_key')],
