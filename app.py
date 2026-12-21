@@ -367,7 +367,8 @@ async def support_read_only_middleware(request, call_next):
                 and not SUPPORT_READ_POST.match(path)):
             return JSONResponse(
                 {'error': 'Forbidden', 'code': 'read_only_role',
-                 'detail': 'support role is read-only'}, status_code=403)
+                 'detail': 'support role is read-only'}, status_code=403,
+                headers={'Cache-Control': 'no-store'})
     return await call_next(request)
 
 

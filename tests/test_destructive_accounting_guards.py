@@ -299,13 +299,14 @@ class DestructiveAccountingGuards(unittest.IsolatedAsyncioTestCase):
         panel.DATA_FILE = str(Path(self._tmp.name) / 'data.json')
         Path(panel.DATA_FILE).write_text(json.dumps(self.data), encoding='utf-8')
         self.addCleanup(setattr, panel, 'DATA_FILE', self._data_file)
-        self.stack.enter_context(patch.object(panel, '_check_admin', return_value=True))
+        self.stack.enter_context(patch.object(panel, '_check_admin', return_value={'id': 'admin', 'role': 'admin'}))
         self.stack.enter_context(patch.object(panel, 'get_current_user', return_value={'id': 'admin', 'role': 'admin'}))
         self.stack.enter_context(patch.object(panel, 'load_data', side_effect=lambda: copy.deepcopy(self.data)))
         self.save = self.stack.enter_context(patch.object(panel, 'save_data'))
         self.ssh = self.stack.enter_context(patch.object(panel, 'get_ssh', side_effect=AssertionError('SSH forbidden')))
         self.exit = self.stack.enter_context(patch.object(panel, 'exit_link_svc', new=Mock()))
-        self.request = SimpleNamespace(cookies={})
+        self.request = SimpleNamespace(cookies={}, headers={'host': 'localhost'}, client=None,
+                                       base_url='http://localhost/')
 
     def rejected(self, result):
         self.assertEqual(result.status_code, 409, getattr(result, 'body', result))

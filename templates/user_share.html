@@ -18,7 +18,7 @@
         <p style="margin-bottom: var(--space-md);">{{ _('share_protected_desc') }}
         </p>
 
-        <form id="authForm" onsubmit="authShare(event)"
+        <form id="authForm" data-share-auth onsubmit="authShare(event)"
             style="display: flex; flex-direction: column; gap: var(--space-md); max-width: 300px; margin: 0 auto;">
             <div class="form-group">
                 <input type="password" id="sharePassword" class="form-input" placeholder="{{ _('password') }}" required

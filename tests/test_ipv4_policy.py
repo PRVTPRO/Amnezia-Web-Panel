@@ -614,6 +614,8 @@ class RecreateContainerTests(unittest.TestCase):
 
         def run(command, **kwargs):
             calls.append(command)
+            if 'docker inspect' in command and 'READY' in command and 'sleep 1' in command:
+                return ('READY 26.1.0', '', 0)
             if bound_code and '-p 192.0.2.1:' in command:
                 return ('', 'driver failed programming external '
                             'connectivity: bind failed', bound_code)

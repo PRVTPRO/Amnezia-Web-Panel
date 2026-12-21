@@ -38,7 +38,7 @@ class ProtocolUninstallAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.data_file.write_bytes(json.dumps(self.data).encode())
         self.stack = []
         self.addCleanup(lambda: [p.stop() for p in reversed(self.stack)])
-        self.patch('_check_admin', lambda request: True)
+        self.patch('_check_admin', lambda request: {'id': 'admin', 'role': 'admin'})
         self.patch('get_current_user', lambda request: {'id': 'admin', 'role': 'admin'})
         self.patch('load_data', lambda: copy.deepcopy(self.data))
         self.patch('DATA_FILE', str(self.data_file))
@@ -49,7 +49,8 @@ class ProtocolUninstallAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.manager = Mock()
         self.patch('get_ssh', Mock(return_value=self.ssh))
         self.patch('get_protocol_manager', Mock(return_value=self.manager))
-        self.request = SimpleNamespace(cookies={}, headers={})
+        self.request = SimpleNamespace(cookies={}, headers={'host': 'localhost'}, client=None,
+                                       base_url='http://localhost/')
 
     def patch(self, name, value):
         patcher = patch.object(panel, name, value)

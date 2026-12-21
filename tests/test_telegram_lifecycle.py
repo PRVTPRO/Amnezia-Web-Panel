@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+from starlette.requests import Request
 
 import app as panel
 import telegram_bot as bot
@@ -23,11 +24,13 @@ class TelegramLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.path = str(Path(self.tmp.name) / 'data.json')
         self.patches = [patch.object(panel, 'DATA_FILE', self.path),
                         patch.object(panel, 'DATA_LOCK', asyncio.Lock()),
-                        patch.object(panel, '_check_admin', return_value=True),
+                        patch.object(panel, '_check_admin', return_value={'id': 'admin', 'role': 'admin'}),
                         patch.object(panel, '_refresh_panel_access')]
         for item in self.patches:
             item.start()
             self.addCleanup(item.stop)
+        self.request = Request({'type': 'http', 'headers': [(b'host', b'localhost')],
+                                'path': '/', 'scheme': 'http'})
         self.seed(False)
 
     async def asyncTearDown(self):
@@ -51,7 +54,7 @@ class TelegramLifecycleTests(unittest.IsolatedAsyncioTestCase):
             started = await panel.api_telegram_toggle(None, panel.TelegramToggleRequest(enabled=True))
             task = bot._bot_task
             self.assertTrue(started['bot_enabled'])
-            result = await panel.save_settings(None, self.payload(enabled=False))
+            result = await panel.save_settings(self.request, self.payload(enabled=False))
             self.assertTrue(result['bot_enabled'])
             self.assertTrue(self.enabled())
             self.assertIs(bot._bot_task, task)
@@ -61,7 +64,7 @@ class TelegramLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.seed(True)
         stopped = await panel.api_telegram_toggle(None, panel.TelegramToggleRequest(enabled=False))
         self.assertFalse(stopped['bot_enabled'])
-        result = await panel.save_settings(None, self.payload(enabled=True))
+        result = await panel.save_settings(self.request, self.payload(enabled=True))
         self.assertFalse(result['bot_enabled'])
         self.assertFalse(self.enabled())
         self.assertFalse(bot.is_running())
@@ -100,7 +103,7 @@ class TelegramLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, '_run_bot', side_effect=run):
             old = bot.launch_bot('test-token', panel.load_data, None)
             await asyncio.sleep(0)
-            await panel.save_settings(None, self.payload(token='replacement-token'))
+            await panel.save_settings(self.request, self.payload(token='replacement-token'))
             await asyncio.sleep(0)
             self.assertTrue(old.done())
             self.assertEqual(seen, ['test-token', 'replacement-token'])

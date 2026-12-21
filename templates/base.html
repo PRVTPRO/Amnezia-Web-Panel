@@ -669,6 +669,8 @@
             all.forEach(el => {
                 if (seen.has(el)) return;
                 seen.add(el);
+                // Public share authentication does not require panel write access.
+                if (el.closest && el.closest('form[data-share-auth]')) return;
                 if (el.tagName === 'FORM') {
                     const self = panelIsSelfServiceElement(el);
                     if (self ? !needSelf : !needPrivileged) return;

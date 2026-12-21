@@ -129,7 +129,7 @@ class OrphanRecovery(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.stack.close)
         for name, value in [('DATA_FILE', str(self.path)), ('DATA_LOCK', asyncio.Lock())]:
             self.stack.enter_context(patch.object(panel, name, value))
-        self.stack.enter_context(patch.object(panel, '_check_admin', return_value=True))
+        self.stack.enter_context(patch.object(panel, '_check_admin', return_value={'id': 'admin', 'role': 'admin'}))
         self.stack.enter_context(patch.object(panel, 'get_current_user', return_value={'id': 'admin', 'role': 'admin'}))
         self.stack.enter_context(patch.object(panel, 'get_ssh', return_value=self.ssh))
         self.stack.enter_context(patch.object(panel, 'get_protocol_manager', return_value=Mock()))

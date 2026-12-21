@@ -62,7 +62,8 @@ class RuntimeTests(http_tests.EnrollmentHTTPTests):
         self.server.update(username='root', password='test-only')
         data = {'servers': [self.server], 'user_connections': []}
         async def run(action):
-            request = Request({'type': 'http', 'headers': []})
+            request = Request({'type': 'http', 'headers': [(b'host', b'localhost')],
+                               'path': '/', 'scheme': 'http'})
             async with self.data_lock:
                 if action == 'edit':
                     coro = self.module.api_edit_server(request, 0,

@@ -257,7 +257,7 @@ class DeleteAdmissionTests(FenceScopeTestCase):
         self.patch('load_data', lambda: copy.deepcopy(self.data))
         self.patch('save_data', mock.Mock(side_effect=lambda value: self.saved.append(
             copy.deepcopy(value))))
-        self.patch('_check_admin', lambda request: True)
+        self.patch('_check_admin', lambda request: {'id': 'admin', 'role': 'admin'})
         self.patch('get_current_user', lambda request: {'id': 'admin', 'role': 'admin'})
         self.commits = []
 
@@ -268,7 +268,8 @@ class DeleteAdmissionTests(FenceScopeTestCase):
         self.patch('commit_finalize', mock.Mock(side_effect=commit))
         self.patch('_finish_locked_worker', mock.AsyncMock())
         self.patch('drop_ssh', mock.Mock())
-        self.request = SimpleNamespace(cookies={}, headers={})
+        self.request = SimpleNamespace(cookies={}, headers={'host': 'localhost'}, client=None,
+                                       base_url='http://localhost/')
 
     def patch(self, name, value):
         patcher = mock.patch.object(panel, name, value)

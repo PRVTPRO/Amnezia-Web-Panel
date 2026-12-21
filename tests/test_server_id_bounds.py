@@ -42,7 +42,9 @@ def state():
 class FakeRequest:
     def __init__(self, body=None):
         self.cookies = {}
-        self.headers = {}
+        self.headers = {'host': 'localhost'}
+        self.client = None
+        self.base_url = 'http://localhost/'
         self.body = body or {}
 
     async def json(self):
