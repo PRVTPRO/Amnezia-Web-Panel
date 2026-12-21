@@ -228,6 +228,8 @@ class ApplyTransitParamsTests(unittest.TestCase):
 
     def test_old_module_is_refused(self):
         mgr = self._manager(module='2.9.0')
+        mgr._ensure_awg3_kernel_module = lambda results: (
+            False, None, 'AmneziaWG 3.1 needs the amneziawg kernel module 3.0+')
         with self.assertRaises(RuntimeError):
             mgr.apply_transit_params(awg3=True)
         self.assertEqual(mgr.written, [])

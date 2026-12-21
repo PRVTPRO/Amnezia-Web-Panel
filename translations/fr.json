@@ -1131,6 +1131,7 @@
   "awg_plugin_kept_working": "La version fonctionnelle a été conservée",
   "awg_plugin_requires_confirmation": "La mise à jour interrompra brièvement les tunnels actifs. Continuer ?",
   "awg_plugin_manual_step": "Image téléchargée. Réinstallez le protocole AmneziaWG 3.1 pour l'appliquer.",
+  "awg_plugin_reboot_required": "Module noyau compilé pour le noyau",
   "awg_plugin_no_update": "Aucune mise à jour",
   "awg_plugin_check_failed": "Impossible de vérifier les versions",
   "awg_plugin_log": "Journal",

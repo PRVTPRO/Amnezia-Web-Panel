@@ -787,23 +787,43 @@ class AwgPluginUpdater:
                 return True
         return False
 
+    @staticmethod
+    def _kernel_version_key(name):
+        """Comparable numeric key for Linux kernel release names."""
+        return tuple(int(part) for part in re.findall(r'\d+', name or ''))
+
     def _kernel_with_headers(self, running):
-        """A kernel other than the running one that already has headers.
+        """A newer bootable kernel that already has headers.
 
         ``[ -d ]`` follows the ``build`` symlink, so a leftover link to a
-        removed headers package is not mistaken for a usable one.
+        removed headers package is not mistaken for a usable one.  Only a
+        kernel newer than the running one and with a boot image is useful:
+        rebooting into an older or unbootable kernel would not load the module
+        built for it.
         """
         try:
             out, _err, _code = self._exec(
                 'for d in /lib/modules/*/build; do '
                 '[ -d "$d" ] || continue; '
-                'basename "$(dirname "$d")"; done '
-                '| sort -V | tail -n 1'
+                'k=$(basename "$(dirname "$d")"); '
+                '{ [ -e "/boot/vmlinuz-$k" ] || [ -e "/boot/Image-$k" ] '
+                '|| [ -e "/boot/vmlinux-$k" ]; } || continue; '
+                'echo "$k"; done | sort -V'
             )
         except Exception:  # noqa: BLE001 - a hint must never hide the real error
             return None
-        kernel = (out or '').strip()
-        return kernel if kernel and kernel != running else None
+        running_key = self._kernel_version_key(running)
+        newer = []
+        for line in (out or '').splitlines():
+            kernel = line.strip()
+            if not kernel or kernel == running:
+                continue
+            key = self._kernel_version_key(kernel)
+            if key and key > running_key:
+                newer.append(kernel)
+        if not newer:
+            return None
+        return max(newer, key=self._kernel_version_key)
 
     #: Header metapackages track the running kernel's flavour: Debian plain
     #: amd64 is ``linux-headers-amd64``, cloud is ``linux-headers-cloud-amd64``,
@@ -917,7 +937,7 @@ class AwgPluginUpdater:
         installable = check.get('installable') or []
         if not installable:
             log('dependencies', 'all build dependencies are present')
-            return
+            return None
         manager = check['package_manager']
         log('dependencies', 'missing: %s' % ', '.join(installable))
         # Hosts are often months behind on package lists; a point release then
@@ -934,6 +954,7 @@ class AwgPluginUpdater:
                     'preflight_failed',
                     'cannot install %s with %s; see the journal' % (', '.join(packages), manager),
                 )
+        target_kernel = None
         if 'headers' in installable:
             kernel = check.get('kernel') or ''
             installed = False
@@ -943,15 +964,31 @@ class AwgPluginUpdater:
                     installed = True
                     break
             if not installed:
-                raise PluginUpdateError(
-                    'preflight_failed',
-                    'no kernel headers for %s are available in the repositories%s'
-                    % (kernel, self._headers_hint(manager, kernel)),
-                )
+                # Distributions drop headers for superseded kernels from the
+                # pool, but a newer installed kernel often already has them.
+                # Build for that kernel and require a reboot instead of failing
+                # without doing any work.
+                target_kernel = self._kernel_with_headers(kernel)
+                if component != KERNEL_MODULE or manager != 'apt-get' or not target_kernel:
+                    raise PluginUpdateError(
+                        'preflight_failed',
+                        'no kernel headers for %s are available in the repositories%s'
+                        % (kernel, self._headers_hint(manager, kernel)),
+                    )
+                log('dependencies', 'no headers for the running kernel %s; using installed '
+                    'headers for kernel %s (reboot required)' % (kernel, target_kernel))
         recheck = self.preflight(component)
         if recheck['blockers']:
             raise PluginUpdateError('preflight_failed', '; '.join(recheck['blockers']))
         missing = recheck.get('installable') or []
+        if (missing and 'headers' in missing
+                and component == KERNEL_MODULE and manager == 'apt-get'):
+            alt = target_kernel or self._kernel_with_headers(check.get('kernel') or '')
+            if alt:
+                target_kernel = alt
+                missing = [item for item in missing if item != 'headers']
+                log('dependencies', 'running kernel %s has no headers; building module for '
+                    'kernel %s (reboot required)' % (check.get('kernel') or '?', target_kernel))
         if missing:
             hint = self._headers_hint(manager, check.get('kernel') or '') if 'headers' in missing else ''
             raise PluginUpdateError(
@@ -959,6 +996,7 @@ class AwgPluginUpdater:
                 'still missing after installation: %s%s' % (', '.join(missing), hint),
             )
         log('dependencies', 'dependencies are ready')
+        return target_kernel
 
     # ---------------------------------------------------------------- updates
 
@@ -998,16 +1036,34 @@ class AwgPluginUpdater:
                     'rolled_back': False,
                 }
 
+        # Refuse before any package-manager side effect when the update would
+        # have to unload a module in use.  Building for another installed
+        # kernel does not interrupt tunnels, so that path needs no confirmation.
         if check['requires_interruption'] and not allow_interrupt:
+            can_build_other = False
+            if (component == KERNEL_MODULE
+                    and 'headers' in (check.get('installable') or [])):
+                can_build_other = bool(
+                    self._kernel_with_headers(check.get('kernel') or ''))
+            if not can_build_other:
+                raise PluginUpdateError(
+                    'requires_confirmation',
+                    'updating this component temporarily interrupts active tunnels',
+                )
+
+        # One click: install whatever is missing instead of failing the update.
+        target_kernel = self.ensure_dependencies(component, log)
+        if (check['requires_interruption'] and not allow_interrupt
+                and not target_kernel):
             raise PluginUpdateError(
                 'requires_confirmation',
                 'updating this component temporarily interrupts active tunnels',
             )
 
-        # One click: install whatever is missing instead of failing the update.
-        self.ensure_dependencies(component, log)
-
         if component == KERNEL_MODULE:
+            if target_kernel and target_kernel != check.get('kernel'):
+                return self._update_kernel_for_kernel(
+                    version, target_kernel, log, should_cancel)
             return self._update_kernel(version, allow_interrupt, log, should_cancel)
         return self._update_userspace(version, allow_interrupt, log, should_cancel)
 
@@ -1060,6 +1116,170 @@ class AwgPluginUpdater:
             'dkms remove amneziawg/%s --all 2>/dev/null || true' % version,
             log, stage, timeout=600,
         )
+
+    def _update_kernel_for_kernel(self, version, kernel, log, should_cancel=None):
+        """Build and register the module for an installed kernel with headers.
+
+        The running kernel has no headers of its own (its ABI was dropped from
+        the repositories), but a newer kernel already has them and will be
+        loaded on the next reboot.  Building against the running kernel is
+        impossible, so the module is built and installed for that kernel; it
+        stays on disk until the operator reboots.  The loaded module and the
+        running tunnels are deliberately left untouched.
+        """
+        previous = self.installed_versions(containers=[]).get(KERNEL_MODULE)
+        quoted = shlex.quote(str(kernel))
+        dkms_touched = False
+
+        def cancelled():
+            return bool(should_cancel and should_cancel())
+
+        def drop_new_version():
+            if version != previous or dkms_touched:
+                self._dkms_remove(version, log, 'cleanup')
+
+        try:
+            out, _, _ = self._run(
+                'modinfo -k %s -F version amneziawg 2>/dev/null || true' % quoted,
+                log, 'preflight',
+            )
+            existing = _VERSION_RE.search(out or '')
+            if existing and existing.group(1) == version:
+                log('preflight', 'module %s for kernel %s is already built; reboot required'
+                    % (version, kernel))
+                return {
+                    'component': KERNEL_MODULE,
+                    'previous': previous,
+                    'installed': version,
+                    'state': 'reboot_required',
+                    'target_kernel': kernel,
+                    'rolled_back': False,
+                }
+            if self._secure_boot_enabled():
+                log('preflight', 'warning: Secure Boot is enabled; the new module must be '
+                    'signed (MOK) to load after reboot')
+            self._run('rm -rf /tmp/awg-plugin-update', log, 'prepare')
+            out, err, code = self._run(
+                'git clone --depth 1 --branch v%s %s /tmp/awg-plugin-update'
+                % (version, MODULE_REPO),
+                log, 'download', timeout=300,
+            )
+            if code != 0:
+                raise PluginUpdateError('update_failed', 'cannot download module sources')
+            if version != previous:
+                self._dkms_remove(version, log, 'prepare')
+
+            self._run(
+                'cd /tmp/awg-plugin-update/src && '
+                "sed -i 's/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"%s\"/' dkms.conf"
+                % version,
+                log, 'prepare',
+            )
+            self._run(
+                "cd /tmp/awg-plugin-update/src && "
+                "sed -i 's/#define WIREGUARD_VERSION .*/#define WIREGUARD_VERSION \"%s\"/' version.h"
+                % version,
+                log, 'prepare',
+            )
+            out, err, code = self._run(
+                'cd /tmp/awg-plugin-update/src && dkms add .', log, 'dkms-add', timeout=300,
+            )
+            if code != 0 and self.ALREADY_REGISTERED_RE.search(
+                    ((out or '') + (err or '')).lower()):
+                log('dkms-add', 'the DKMS tree already has %s; re-registering the fresh sources'
+                    % version)
+                dkms_touched = True
+                self._dkms_remove(version, log, 'dkms-add')
+                out, err, code = self._run(
+                    'cd /tmp/awg-plugin-update/src && dkms add .', log, 'dkms-add', timeout=300,
+                )
+            if code != 0:
+                raise PluginUpdateError('update_failed', 'dkms add failed')
+            dkms_touched = True
+
+            out, err, code = self._run(
+                'dkms build amneziawg/%s -k %s' % (version, quoted), log, 'build', timeout=1800,
+            )
+            if code != 0:
+                raise PluginUpdateError(
+                    'update_failed',
+                    'dkms build for kernel %s failed; nothing was installed' % kernel,
+                )
+            if cancelled():
+                raise PluginUpdateError(
+                    'cancelled', 'update cancelled; module for kernel %s was not installed' % kernel)
+
+            out, err, code = self._run(
+                'dkms install amneziawg/%s -k %s --force' % (version, quoted),
+                log, 'install', timeout=600,
+            )
+            if code != 0:
+                raise PluginUpdateError(
+                    'update_failed',
+                    'dkms install for kernel %s failed; nothing was installed' % kernel,
+                )
+            if cancelled():
+                raise PluginUpdateError(
+                    'cancelled', 'update cancelled; module for kernel %s is being removed' % kernel)
+
+            out, _, _ = self._run(
+                'modinfo -k %s -n amneziawg 2>/dev/null || true' % quoted,
+                log, 'verify',
+            )
+            module_path = (out or '').strip().splitlines()[0] if (out or '').strip() else ''
+            if not module_path:
+                raise PluginUpdateError(
+                    'update_failed',
+                    'the module file for kernel %s is missing after dkms install' % kernel,
+                )
+            out, _, _ = self._run(
+                'modinfo -k %s -F vermagic amneziawg 2>/dev/null || true' % quoted,
+                log, 'verify',
+            )
+            vermagic = (out or '').strip()
+            if vermagic and not vermagic.startswith(kernel):
+                raise PluginUpdateError(
+                    'update_failed',
+                    'the built module targets %s, not kernel %s; nothing was installed'
+                    % (vermagic.split()[0], kernel),
+                )
+            out, _, _ = self._run(
+                'modinfo -k %s -F version amneziawg 2>/dev/null || true' % quoted,
+                log, 'verify',
+            )
+            built = _VERSION_RE.search(out or '')
+            if not built or built.group(1) != version:
+                raise PluginUpdateError(
+                    'update_failed',
+                    'the built module reports %s instead of %s; nothing was installed'
+                    % (built.group(1) if built else 'no version', version),
+                )
+            out, err, code = self._run(
+                'depmod -a %s' % quoted, log, 'verify', timeout=120,
+            )
+            if code != 0:
+                raise PluginUpdateError(
+                    'update_failed',
+                    'depmod failed for kernel %s; nothing was installed' % kernel,
+                )
+            self._cleanup_tmp(log)
+            return {
+                'component': KERNEL_MODULE,
+                'previous': previous,
+                'installed': version,
+                'state': 'reboot_required',
+                'target_kernel': kernel,
+                'rolled_back': False,
+            }
+        except PluginUpdateError as exc:
+            if exc.code != 'rollback_failed':
+                drop_new_version()
+                self._cleanup_tmp(log)
+            raise
+        except Exception as exc:
+            drop_new_version()
+            self._cleanup_tmp(log)
+            raise PluginUpdateError('update_failed', str(exc))
 
     def _update_kernel(self, version, allow_interrupt, log, should_cancel=None):
         # The previously installed module is preserved twice before anything

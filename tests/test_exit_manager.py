@@ -6,6 +6,7 @@ from unittest import mock
 
 import managers.awg_manager as awg_module
 from managers.awg_manager import AWG_QUICK_FORCE_USERSPACE_PATCH, AWGManager, MTUBudgetError
+from managers.awg_plugin_updater import PluginUpdateError
 from managers.exit_manager import EXIT_DEFAULTS, ExitManager
 
 CONF = ExitManager.CONFIG_PATH
@@ -279,14 +280,61 @@ class ExitInstallTests(unittest.TestCase):
         self.assertIn('MTU = 1400', conf)
         self.assertIn('Transit backend: kernel', result['log'])
 
-    def test_install_awg31_refuses_a_pre_3_module(self):
+    def test_install_awg31_installs_missing_kernel_module(self):
+        ssh = FakeSSH()
+        ssh.module_version = None
+
+        def fake_update(updater, component, target, **kwargs):
+            ssh.module_version = '3.1.20261113-02'
+            return {'state': 'updated', 'installed': '3.1.20261113-02'}
+
+        with mock.patch('managers.awg_plugin_updater.AwgPluginUpdater.latest_versions',
+                        return_value={'kernel_module': '3.1.20261113-02'}), \
+                mock.patch('managers.awg_plugin_updater.AwgPluginUpdater.update',
+                           autospec=True, side_effect=fake_update):
+            result = ExitManager(ssh).install_protocol(
+                'exit', port='55520', obfuscation=True, awg3=True)
+
+        self.assertEqual(result['status'], 'success')
+        self.assertEqual(result['protocol_version'], '3.1')
+        self.assertTrue(any('Installing amneziawg kernel module' in line
+                            for line in result['log']))
+        self.assertIn('HeaderProtectionKey', ssh.files[CONF])
+
+    def test_install_awg31_reports_failed_kernel_module_install(self):
         ssh = FakeSSH()
         ssh.module_version = '1.0.20240301'
-        result = ExitManager(ssh).install_protocol('exit', port='55520',
-                                                   obfuscation=True, awg3=True)
+
+        with mock.patch('managers.awg_plugin_updater.AwgPluginUpdater.latest_versions',
+                        return_value={'kernel_module': '3.1.20261113-02'}), \
+                mock.patch('managers.awg_plugin_updater.AwgPluginUpdater.update',
+                           autospec=True,
+                           side_effect=PluginUpdateError('update_failed', 'dkms build failed')):
+            result = ExitManager(ssh).install_protocol(
+                'exit', port='55520', obfuscation=True, awg3=True)
 
         self.assertEqual(result['status'], 'error')
         self.assertIn('kernel module 3.0+', result['message'])
+        self.assertFalse(any(c.startswith('docker build') or c.startswith('docker run')
+                             for c in ssh.commands))
+
+    def test_install_awg31_reports_reboot_required_module_build(self):
+        ssh = FakeSSH()
+        ssh.module_version = None
+
+        with mock.patch('managers.awg_plugin_updater.AwgPluginUpdater.latest_versions',
+                        return_value={'kernel_module': '3.1.20261113-02'}), \
+                mock.patch('managers.awg_plugin_updater.AwgPluginUpdater.update',
+                           autospec=True,
+                           return_value={'state': 'reboot_required',
+                                         'installed': '3.1.20261113-02',
+                                         'target_kernel': '6.1.0-59-amd64'}):
+            result = ExitManager(ssh).install_protocol(
+                'exit', port='55520', obfuscation=True, awg3=True)
+
+        self.assertEqual(result['status'], 'error')
+        self.assertIn('6.1.0-59-amd64', result['message'])
+        self.assertIn('reboot', result['message'].lower())
         self.assertFalse(any(c.startswith('docker build') or c.startswith('docker run')
                              for c in ssh.commands))
 

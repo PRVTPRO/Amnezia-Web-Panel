@@ -12787,7 +12787,11 @@ async def _run_awg_plugin_update(op_id, server_id, component, target, allow_inte
             should_cancel=lambda: bool(op.get('cancel_requested')),
         )
         op['result'] = result
-        op['state'] = 'manual_step_required' if result.get('state') == 'manual_step_required' else 'success'
+        result_state = result.get('state')
+        if result_state in ('manual_step_required', 'reboot_required'):
+            op['state'] = result_state
+        else:
+            op['state'] = 'success'
         log('done', 'state: %s' % op['state'])
     except PluginUpdateError as e:
         op['state'] = 'cancelled' if e.code == 'cancelled' else 'failed'

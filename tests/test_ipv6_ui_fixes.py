@@ -623,6 +623,16 @@ SUPPORT_READ_ONLY_UI_KEYS = {
     'support_read_only_self_service',
 }
 
+# AWG plugin kernel-module update: new terminal state reboot_required.
+AWG_PLUGIN_REBOOT_KEYS = {'awg_plugin_reboot_required'}
+
+# RKN scan-log wording (v1.8.23): declared here so the frozen catalogue hash
+# keeps guarding the original keys.
+RKN_SCANLOG_KEYS = {
+    'rkn_block_dir_in', 'rkn_block_dir_out',
+    'rkn_scans_intro', 'rkn_scans_partial',
+}
+
 SECURITY_SETUP_KEYS = {
     'setup_title', 'setup_password_confirm', 'setup_submit', 'setup_creating',
     'setup_error', 'setup_username_invalid', 'setup_password_short',
@@ -846,7 +856,9 @@ class TestC6Translations(unittest.TestCase):
                                     - SRV_WARP_INSTANCE_KEYS - LAZY_EDITOR_KEYS
                                     - XRAY_WARP_EGRESS_KEYS - CONFIG_NAME_KEYS
                                     - SRV_WARP_CASCADE_KEYS - CONN_MONITOR_KEYS
-                                    - SUPPORT_READ_ONLY_UI_KEYS))
+                                    - SUPPORT_READ_ONLY_UI_KEYS
+                                    - RKN_SCANLOG_KEYS
+                                    - AWG_PLUGIN_REBOOT_KEYS))
         self.assertEqual(hashlib.sha256(previous.encode('utf-8')).hexdigest(),
                          PRE_PANEL_ACCESS_KEYS_SHA256,
                          'Existing catalogue changed outside the declared additions')
@@ -866,7 +878,8 @@ class TestC6Translations(unittest.TestCase):
                         | SELF_SERVICE_DELETE_KEYS | PROXY_KEYS | LAZY_EDITOR_KEYS
                         | XRAY_WARP_EGRESS_KEYS | CONFIG_NAME_KEYS
                         | SRV_WARP_CASCADE_KEYS | CONN_MONITOR_KEYS
-                        | SUPPORT_READ_ONLY_UI_KEYS):
+                        | SUPPORT_READ_ONLY_UI_KEYS | RKN_SCANLOG_KEYS
+                        | AWG_PLUGIN_REBOOT_KEYS):
                 self.assertIn(key, data)
                 self.assertTrue(str(data[key]).strip(), "%s empty in %s" % (key, locale))
 

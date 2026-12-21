@@ -68,7 +68,8 @@ def _install_commands(commands):
 
 def kernel_handler(*, kernel=KVER, headers='yes', dkms='yes', gcc='yes',
                    make='yes', git='yes', manager='apt-get', secure_boot='',
-                   install=None, depends='', kernels_with_headers=''):
+                   install=None, depends='', kernels_with_headers='', refs='0',
+                   built_version=NEW, existing_target_version=''):
     """Scripted host state for preflight, dependency installation and update.
 
     Flags start as the *current* state.  A successful package install updates
@@ -86,7 +87,7 @@ def kernel_handler(*, kernel=KVER, headers='yes', dkms='yes', gcc='yes',
     def handler(command):
         # preflight probes
         if 'awk' in command and '/proc/modules' in command:
-            return ('0', '', 0)
+            return (refs, '', 0)
         if 'for m in apt-get' in command:
             return (manager or '', '', 0)
         if 'mokutil --sb-state' in command:
@@ -137,6 +138,19 @@ def kernel_handler(*, kernel=KVER, headers='yes', dkms='yes', gcc='yes',
             return (BUILD_SRC, '', 0)
         if 'modinfo -F vermagic' in command:
             return ('%s SMP preempt mod_unload modversions' % kernel, '', 0)
+        if 'dkms install' in command and ' -k ' in command:
+            state['target_installed'] = True
+            return ('', '', 0)
+        if command.startswith('modinfo -k '):
+            parts = command.split()
+            kern = parts[parts.index('-k') + 1] if '-k' in parts else ''
+            if '-F vermagic' in command:
+                return (('%s SMP preempt mod_unload modversions' % kern) if kern else '', '', 0)
+            if '-F version' in command:
+                return (built_version if state.get('target_installed') else existing_target_version, '', 0)
+            if ' -n ' in command:
+                return (('/lib/modules/%s/updates/dkms/amneziawg.ko' % kern) if kern else '', '', 0)
+            return ('', '', 0)
         if command.startswith('cat /sys/module/amneziawg/srcversion'):
             return (BUILD_SRC, '', 0)
         if command.startswith('cat /sys/module/amneziawg/version'):
@@ -325,20 +339,23 @@ class OutdatedKernelTests(unittest.TestCase):
     def _failing_headers(self, packages, state):
         return ('', 'E: Unable to locate package ' + packages[0], 100)
 
-    def test_installed_headers_for_another_kernel_ask_for_a_reboot(self):
+    def test_installed_headers_for_another_kernel_build_and_require_reboot(self):
         ssh = FakeSSH(kernel_handler(
             headers='no', install=self._failing_headers,
-            kernels_with_headers='6.1.0-56-amd64\n',
-            depends='linux-headers-6.1.0-56-amd64',
+            kernels_with_headers='6.12.114+deb13-amd64\n',
+            depends='linux-headers-6.12.114+deb13-amd64',
         ))
 
-        with self.assertRaises(PluginUpdateError) as ctx:
-            AwgPluginUpdater(ssh).update(KERNEL_MODULE, NEW)
+        result = AwgPluginUpdater(ssh).update(KERNEL_MODULE, NEW)
 
-        self.assertEqual(ctx.exception.code, 'preflight_failed')
-        self.assertIn('6.1.0-56-amd64', ctx.exception.message)
-        self.assertIn('reboot the server', ctx.exception.message)
-        self.assertFalse(ssh.find('git clone'))
+        self.assertEqual(result['state'], 'reboot_required')
+        self.assertEqual(result['target_kernel'], '6.12.114+deb13-amd64')
+        self.assertEqual(result['installed'], NEW)
+        self.assertTrue(ssh.find('git clone'))
+        self.assertTrue(ssh.find('dkms build amneziawg/%s -k 6.12.114+deb13-amd64' % NEW))
+        self.assertTrue(ssh.find('dkms install amneziawg/%s -k 6.12.114+deb13-amd64' % NEW))
+        self.assertFalse(ssh.find('modprobe -r'))
+        self.assertFalse(ssh.find('modprobe -n'))
 
     def test_missing_headers_point_to_the_current_kernel(self):
         ssh = FakeSSH(kernel_handler(
@@ -370,7 +387,7 @@ class OutdatedKernelTests(unittest.TestCase):
         self.assertIn('linux-headers-generic', message)
         self.assertNotIn('linux-image-amd64', message)
 
-    def test_headers_installed_for_the_other_kernel_still_block_the_build(self):
+    def test_headers_installed_for_the_other_kernel_builds_for_that_kernel(self):
         def install(packages, state):
             if packages[0] == 'linux-headers-%s' % KVER:
                 return ('', 'E: Unable to locate package ' + packages[0], 100)
@@ -378,6 +395,19 @@ class OutdatedKernelTests(unittest.TestCase):
 
         ssh = FakeSSH(kernel_handler(
             headers='no', install=install,
+            kernels_with_headers='6.12.114+deb13-amd64\n',
+        ))
+
+        result = AwgPluginUpdater(ssh).update(KERNEL_MODULE, NEW)
+
+        self.assertEqual(result['state'], 'reboot_required')
+        self.assertEqual(result['target_kernel'], '6.12.114+deb13-amd64')
+        self.assertTrue(ssh.find('dkms build amneziawg/%s -k 6.12.114+deb13-amd64' % NEW))
+        self.assertFalse(ssh.find('modprobe -r'))
+
+    def test_older_kernel_headers_are_ignored(self):
+        ssh = FakeSSH(kernel_handler(
+            headers='no', install=self._failing_headers,
             kernels_with_headers='6.1.0-56-amd64\n',
         ))
 
@@ -385,8 +415,59 @@ class OutdatedKernelTests(unittest.TestCase):
             AwgPluginUpdater(ssh).update(KERNEL_MODULE, NEW)
 
         self.assertEqual(ctx.exception.code, 'preflight_failed')
-        self.assertIn('still missing after installation: headers', ctx.exception.message)
-        self.assertIn('reboot the server', ctx.exception.message)
+        self.assertFalse(ssh.find('git clone'))
+
+    def test_other_kernel_build_does_not_require_interruption(self):
+        ssh = FakeSSH(kernel_handler(
+            headers='no', install=self._failing_headers, refs='1',
+            kernels_with_headers='6.12.114+deb13-amd64\n',
+        ))
+
+        result = AwgPluginUpdater(ssh).update(
+            KERNEL_MODULE, NEW, allow_interrupt=False)
+
+        self.assertEqual(result['state'], 'reboot_required')
+        self.assertEqual(result['target_kernel'], '6.12.114+deb13-amd64')
+
+    def test_running_kernel_path_still_requires_confirmation(self):
+        ssh = FakeSSH(kernel_handler(refs='1', dkms='no'))
+
+        with self.assertRaises(PluginUpdateError) as ctx:
+            AwgPluginUpdater(ssh).update(KERNEL_MODULE, NEW, allow_interrupt=False)
+
+        self.assertEqual(ctx.exception.code, 'requires_confirmation')
+        self.assertFalse(ssh.find('git clone'))
+        # No package-manager side effects before confirmation.
+        self.assertEqual(_install_commands(ssh.commands), [])
+
+    def test_second_run_for_the_same_target_kernel_is_idempotent(self):
+        ssh = FakeSSH(kernel_handler(
+            headers='no', install=self._failing_headers,
+            kernels_with_headers='6.12.114+deb13-amd64\n',
+            existing_target_version=NEW,
+        ))
+
+        result = AwgPluginUpdater(ssh).update(KERNEL_MODULE, NEW)
+
+        self.assertEqual(result['state'], 'reboot_required')
+        self.assertEqual(result['target_kernel'], '6.12.114+deb13-amd64')
+        self.assertFalse(ssh.find('git clone'))
+        self.assertFalse(ssh.find('dkms remove'))
+
+    def test_built_version_mismatch_aborts_the_other_kernel_build(self):
+        ssh = FakeSSH(kernel_handler(
+            headers='no', install=self._failing_headers,
+            kernels_with_headers='6.12.114+deb13-amd64\n',
+            built_version='3.1.20260905',
+        ))
+
+        with self.assertRaises(PluginUpdateError) as ctx:
+            AwgPluginUpdater(ssh).update(KERNEL_MODULE, NEW)
+
+        self.assertEqual(ctx.exception.code, 'update_failed')
+        self.assertIn('3.1.20260905', ctx.exception.message)
+        self.assertIn('3.1.20260906', ctx.exception.message)
+        self.assertTrue(ssh.find('dkms remove amneziawg/%s --all' % NEW))
 
     def test_no_hint_when_the_repositories_match_the_running_kernel(self):
         ssh = FakeSSH(kernel_handler(
