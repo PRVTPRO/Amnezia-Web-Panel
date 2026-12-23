@@ -1165,6 +1165,9 @@
         'failed': _('copy_instance_failed'),
         'cancelled': _('copy_instance_cancelled'),
         'connections': _('copy_instance_connections'),
+        'exit_linked': _('copy_instance_exit_linked'),
+        'exit_failed': _('copy_instance_exit_failed'),
+        'warning': _('copy_instance_warning'),
         'error': _('error')
     } | tojson }};
     let copySource = null;
@@ -1308,6 +1311,36 @@
                 if (data.result && data.result.connections !== undefined && stepEl) {
                     stepEl.textContent += ' · ' +
                         copyFmt(COPY_LABELS.connections, {n: data.result.connections});
+                }
+                if (data.result && data.result.exit_link && stepEl) {
+                    const exitLink = data.result.exit_link;
+                    if (exitLink.status === 'linked') {
+                        stepEl.textContent += ' · ' + copyFmt(COPY_LABELS.exit_linked,
+                            {name: exitLink.exit_name || exitLink.exit_uid || ''});
+                    } else if (exitLink.status === 'failed') {
+                        stepEl.textContent += ' · ' + copyFmt(COPY_LABELS.exit_failed,
+                            {error: exitLink.error || ''});
+                    }
+                }
+                if (data.result && stepEl) {
+                    const notes = [];
+                    if (data.result.public_port_warning) {
+                        notes.push(data.result.public_port_warning);
+                    }
+                    if (data.result.exit_link && Array.isArray(data.result.exit_link.warnings)) {
+                        data.result.exit_link.warnings.forEach(function (item) {
+                            notes.push(String(item));
+                        });
+                    }
+                    if (data.result.smart_route) {
+                        const smart = data.result.smart_route;
+                        if (smart.warning) notes.push(String(smart.warning));
+                        if (smart.error) notes.push(String(smart.error));
+                    }
+                    if (notes.length) {
+                        stepEl.textContent += ' · ' + copyFmt(COPY_LABELS.warning,
+                            {text: notes.join('; ')});
+                    }
                 }
             } else if (data.state === 'cancelled') {
                 copyFinished = 'cancelled';

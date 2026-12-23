@@ -323,6 +323,8 @@ COPY_INSTANCE_KEYS = {
     "copy_instance_failed", "copy_instance_cancelled", "copy_instance_cancel",
     "copy_instance_close", "copy_instance_log", "copy_instance_connections",
     "copy_instance_disk_low", "copy_instance_endpoint_conflict",
+    "copy_instance_exit_linked", "copy_instance_exit_failed",
+    "copy_instance_warning",
 }
 PANEL_ACCESS_KEYS = {
     'panel_access_title',
