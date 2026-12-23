@@ -10,6 +10,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -33,11 +34,19 @@ def base_data():
 
 
 class FakeChannel:
-    def __init__(self, exit_code=0):
+    """Minimal binary channel with optional gating and EOF control."""
+
+    def __init__(self, out_chunks=(), err_chunks=(), exit_code=0, eof=True,
+                 gate=None, gate_before_out_read=None):
+        self.out_chunks = [bytes(chunk) for chunk in out_chunks]
+        self.err_chunks = [bytes(chunk) for chunk in err_chunks]
         self.timeout = None
-        self.closed = False
-        self.read_done = False
+        self._closed = False
         self.exit_code = exit_code
+        self.eof = eof
+        self.gate = gate
+        self.gate_before_out_read = gate_before_out_read
+        self.out_reads = 0
         self.status_event = threading.Event()
         self.status_event.set()
 
@@ -45,39 +54,38 @@ class FakeChannel:
         self.timeout = value
 
     def close(self):
-        self.closed = True
+        self._closed = True
+
+    @property
+    def closed(self):
+        return self._closed
+
+    @property
+    def eof_received(self):
+        return self.eof and not self.out_chunks and not self.err_chunks
+
+    def recv_ready(self):
+        return bool(self.out_chunks)
+
+    def recv(self, n):
+        if self.gate is not None and self.out_reads == self.gate_before_out_read:
+            self.gate_before_out_read = None
+            if not self.gate.wait(5):
+                raise TimeoutError('test gate was not released')
+        self.out_reads += 1
+        return self.out_chunks.pop(0)[:n]
+
+    def recv_stderr_ready(self):
+        return bool(self.err_chunks)
+
+    def recv_stderr(self, n):
+        return self.err_chunks.pop(0)[:n]
 
     def recv_exit_status(self):
-        if not self.read_done:
-            raise AssertionError('exit status awaited before the output was read')
         return self.exit_code
 
 
-class GatedLineStream:
-    """A line stream that pauses before the second line until released."""
-
-    def __init__(self, channel, lines, gate=None, block_at=None):
-        self.channel = channel
-        self.lines = list(lines)
-        self.gate = gate
-        self.block_at = block_at
-        self.index = 0
-
-    def readline(self):
-        if self.block_at is not None and self.index == self.block_at:
-            self.block_at = None
-            if not self.gate.wait(5):
-                raise TimeoutError('test gate was not released')
-        if self.index >= len(self.lines):
-            self.channel.read_done = True
-            return b''
-        line = self.lines[self.index]
-        self.index += 1
-        return line
-
-
-def make_manager(stdout, stderr):
-    channel = stdout.channel
+def make_manager(channel):
     ssh = SSHManager.__new__(SSHManager)
     ssh.host = '203.0.113.10'
     ssh.port = 22
@@ -87,22 +95,27 @@ def make_manager(stdout, stderr):
     ssh.server_scope = None
     ssh.ensure_connected = lambda: None
     ssh.client = mock.Mock()
+    stdout = mock.Mock(channel=channel)
+    stderr = mock.Mock(channel=channel)
     ssh.client.exec_command.return_value = (mock.Mock(), stdout, stderr)
-    return ssh, channel
+    return ssh
 
 
 class StreamingCommandTests(unittest.TestCase):
     def test_lines_are_delivered_while_command_is_still_running(self):
-        channel = FakeChannel()
-        release = threading.Event()
-        stdout = GatedLineStream(
-            channel, [b'first\n', b'second\n'], gate=release, block_at=1)
-        stderr = GatedLineStream(channel, [b'warning\n'])
-        ssh, _ = make_manager(stdout, stderr)
+        channel = FakeChannel(
+            out_chunks=[b'first\n', b'second\n'],
+            err_chunks=[b'warning\n'],
+            gate=threading.Event(),
+            gate_before_out_read=1)
+        release = channel.gate
+        ssh = make_manager(channel)
         seen_first = threading.Event()
         got = []
+        callback_threads = []
 
         def on_line(line):
+            callback_threads.append(threading.get_ident())
             got.append(line)
             if line == 'first':
                 seen_first.set()
@@ -110,6 +123,7 @@ class StreamingCommandTests(unittest.TestCase):
         result = {}
 
         def worker():
+            result['thread_id'] = threading.get_ident()
             result['value'] = ssh.run_command(
                 'install', timeout=5, on_line=on_line)
 
@@ -128,12 +142,22 @@ class StreamingCommandTests(unittest.TestCase):
         self.assertIn('second', got)
         self.assertIn('warning', got)
         self.assertLess(got.index('first'), got.index('second'))
+        self.assertEqual(set(callback_threads), {result['thread_id']})
+
+    def test_invalid_utf8_bytes_do_not_fail_streaming(self):
+        channel = FakeChannel(out_chunks=[b'ok\n', b'bad \xff byte\n'])
+        ssh = make_manager(channel)
+        got = []
+
+        out, err, code = ssh.run_command('install', timeout=5, on_line=got.append)
+        self.assertEqual(code, 0)
+        self.assertEqual(err, '')
+        self.assertEqual(out, 'ok\nbad \ufffd byte')
+        self.assertEqual(got, ['ok', 'bad \ufffd byte'])
 
     def test_callback_error_does_not_fail_the_command(self):
-        channel = FakeChannel()
-        stdout = GatedLineStream(channel, [b'one\n', b'two\n'])
-        stderr = GatedLineStream(channel, [])
-        ssh, _ = make_manager(stdout, stderr)
+        channel = FakeChannel(out_chunks=[b'one\n', b'two\n'])
+        ssh = make_manager(channel)
 
         def on_line(line):
             if line == 'one':
@@ -141,6 +165,19 @@ class StreamingCommandTests(unittest.TestCase):
 
         out, err, code = ssh.run_command('install', timeout=5, on_line=on_line)
         self.assertEqual((out, err, code), ('one\ntwo', '', 0))
+
+    def test_streaming_respects_inactivity_timeout(self):
+        channel = FakeChannel(eof=False)
+        ssh = make_manager(channel)
+        started = time.monotonic()
+        out, err, code = ssh.run_command('sleep 300', timeout=0.2,
+                                         on_line=lambda line: None)
+        elapsed = time.monotonic() - started
+        self.assertEqual(code, -1)
+        self.assertEqual(out, '')
+        self.assertIn('timed out', err)
+        self.assertTrue(channel.closed)
+        self.assertLess(elapsed, 5.0)
 
     def test_run_sudo_script_forwards_callback_to_run_script(self):
         ssh = SSHManager.__new__(SSHManager)
@@ -152,6 +189,19 @@ class StreamingCommandTests(unittest.TestCase):
         self.assertEqual((out, err, code), ('ok', '', 0))
         ssh.run_script.assert_called_once_with('echo hi', timeout=10,
                                                on_line=callback)
+
+    def test_run_sudo_command_forwards_callback_for_non_root_with_password(self):
+        ssh = SSHManager.__new__(SSHManager)
+        ssh._is_root = False
+        ssh.password = 'secret'
+        ssh.run_command = mock.Mock(return_value=('ok', '', 0))
+        callback = mock.Mock()
+        out, err, code = ssh.run_sudo_command('docker ps', timeout=7,
+                                              on_line=callback)
+        self.assertEqual((out, err, code), ('ok', '', 0))
+        ssh.run_command.assert_called_once_with(
+            "sudo -S -p '' docker ps", timeout=7,
+            stdin_input='secret\n', on_line=callback)
 
 
 class FakeDockerSSH:
@@ -270,6 +320,19 @@ class DockerInstallJournalTests(unittest.TestCase):
         self.assertEqual(ssh.install_calls, [])
         self.assertIn('Docker is installed but not running; starting Docker service...',
                       lines)
+
+    def test_missing_docker_without_callback_keeps_old_runner_signature(self):
+        class StrictSSH(FakeDockerSSH):
+            def run_sudo_script(self, script, timeout=120):
+                self.install_calls.append(script)
+                self.installed = True
+                self.active = True
+                return 'Docker version 26.1.5', '', 0
+
+        ssh = StrictSSH(installed=False)
+        self.assertEqual(panel.ensure_docker_installed(ssh),
+                         'Docker installed successfully')
+        self.assertEqual(len(ssh.install_calls), 1)
 
     def test_install_api_puts_docker_output_into_the_journal(self):
         ssh = FakeDockerSSH(

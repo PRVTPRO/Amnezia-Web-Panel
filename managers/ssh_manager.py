@@ -5,7 +5,6 @@ Replicates the ServerController logic from the AmneziaVPN client.
 
 import paramiko
 import io
-import queue
 import time
 import threading
 import logging
@@ -563,7 +562,7 @@ class SSHManager:
         ))
 
     @staticmethod
-    def _drain_streams(stdout, stderr, backstop, on_line=None):
+    def _drain_streams(stdout, stderr, backstop, on_line=None, inactivity=None):
         """Read stdout and stderr concurrently, bounded by the kill switch.
 
         Both streams share one channel window: reading stdout to EOF while a
@@ -576,76 +575,90 @@ class SSHManager:
         The only cap is the caller's kill switch, which closes the transport
         when the whole command overruns.
 
-        With ``on_line`` set, reader threads only enqueue complete lines and
-        the invoking thread drains them into the callback while the command is
-        still running. The callback never runs on a reader thread, so callers
-        can mutate their journal state and write files without extra locking.
+        With ``on_line`` set, the channel is polled directly in binary mode
+        (never through Paramiko's text-mode ``ChannelFile.readline``, which
+        raises ``UnicodeDecodeError`` on a non-UTF-8 byte), lines are split on
+        CR/LF and decoded with ``errors='replace'``, and the callback runs in
+        the invoking thread while the command is still running.
         """
         results = {}
         if on_line is not None:
-            pending = queue.Queue()
-
-            def pull(name, stream):
-                chunks = []
-                try:
-                    while True:
-                        line = stream.readline()
-                        if not line:
-                            break
-                        if isinstance(line, str):
-                            line = line.encode('utf-8', errors='replace')
-                        chunks.append(line)
-                        pending.put(line)
-                except Exception as exc:
-                    results[name + '_error'] = exc
-                else:
-                    results[name] = b''.join(chunks)
-                finally:
-                    pending.put(None)
-
-            readers = [threading.Thread(target=pull, args=('out', stdout), daemon=True),
-                       threading.Thread(target=pull, args=('err', stderr), daemon=True)]
-            for reader in readers:
-                reader.start()
-            deadline = time.monotonic() + backstop
-            finished = 0
+            channel = getattr(stdout, 'channel', None) or getattr(stderr, 'channel', None)
+            if channel is None or not hasattr(channel, 'recv_ready'):
+                raise RuntimeError('SSH channel does not expose binary stream polling')
+            chunks = {'out': [], 'err': []}
+            partial = {'out': bytearray(), 'err': bytearray()}
             callback_failed = False
-            while finished < 2:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(f'command still running after {backstop:g}s')
+
+            def emit_segment(raw):
+                nonlocal callback_failed
+                text = bytes(raw).decode('utf-8', errors='replace').strip()
+                if not text:
+                    return
                 try:
-                    line = pending.get(timeout=min(0.2, remaining))
-                except queue.Empty:
-                    if not any(reader.is_alive() for reader in readers):
-                        # Both reader threads exited but sentinels are lost:
-                        # never spin until the wall-clock deadline.
-                        break
-                    continue
-                if line is None:
-                    finished += 1
-                    continue
-                text = line.decode('utf-8', errors='replace')
-                for part in text.replace('\r', '\n').splitlines():
-                    part = part.strip()
-                    if not part:
-                        continue
-                    try:
-                        on_line(part)
-                    except Exception:
-                        if not callback_failed:
-                            callback_failed = True
-                            logger.warning("SSH output callback failed", exc_info=True)
-            for reader in readers:
-                reader.join(timeout=1.0)
-            if any(reader.is_alive() for reader in readers):
-                raise TimeoutError(f'command still running after {backstop:g}s')
-            if finished < 2:
-                raise TimeoutError(f'command output ended before EOF after {backstop:g}s')
-            for key in ('out_error', 'err_error'):
-                if key in results:
-                    raise results[key]
-            return results.get('out', b''), results.get('err', b'')
+                    on_line(text)
+                except Exception:
+                    if not callback_failed:
+                        callback_failed = True
+                        logger.warning("SSH output callback failed", exc_info=True)
+
+            def feed(name, data):
+                if not data:
+                    return
+                chunks[name].append(data)
+                normalized = (bytes(partial[name]) + data).replace(
+                    b'\r\n', b'\n').replace(b'\r', b'\n')
+                parts = normalized.split(b'\n')
+                partial[name] = bytearray(parts.pop())
+                for part in parts:
+                    emit_segment(part)
+
+            def flush(name):
+                raw = bytes(partial[name])
+                partial[name] = bytearray()
+                if raw:
+                    emit_segment(raw)
+
+            deadline = time.monotonic() + backstop
+            inactive_budget = float(inactivity) if inactivity is not None else backstop
+            idle_deadline = time.monotonic() + inactive_budget
+            out_done = err_done = False
+            while not (out_done and err_done):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'command still running after {backstop:g}s')
+                progressed = False
+                channel_closed = bool(getattr(channel, 'eof_received', False)
+                                      or getattr(channel, 'closed', False))
+                if not out_done:
+                    if channel.recv_ready():
+                        data = channel.recv(65536)
+                        if data:
+                            feed('out', data)
+                            progressed = True
+                            idle_deadline = time.monotonic() + inactive_budget
+                        else:
+                            out_done = True
+                    elif channel_closed:
+                        out_done = True
+                if not err_done:
+                    if channel.recv_stderr_ready():
+                        data = channel.recv_stderr(65536)
+                        if data:
+                            feed('err', data)
+                            progressed = True
+                            idle_deadline = time.monotonic() + inactive_budget
+                        else:
+                            err_done = True
+                    elif channel_closed:
+                        err_done = True
+                if not (out_done and err_done) and not progressed:
+                    if time.monotonic() >= idle_deadline:
+                        raise TimeoutError(
+                            f'command inactive after {inactive_budget:g}s')
+                    time.sleep(0.01)
+            flush('out')
+            flush('err')
+            return b''.join(chunks['out']), b''.join(chunks['err'])
 
         def pull(name, stream):
             try:
@@ -740,7 +753,7 @@ class SSHManager:
                     # writes more than one channel window while nobody reads it.
                     out_bytes, err_bytes = self._drain_streams(
                         stdout, stderr, 2 * timeout + _KILL_SWITCH_GRACE + 5,
-                        on_line=on_line)
+                        on_line=on_line, inactivity=timeout)
                     out = out_bytes.decode('utf-8', errors='replace').strip()
                     err = err_bytes.decode('utf-8', errors='replace').strip()
                     # recv_exit_status() itself waits on an Event with no timeout.
