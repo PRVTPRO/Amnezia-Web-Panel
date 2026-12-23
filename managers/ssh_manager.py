@@ -5,6 +5,7 @@ Replicates the ServerController logic from the AmneziaVPN client.
 
 import paramiko
 import io
+import queue
 import time
 import threading
 import logging
@@ -502,12 +503,18 @@ class SSHManager:
         self.connect()
         return True
 
-    def run_command(self, command, timeout=60, _retried=False, stdin_input=None):
+    def run_command(self, command, timeout=60, _retried=False, stdin_input=None,
+                    on_line=None):
         """Execute command on remote server.
 
         stdin_input, when given, is written to the channel's stdin right after
         exec and the write side is closed (same semantics as a shell pipe).
         Used to feed the sudo password without putting it on the command line.
+
+        on_line, when given, is called from the invoking thread with each
+        complete stdout/stderr line as it arrives (control/CR fragments are
+        split and stripped). This lets long installs stream output into the
+        install journal instead of buffering it until the command exits.
 
         _conn_lock is held for the whole command so force_disconnect() (pool
         eviction) cannot tear down the transport mid-command.
@@ -523,7 +530,8 @@ class SSHManager:
                 return "", (f"SSH to {self.host} is still busy with a previous "
                             f"command"), -1
             with _conn_lock_of(self):
-                return self._run_command_locked(command, timeout, _retried, stdin_input)
+                return self._run_command_locked(command, timeout, _retried,
+                                                stdin_input, on_line=on_line)
 
     def last_transport_kind(self):
         """Typed outcome of the last command run in this thread."""
@@ -555,7 +563,7 @@ class SSHManager:
         ))
 
     @staticmethod
-    def _drain_streams(stdout, stderr, backstop):
+    def _drain_streams(stdout, stderr, backstop, on_line=None):
         """Read stdout and stderr concurrently, bounded by the kill switch.
 
         Both streams share one channel window: reading stdout to EOF while a
@@ -567,8 +575,77 @@ class SSHManager:
         runtime, so a command that keeps printing may legitimately run longer.
         The only cap is the caller's kill switch, which closes the transport
         when the whole command overruns.
+
+        With ``on_line`` set, reader threads only enqueue complete lines and
+        the invoking thread drains them into the callback while the command is
+        still running. The callback never runs on a reader thread, so callers
+        can mutate their journal state and write files without extra locking.
         """
         results = {}
+        if on_line is not None:
+            pending = queue.Queue()
+
+            def pull(name, stream):
+                chunks = []
+                try:
+                    while True:
+                        line = stream.readline()
+                        if not line:
+                            break
+                        if isinstance(line, str):
+                            line = line.encode('utf-8', errors='replace')
+                        chunks.append(line)
+                        pending.put(line)
+                except Exception as exc:
+                    results[name + '_error'] = exc
+                else:
+                    results[name] = b''.join(chunks)
+                finally:
+                    pending.put(None)
+
+            readers = [threading.Thread(target=pull, args=('out', stdout), daemon=True),
+                       threading.Thread(target=pull, args=('err', stderr), daemon=True)]
+            for reader in readers:
+                reader.start()
+            deadline = time.monotonic() + backstop
+            finished = 0
+            callback_failed = False
+            while finished < 2:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f'command still running after {backstop:g}s')
+                try:
+                    line = pending.get(timeout=min(0.2, remaining))
+                except queue.Empty:
+                    if not any(reader.is_alive() for reader in readers):
+                        # Both reader threads exited but sentinels are lost:
+                        # never spin until the wall-clock deadline.
+                        break
+                    continue
+                if line is None:
+                    finished += 1
+                    continue
+                text = line.decode('utf-8', errors='replace')
+                for part in text.replace('\r', '\n').splitlines():
+                    part = part.strip()
+                    if not part:
+                        continue
+                    try:
+                        on_line(part)
+                    except Exception:
+                        if not callback_failed:
+                            callback_failed = True
+                            logger.warning("SSH output callback failed", exc_info=True)
+            for reader in readers:
+                reader.join(timeout=1.0)
+            if any(reader.is_alive() for reader in readers):
+                raise TimeoutError(f'command still running after {backstop:g}s')
+            if finished < 2:
+                raise TimeoutError(f'command output ended before EOF after {backstop:g}s')
+            for key in ('out_error', 'err_error'):
+                if key in results:
+                    raise results[key]
+            return results.get('out', b''), results.get('err', b'')
 
         def pull(name, stream):
             try:
@@ -590,7 +667,8 @@ class SSHManager:
                 raise results[key]
         return results.get('out', b''), results.get('err', b'')
 
-    def _run_command_locked(self, command, timeout, _retried, stdin_input=None):
+    def _run_command_locked(self, command, timeout, _retried, stdin_input=None,
+                            on_line=None):
         # One budget for the whole call: exec_command() bounds the channel open,
         # the reads below bound inactivity, and the status wait uses the rest.
         timeout = float(timeout) if timeout else 60.0
@@ -627,7 +705,11 @@ class SSHManager:
                     _set_transport_kind('interrupted')
                     logger.error(f"reconnect failed: {ce}")
                     return "", self._reason(ce), -1
-                return self.run_command(command, timeout=timeout, _retried=True, stdin_input=stdin_input)
+                retry_kwargs = dict(timeout=timeout, _retried=True,
+                                    stdin_input=stdin_input)
+                if on_line is not None:
+                    retry_kwargs['on_line'] = on_line
+                return self.run_command(command, **retry_kwargs)
             _set_transport_kind('interrupted')
             logger.error(f"exec failed after retry: {e}")
             return "", self._reason(e), -1
@@ -657,7 +739,8 @@ class SSHManager:
                     # documents that recv_exit_status() deadlocks when the command
                     # writes more than one channel window while nobody reads it.
                     out_bytes, err_bytes = self._drain_streams(
-                        stdout, stderr, 2 * timeout + _KILL_SWITCH_GRACE + 5)
+                        stdout, stderr, 2 * timeout + _KILL_SWITCH_GRACE + 5,
+                        on_line=on_line)
                     out = out_bytes.decode('utf-8', errors='replace').strip()
                     err = err_bytes.decode('utf-8', errors='replace').strip()
                     # recv_exit_status() itself waits on an Event with no timeout.
@@ -714,7 +797,7 @@ class SSHManager:
 
             return out, err, exit_code
 
-    def run_sudo_command(self, command, timeout=60):
+    def run_sudo_command(self, command, timeout=60, on_line=None):
         """
         Execute command with sudo, automatically handling password.
         Strips 'sudo ' from the beginning of command if present,
@@ -724,9 +807,10 @@ class SSHManager:
         clean_cmd = command
         if clean_cmd.strip().startswith('sudo '):
             clean_cmd = clean_cmd.strip()[5:]
+        extra = {'on_line': on_line} if on_line is not None else {}
 
         if self._is_root:
-            return self.run_command(clean_cmd, timeout=timeout)
+            return self.run_command(clean_cmd, timeout=timeout, **extra)
 
         if self.password:
             # Feed the password via channel stdin: keeping it out of the
@@ -734,24 +818,26 @@ class SSHManager:
             # and the remote process list.
             return self.run_command(
                 f"sudo -S -p '' {clean_cmd}", timeout=timeout,
-                stdin_input=self.password + '\n')
+                stdin_input=self.password + '\n', **extra)
 
-        return self.run_command(f"sudo {clean_cmd}", timeout=timeout)
+        return self.run_command(f"sudo {clean_cmd}", timeout=timeout, **extra)
 
-    def run_sudo_script(self, script, timeout=120):
+    def run_sudo_script(self, script, timeout=120, on_line=None):
         """
         Execute a multi-line script with sudo/root privileges.
         Writes script to /tmp via SFTP, then runs with sudo bash.
         """
+        extra = {'on_line': on_line} if on_line is not None else {}
         if self._is_root:
-            return self.run_script(script, timeout=timeout)
+            return self.run_script(script, timeout=timeout, **extra)
 
         # Atomically allocate private staging; never follow a preplanted /tmp file.
         tmp_dir = self._make_private_temp_dir()
         try:
             tmp_script = tmp_dir + '/script.sh'
             self.upload_file(script, tmp_script)
-            return self.run_sudo_command('bash ' + shlex.quote(tmp_script), timeout=timeout)
+            return self.run_sudo_command('bash ' + shlex.quote(tmp_script),
+                                         timeout=timeout, **extra)
         finally:
             try:
                 self.run_command('rm -rf -- ' + shlex.quote(tmp_dir))
@@ -805,9 +891,10 @@ class SSHManager:
                 logger.warning(
                     'Failed to remove private remote staging %s: %s', path, exc)
 
-    def run_script(self, script, timeout=120):
+    def run_script(self, script, timeout=120, on_line=None):
         """Execute a multi-line script on remote server."""
-        return self.run_command(script, timeout=timeout)
+        extra = {'on_line': on_line} if on_line is not None else {}
+        return self.run_command(script, timeout=timeout, **extra)
 
     def upload_file(self, content, remote_path):
         """Upload text content to a remote file via SFTP."""

@@ -2117,46 +2117,90 @@ def get_protocol_manager(ssh, protocol: str):
 
 
 
-def ensure_docker_installed(ssh):
-    """Ensure Docker is installed and running before installing any protocol/service."""
+def ensure_docker_installed(ssh, on_line=None):
+    """Ensure Docker is installed and running before installing any protocol/service.
+
+    When ``on_line`` is given, package-manager output and state lines are
+    delivered to it as they arrive, so the install journal reports progress
+    during a slow Docker installation instead of staying on the check line.
+    """
+    def emit(value):
+        if on_line is None:
+            return
+        for raw in str(value).replace('\r', '\n').splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                on_line(line)
+            except Exception:
+                logger.warning("Docker install log callback failed", exc_info=True)
+
+    def service_active(value):
+        text = (value or '').strip().lower()
+        return text == 'active' or ('running' in text and 'not running' not in text)
+
     out, _, code = ssh.run_command("docker --version 2>/dev/null")
     if code == 0 and out.strip():
         status, _, _ = ssh.run_command("systemctl is-active docker 2>/dev/null || service docker status 2>/dev/null")
-        if 'active' in status or 'running' in status.lower():
+        if service_active(status):
             return 'Docker already installed'
+        emit('Docker is installed but not running; starting Docker service...')
         ssh.run_sudo_command("systemctl enable --now docker 2>/dev/null || service docker start 2>/dev/null || true", timeout=60)
         status, _, _ = ssh.run_command("systemctl is-active docker 2>/dev/null || service docker status 2>/dev/null")
-        if 'active' in status or 'running' in status.lower():
+        if service_active(status):
             return 'Docker service started'
+        emit('Docker service did not start; installing Docker...')
 
+    emit('Docker is not installed; installing Docker...')
     script = r"""
 set -e
+export LC_ALL=C
+run_pm() {
+  if command -v stdbuf >/dev/null 2>&1; then
+    stdbuf -oL -eL "$@"
+  else
+    "$@"
+  fi
+}
 if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -y
-  apt-get install -y docker.io
+  echo "> apt-get update"
+  run_pm apt-get update -y
+  echo "> apt-get install docker.io"
+  run_pm apt-get install -y docker.io
 elif command -v dnf >/dev/null 2>&1; then
-  dnf install -y docker
+  echo "> dnf install docker"
+  run_pm dnf install -y docker
 elif command -v yum >/dev/null 2>&1; then
-  yum install -y docker
+  echo "> yum install docker"
+  run_pm yum install -y docker
 elif command -v zypper >/dev/null 2>&1; then
-  zypper --non-interactive refresh
-  zypper --non-interactive install docker
+  echo "> zypper refresh"
+  run_pm zypper --non-interactive refresh
+  echo "> zypper install docker"
+  run_pm zypper --non-interactive install docker
 elif command -v pacman >/dev/null 2>&1; then
-  pacman -Sy --noconfirm --noprogressbar docker
+  echo "> pacman install docker"
+  run_pm pacman -Sy --noconfirm --noprogressbar docker
 else
   echo "Packet manager not found" >&2
   exit 1
 fi
+echo "> systemctl enable --now docker"
 (systemctl enable --now docker || service docker start || true)
 sleep 3
 docker --version
 """
-    out, err, code = ssh.run_sudo_script(script, timeout=300)
+    if on_line is None:
+        out, err, code = ssh.run_sudo_script(script, timeout=300)
+    else:
+        out, err, code = ssh.run_sudo_script(script, timeout=300, on_line=emit)
     if code != 0:
         raise RuntimeError(f"Failed to install Docker: {err or out}")
     status, _, _ = ssh.run_command("systemctl is-active docker 2>/dev/null || service docker status 2>/dev/null")
-    if 'active' not in status and 'running' not in status.lower():
+    if not service_active(status):
+        emit('Docker service is not running after installation')
         raise RuntimeError("Docker installed but service is not running")
     return 'Docker installed successfully'
 
@@ -11137,7 +11181,9 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
         op_log(op, 'start', f"installing {protocol_display_name(install_protocol)} "
                             f"on {server.get('name') or server.get('host') or server_id}")
         op_log(op, 'docker', 'checking Docker on the server')
-        docker_install_log = await asyncio.to_thread(ensure_docker_installed, ssh)
+        docker_install_log = await asyncio.to_thread(
+            ensure_docker_installed, ssh,
+            on_line=lambda line: op_log(op, 'docker', line))
         if docker_install_log:
             for line in str(docker_install_log).splitlines():
                 op_log(op, 'docker', line)
