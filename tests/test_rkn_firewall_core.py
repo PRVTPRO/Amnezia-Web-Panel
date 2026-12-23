@@ -324,15 +324,16 @@ sys.exit(2)
 '''
 
 DOCKER_STUB = '''#!/usr/bin/env bash
+if [ -n "${DOCKER_LOG:-}" ]; then echo "$*" >> "$DOCKER_LOG"; fi
 case "$*" in
     *FirewallBackend.Driver*)
         if [ "${FAKE_DOCKER_RC:-0}" != "0" ]; then exit "${FAKE_DOCKER_RC}"; fi
-        printf '%s\\n' "${FAKE_DOCKER_DRIVER:-}"
+        printf '%s\\n' "${FAKE_DOCKER_DRIVER-iptables}"
         exit 0
         ;;
     *ServerVersion*|*info*)
         if [ "${FAKE_DOCKER_INFO_RC:-0}" != "0" ]; then exit "${FAKE_DOCKER_INFO_RC}"; fi
-        printf '%s\\n' "${FAKE_DOCKER_VERSION:-27.0.0}"
+        printf '%s\\n' "${FAKE_DOCKER_VERSION:-28.1.1}"
         exit 0
         ;;
     *) exit 0 ;;
@@ -390,6 +391,16 @@ exit 0
 '''
 
 CURL_STUB = '''#!/usr/bin/env bash
+if [ -n "${CURL_LOG:-}" ]; then echo "$*" >> "$CURL_LOG"; fi
+case "$*" in
+    *--unix-socket*http://localhost/info*)
+        [ "${CURL_API_ENABLE:-0}" = "1" ] || exit 2
+        rc="${CURL_API_RC:-0}"
+        [ "$rc" = "0" ] || exit "$rc"
+        printf '%s' "${CURL_API_JSON:-}"
+        exit 0
+        ;;
+esac
 out=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -819,7 +830,9 @@ class SandboxCase(unittest.TestCase):
 class BackendClassificationTests(SandboxCase):
     def test_docker_driver_values(self):
         cases = [
-            ('', '0', 'iptables', {}),                 # missing field, modern daemon
+            ('', '0', 'unknown', {}),                 # modern daemon: missing field is fail-closed
+            ('', '0', 'iptables', {'FAKE_DOCKER_VERSION': '20.10.24'}),  # old daemon: missing field = iptables
+            ('', '0', 'iptables', {'FAKE_DOCKER_VERSION': '26.1.5+dfsg1'}),  # pre-FirewallBackend Docker 26
             ('nftables', '0', 'unsupported', {}),
             ('nftables+firewalld', '0', 'unsupported', {}),
             ('iptables+firewalld', '0', 'iptables', {}),
@@ -837,8 +850,93 @@ class BackendClassificationTests(SandboxCase):
                 proc = self.sb.driver('docker_layer', env=env)
                 self.assertEqual(proc.stdout.strip(), expected, proc.stderr)
 
+    def _api_layer(self, payload, extra=None):
+        env = {'CURL_API_ENABLE': '1', 'CURL_API_JSON': payload}
+        if extra:
+            env.update(extra)
+        return self.sb.driver('docker_layer', env=env)
+
+    def test_api_info_classification_matrix(self):
+        def info(ver, driver=None, api='1.48', extra=None):
+            d = {'ServerVersion': ver, 'ApiVersion': api, 'Driver': 'overlay2'}
+            if driver is not None:
+                d['FirewallBackend'] = {'Driver': driver}
+            if extra:
+                d.update(extra)
+            return json.dumps(d)
+
+        cases = [
+            (info('20.10.24', api='1.41'), 'iptables'),
+            (info('20.10.24', None, api='1.41'), 'iptables'),
+            (info('20.10.24', '', api='1.41'), 'iptables'),
+            (info('26.1.5+dfsg1', None, api='1.45'), 'iptables'),
+            (info('28.1.1', None), 'unknown'),
+            (info('28.1.1', ''), 'unknown'),
+            (info('28.1.1', 'iptables'), 'iptables'),
+            (info('28.1.1', 'iptables-legacy'), 'iptables'),
+            (info('28.1.1', 'iptables+firewalld'), 'iptables'),
+            (info('28.1.1', 'nftables'), 'unsupported'),
+            (info('28.1.1', 'nftables+firewalld'), 'unsupported'),
+            (info('28.1.1', 'weird'), 'unknown'),
+            (json.dumps({'ServerVersion': '28.1.1', 'ApiVersion': '1.48', 'FirewallBackend': None}), 'unknown'),
+            (json.dumps({'ServerVersion': '28.1.1', 'ApiVersion': '1.48', 'FirewallBackend': {'Driver': None}}), 'unknown'),
+            ('{not json', 'unknown'),
+            ('', 'unknown'),
+        ]
+        for payload, expected in cases:
+            with self.subTest(payload=payload):
+                proc = self._api_layer(payload)
+                self.assertEqual(proc.stdout.strip(), expected, proc.stderr)
+
+    def test_api_failure_is_unknown_without_cli_fallback(self):
+        dlog = self.sb.tmp / 'docker.log'
+        clog = self.sb.tmp / 'curl.log'
+        for rc in ('7', '22', '28'):
+            if dlog.exists(): dlog.unlink()
+            if clog.exists(): clog.unlink()
+            proc = self._api_layer('{}', {'CURL_API_RC': rc,
+                                          'DOCKER_LOG': str(dlog), 'CURL_LOG': str(clog)})
+            self.assertEqual(proc.stdout.strip(), 'unknown', proc.stderr)
+            self.assertFalse(dlog.exists() and dlog.read_text(encoding='utf-8').strip(),
+                             'CLI fallback must not run after definitive API failure')
+            self.assertIn('--noproxy *', clog.read_text(encoding='utf-8'))
+
+    def test_no_python3_or_curl_falls_back_to_cli(self):
+        # CURL_API_ENABLE=0 имитирует старый curl без --unix-socket (rc=2) → CLI.
+        dlog = self.sb.tmp / 'docker.log'
+        env = {'CURL_API_ENABLE': '0', 'FAKE_DOCKER_DRIVER': 'nftables',
+               'DOCKER_LOG': str(dlog)}
+        proc = self.sb.driver('docker_layer', env=env)
+        self.assertEqual(proc.stdout.strip(), 'unsupported', proc.stderr)
+        self.assertTrue(dlog.read_text(encoding='utf-8').strip())
+
+    def test_docker_host_and_context_handling(self):
+        dlog = self.sb.tmp / 'docker.log'
+        clog = self.sb.tmp / 'curl.log'
+        env = {'CURL_API_ENABLE': '1',
+               'CURL_API_JSON': json.dumps({'ServerVersion': '28.1.1', 'ApiVersion': '1.48',
+                                            'FirewallBackend': {'Driver': 'iptables'}}),
+               'DOCKER_HOST': 'unix:///custom/docker.sock',
+               'CURL_LOG': str(clog), 'DOCKER_LOG': str(dlog)}
+        proc = self.sb.driver('docker_layer', env=env)
+        self.assertEqual(proc.stdout.strip(), 'iptables', proc.stderr)
+        self.assertIn('--unix-socket /custom/docker.sock', clog.read_text(encoding='utf-8'))
+        self.assertFalse(dlog.exists() and dlog.read_text(encoding='utf-8').strip())
+        for extra in ({'DOCKER_HOST': 'tcp://192.0.2.1:2375'},
+                      {'DOCKER_CONTEXT': 'remote'}):
+            if dlog.exists(): dlog.unlink()
+            if clog.exists(): clog.unlink()
+            e = {'CURL_API_ENABLE': '1', 'FAKE_DOCKER_DRIVER': 'iptables',
+                 'DOCKER_LOG': str(dlog), 'CURL_LOG': str(clog)}
+            e.update(extra)
+            proc = self.sb.driver('docker_layer', env=e)
+            self.assertEqual(proc.stdout.strip(), 'iptables', proc.stderr)
+            self.assertTrue(dlog.read_text(encoding='utf-8').strip(),
+                            'non-unix DOCKER_HOST/DOCKER_CONTEXT must use CLI')
+            self.assertFalse(clog.exists() and clog.read_text(encoding='utf-8').strip())
+
     def test_no_docker_is_absent(self):
-        proc = self.sb.run_code('PATH="$SANDBOX/empty"; docker_layer')
+        proc = self.sb.run_code('reset_backend_cache; PATH="$SANDBOX/empty"; docker_layer')
         self.assertEqual(proc.stdout.strip(), 'absent', proc.stderr)
 
 
@@ -1295,6 +1393,19 @@ class UnitsTests(unittest.TestCase):
         service = ENSURE_SERVICE.read_text(encoding='utf-8')
         self.assertIn('ensure-jumps', service)
         self.assertNotIn('Restart=', service)
+        self.assertIn('After=rkn-extra-block.service', service)
+        self.assertNotIn('[Install]', service)
+        self.assertNotIn('WantedBy=multi-user.target', service)
+
+    def test_installer_and_repair_do_not_enable_ensure_service(self):
+        installer = INSTALL.read_text(encoding='utf-8')
+        self.assertNotIn('systemctl enable rkn-extra-block-ensure.service', installer)
+        self.assertIn('systemctl disable rkn-extra-block-ensure.service', installer)
+        script = SCRIPT.read_text(encoding='utf-8')
+        self.assertNotIn('systemctl enable rkn-extra-block-ensure.service', script)
+        self.assertIn('systemctl disable rkn-extra-block-ensure.service', script)
+        self.assertIn('flock -w "$wait" 9', script)
+        self.assertIn('lock_try || exit 0', script)
 
     def test_base_units_still_match_embedded_copies(self):
         self.assertEqual(
@@ -1352,6 +1463,7 @@ class EnsureTests(SandboxCase):
         self.assertIn('lists_missing', proc.stdout)
 
     def test_ensure_returns_zero_on_backend_error(self):
+        (self.sb.conf / 'state').write_text('on', encoding='utf-8')
         self.sb.add_legacy()
         chains = {'INPUT': [], 'OUTPUT': [],
                   'FORWARD': [['-j', 'DOCKER-USER']], 'DOCKER-USER': []}
@@ -1362,6 +1474,87 @@ class EnsureTests(SandboxCase):
             env={'FAKE_DOCKER_DRIVER': 'iptables'})
         self.assertIn('rc=0', proc.stdout, proc.stderr)
         self.assertIn('backend_ambiguous', proc.stdout)
+
+    def _ready_docker_host(self):
+        self.sb.set_ipt({'INPUT': [], 'OUTPUT': [],
+                         'FORWARD': [['-j', 'DOCKER-USER']], 'DOCKER-USER': []})
+        self.sb.set_sets(sets_payload())
+
+    def _api_env(self, clog, dlog):
+        return {'CURL_API_ENABLE': '1',
+                'CURL_API_JSON': json.dumps({'ServerVersion': '28.1.1', 'ApiVersion': '1.48',
+                                             'FirewallBackend': {'Driver': 'iptables'}}),
+                'CURL_LOG': str(clog), 'DOCKER_LOG': str(dlog)}
+
+    def test_ensure_fast_path_does_not_probe_docker(self):
+        self._ready_docker_host()
+        clog = self.sb.tmp / 'curl.log'; dlog = self.sb.tmp / 'docker.log'
+        env = self._api_env(clog, dlog)
+        self.assert_rc(self.sb.driver('cmd_on', env=env), 0)
+        proc = self.sb.run_code(
+            'rm -f "$CURL_LOG" "$DOCKER_LOG"; reset_backend_cache; '
+            'cmd_ensure_jumps; echo "rc=$?"; cat "$ENSURE_STATUS_FILE"', env=env)
+        self.assertIn('rc=0', proc.stdout, proc.stderr)
+        self.assertIn('rc=0 ok', proc.stdout)
+        self.assertFalse(clog.exists() and clog.read_text(encoding='utf-8').strip(),
+                         'fast path must not call curl')
+        self.assertFalse(dlog.exists() and dlog.read_text(encoding='utf-8').strip(),
+                         'fast path must not call docker CLI')
+
+    def test_ensure_one_probe_and_restores_missing_jump(self):
+        self._ready_docker_host()
+        clog = self.sb.tmp / 'curl.log'; dlog = self.sb.tmp / 'docker.log'
+        env = self._api_env(clog, dlog)
+        self.assert_rc(self.sb.driver('cmd_on', env=env), 0)
+        chains = self.sb.get_ipt()['chains']
+        chains['DOCKER-USER'] = []
+        self.sb.set_ipt(chains)
+        proc = self.sb.run_code(
+            'rm -f "$CURL_LOG" "$DOCKER_LOG"; reset_backend_cache; '
+            'cmd_ensure_jumps; echo "rc=$?"; cat "$ENSURE_STATUS_FILE"', env=env)
+        self.assertIn('rc=0 ok', proc.stdout, proc.stderr)
+        self.assertIn(['-j', 'RKN_EXTRA_DOCKER'],
+                      self.sb.get_ipt()['chains']['DOCKER-USER'])
+        curl_lines = [l for l in clog.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual(len(curl_lines), 1, curl_lines)
+        self.assertFalse(dlog.exists() and dlog.read_text(encoding='utf-8').strip())
+
+    def test_ensure_state_off_skips_docker_probe(self):
+        (self.sb.conf / 'state').write_text('off', encoding='utf-8')
+        self.sb.set_ipt({'INPUT': [], 'OUTPUT': [], 'FORWARD': []})
+        clog = self.sb.tmp / 'curl.log'; dlog = self.sb.tmp / 'docker.log'
+        env = self._api_env(clog, dlog)
+        proc = self.sb.run_code(
+            'rm -f "$CURL_LOG" "$DOCKER_LOG"; reset_backend_cache; '
+            'cmd_ensure_jumps; echo "rc=$?"; cat "$ENSURE_STATUS_FILE"', env=env)
+        self.assertIn('rc=0 ok', proc.stdout, proc.stderr)
+        self.assertFalse(clog.exists() and clog.read_text(encoding='utf-8').strip())
+        self.assertFalse(dlog.exists() and dlog.read_text(encoding='utf-8').strip())
+
+    def test_transient_unknown_is_not_cached(self):
+        # First API call fails (rc 7) -> unknown; a later call in a fresh
+        # process succeeds, proving the failed probe was not persisted.
+        self._ready_docker_host()
+        clog = self.sb.tmp / 'curl.log'; dlog = self.sb.tmp / 'docker.log'
+        env = self._api_env(clog, dlog)
+        bad = dict(env, CURL_API_RC='7')
+        p1 = self.sb.run_code('reset_backend_cache; docker_layer', env=bad)
+        self.assertEqual(p1.stdout.strip(), 'unknown')
+        p2 = self.sb.run_code('reset_backend_cache; docker_layer', env=env)
+        self.assertEqual(p2.stdout.strip(), 'iptables')
+
+    def test_repeated_detect_backend_reuses_docker_probe(self):
+        self._ready_docker_host()
+        clog = self.sb.tmp / 'curl.log'; dlog = self.sb.tmp / 'docker.log'
+        env = self._api_env(clog, dlog)
+        proc = self.sb.run_code(
+            'rm -f "$CURL_LOG" "$DOCKER_LOG"; reset_backend_cache; '
+            'detect_backend; detect_backend; detect_backend', env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # 3 вызова detect_backend — один Docker API-запрос, CLI не вызывается.
+        curl_lines = [l for l in clog.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual(len(curl_lines), 1, curl_lines)
+        self.assertFalse(dlog.exists() and dlog.read_text(encoding='utf-8').strip())
 
 
 TAR_OK_STUB = '''#!/usr/bin/env bash

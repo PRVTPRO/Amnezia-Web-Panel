@@ -263,6 +263,17 @@ phase_files() {
     install -m 0644 "$STAGE/repo/rkn-extra-block-ensure.timer" /etc/systemd/system/rkn-extra-block-ensure.timer
     install -m 0644 "$STAGE/repo/rkn-agent.service" /etc/systemd/system/rkn-agent.service
     install -m 0644 "$STAGE/repo/rkn-agent.timer" /etc/systemd/system/rkn-agent.timer
+    mkdir -p /etc/logrotate.d
+    cat > /etc/logrotate.d/rkn-extra-block <<'EOF'
+/var/log/rkn-extra-block.log {
+    daily
+    rotate 7
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
     mkdir -p /etc/rkn-extra-block
     if [ ! -f /etc/rkn-extra-block/config ]; then
         cat > /etc/rkn-extra-block/config <<'EOF'
@@ -300,8 +311,9 @@ phase_services() {
     fi
     echo "rknblock: services: boot restore enabled"
     systemctl enable --now rkn-extra-block-ensure.timer
-    systemctl enable rkn-extra-block-ensure.service
-    echo "rknblock: services: jump reconcile timer enabled"
+    systemctl disable rkn-extra-block-ensure.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/multi-user.target.wants/rkn-extra-block-ensure.service 2>/dev/null || true
+    echo "rknblock: services: jump reconcile timer enabled (ensure.service only via timer)"
     systemctl enable --now rkn-agent.timer
     echo "rknblock: services: rkn-agent.timer enabled"
 }

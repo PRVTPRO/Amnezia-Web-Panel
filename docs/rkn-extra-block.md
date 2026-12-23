@@ -38,6 +38,14 @@ jump'ы в `DOCKER-USER` (если Docker её создал) или в `FORWARD`
 обходит капчу и защиту при скачивании списков: если `raw.githubusercontent.com`
 недоступен, обновление честно завершается ошибкой, а прежние наборы остаются.
 
+Docker-слой определяется через Docker Engine API (`GET /info` по unix-сокету)
+с fallback на `docker info`; результат кэшируется в пределах одного запуска
+(повторные `detect_backend` не запускают Docker CLI заново). Если наши jump'ы
+и цепочки уже на месте в штатном docker-режиме iptables, `ensure-jumps`
+работает по быстрому пути и вообще не обращается к Docker; при `state=off`
+Docker-зонд тоже не выполняется. При ошибке API/сокета слой считается
+`unknown` (без повторного тяжёлого CLI).
+
 ## 2. Требования
 
 ### 2.1. Обязательное
@@ -88,8 +96,16 @@ jump'ы в `DOCKER-USER` (если Docker её создал) или в `FORWARD`
 
 ### 2.4. Docker
 
-Docker может быть любой версии или отсутствовать. Слой определяется по
-`docker info --format '{{.FirewallBackend.Driver}}'`:
+Docker может быть любой версии или отсутствовать. Слой определяется через
+`GET /info` по unix-сокету (`curl --unix-socket /var/run/docker.sock
+http://localhost/info`, учитывается `DOCKER_HOST=unix://...`), с fallback на
+`docker info --format '{{.FirewallBackend.Driver}}'` только если `curl`/`python3`
+недоступны или `DOCKER_HOST`/`DOCKER_CONTEXT` указывают не на локальный unix-сокет.
+Поле `FirewallBackend.Driver` классифицируется как `iptables*` → `iptables`,
+`nftables*`/`*firewalld*` → `unsupported`, иначе `unknown`; пустое/отсутствующее
+поле допустимо как `iptables` только для Docker < 28 (по `ServerVersion`), для
+новых версий это fail-closed `unknown`. Таймаут/HTTP-ошибка/битый JSON от API
+дают `unknown` без повторного запуска `docker info`.
 
 | Значение `docker_layer` | Условие | Что делает плагин |
 |---|---|---|
@@ -194,12 +210,17 @@ sudo tar tzf /root/backups-rkn-manual-$TS.tgz >/dev/null && echo BACKUP-OK
 * `/var/log/rkn-scans.json` — статистика срабатываний (создаётся при установке);
 * `/etc/systemd/system/rkn-extra-block.service.d/10-rkn-after.conf` — условный
   drop-in `After=docker.service` / `After=netfilter-persistent.service`, если
-  такие юниты есть (никаких `Wants` и правок `docker.service`).
+  такие юниты есть (никаких `Wants` и правок `docker.service`);
+* `/etc/logrotate.d/rkn-extra-block` — ежедневная ротация
+  `/var/log/rkn-extra-block.log` (7 файлов, сжатие, `copytruncate`).
 
 Включаются: `rkn-extra-block.timer` (ежедневный запуск `boot`),
 `rkn-extra-block.service` (`boot` при загрузке), 
 `rkn-extra-block-ensure.timer` (каждые 60 секунд проверяет jump'ы после
 перезапуска Docker), `rkn-agent.timer` (ежечасный сбор статистики).
+`rkn-extra-block-ensure.service` включается только по таймеру (не имеет
+`[Install]` и не стартует напрямую из `multi-user.target`): это исключает
+гонку с `rkn-extra-block.service` на загрузке.
 
 ## 4. Проверка после установки
 
@@ -518,10 +539,12 @@ IPv6 не нужен, правильнее выключить его на уро
 **Симптом.** `ERROR: другой экземпляр rkn-extra-block уже работает`,
 команда завершается с ненулевым кодом.
 
-**Причина.** Все изменяющие команды берут неблокирующую блокировку
-`/run/rkn-extra-block.lock`. Конкурируют: таймер `rkn-extra-block-ensure.timer`
-(раз в 60 секунд), панель (установка, включение, обновление), ручной запуск.
-Блокировка снимается вместе с процессом; сам файл после этого остаётся и
+**Причина.** Все изменяющие команды берут блокировку
+`/run/rkn-extra-block.lock` с ограниченным ожиданием (до 30 с):
+конкурируют таймер `rkn-extra-block-ensure.timer` (раз в 60 секунд), панель
+(установка, включение, обновление), ручной запуск. `ensure-jumps` использует
+неблокирующую попытку (`lock_try`) и при занятой блокировке выходит с rc=0,
+не создавая `Failed`. Блокировка снимается вместе с процессом; сам файл после этого остаётся и
 безвреден.
 
 ```bash
@@ -629,7 +652,8 @@ sudo /usr/local/sbin/rkn-extra-block repair
 восстановленной версии команды `repair` нет, заменить её шагами:
 `systemctl daemon-reload`, `systemctl enable --now rkn-extra-block.timer`,
 `systemctl enable rkn-extra-block.service`,
-`systemctl enable --now rkn-extra-block-ensure.timer`.
+`systemctl disable rkn-extra-block-ensure.service` (сервис запускается только
+таймером), `systemctl enable --now rkn-extra-block-ensure.timer`.
 
 ### 7.4. Откат после удаления
 
@@ -772,7 +796,7 @@ sudo /usr/local/sbin/rkn-extra-block uninstall
 | `log on` / `log off` | изменение | включить/выключить оба log-флага (пересобирает цепочки, лимит 10 сообщений/мин) |
 | `repair` (он же `ensure-boot`) | изменение | перезаписать юниты, включить таймеры и автозапуск, поднять правила при `state: on` |
 | `boot` | изменение | восстановление после загрузки: кэш → правила → проверка → обновление списков |
-| `ensure-jumps` | изменение | сверка jump'ов (вызывает таймер раз в 60 с), всегда rc=0, итог в `/run/rkn-extra-block-ensure.status` |
+| `ensure-jumps` | изменение | сверка jump'ов (вызывает таймер раз в 60 с; штатный быстрый путь без Docker-зонда, при необходимости один /info через unix-сокет), всегда rc=0, итог в `/run/rkn-extra-block-ensure.status` |
 | `clearscans` | изменение | обнулить `/var/log/rkn-scans.json` и сдвинуть горизонт сбора |
 | `uninstall` | изменение | полное удаление с бэкапом (раздел 8) |
 | `write-units` | изменение | служебная: перезаписать юниты из встроенных шаблонов |
@@ -794,6 +818,7 @@ sudo /usr/local/sbin/rkn-extra-block uninstall
 | `/etc/rkn-extra-block/cold_start_partial` | семьи, чьи jump'ы применились не в одной транзакции |
 | `/var/lib/rkn-extra-block/cache/` | `sets.dump`, `nets.map`, `manifest.json` — кэш для `boot` |
 | `/var/log/rkn-extra-block.log` | журнал плагина |
+| `/etc/logrotate.d/rkn-extra-block` | ротация журнала плагина |
 | `/var/log/rkn-scans.json` | статистика срабатываний (до 5000 строк) |
 | `/run/rkn-extra-block.lock` | блокировка от параллельных запусков |
 | `/run/rkn-extra-block-ensure.status` | итог последнего `ensure-jumps` (поле `ensure`) |

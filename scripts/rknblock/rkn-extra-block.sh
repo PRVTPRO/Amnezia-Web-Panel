@@ -70,8 +70,9 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG_FILE" 2>/dev/null; }
 die() { echo "ERROR: $*" >&2; log "ERROR: $*"; exit 1; }
 
 lock() {
+    local wait="${1:-30}"
     exec 9>"$LOCK_FILE" || die "не удалось открыть $LOCK_FILE"
-    flock -n 9 || die "другой экземпляр rkn-extra-block уже работает"
+    flock -w "$wait" 9 || die "другой экземпляр rkn-extra-block уже работает"
 }
 
 get_state() { [ -f "$STATE_FILE" ] && cat "$STATE_FILE" 2>/dev/null || echo "off"; }
@@ -108,6 +109,7 @@ flag_val() {
 flags_line() { echo "flags: block_in=$(flag_val block_in) block_out=$(flag_val block_out) log_in=$(flag_val log_in) log_out=$(flag_val log_out)"; }
 
 load_config() {
+    reset_backend_cache
     # Значения по умолчанию; переопределяются /etc/rkn-extra-block/config
     URL_IN4="https://raw.githubusercontent.com/C24Be/AS_Network_List/main/blacklists_iptables/blacklist-v4.ipset"
     URL_IN6="https://raw.githubusercontent.com/C24Be/AS_Network_List/main/blacklists_iptables/blacklist-v6.ipset"
@@ -158,12 +160,102 @@ _run_timeout() {
 DOCKER_DRIVER_RAW=""
 DOCKER_LAYER="unknown"
 
-# Один вызов docker info: слой и raw driver кэшируются, detect_backend их
-# переиспользует (раньше docker info вызывался вторым проходом).
-_detect_docker_layer() {
-    DOCKER_DRIVER_RAW=""
-    if ! command -v docker >/dev/null 2>&1; then DOCKER_LAYER=absent; return; fi
-    local out rc
+# Кэш Docker-зонда на время одного процесса/команды. Семейство iptables
+# (IPT4/IPT6/MODE*) НЕ кэшируется: его заново выбирает detect_backend.
+_DOCKER_PROBE_DONE=0
+_DOCKER_PROBE_LAYER=""
+_DOCKER_PROBE_RAW=""
+_RKN_FAST_BACKEND=0
+
+reset_backend_cache() {
+    _DOCKER_PROBE_DONE=0
+    _DOCKER_PROBE_LAYER=""
+    _DOCKER_PROBE_RAW=""
+    _RKN_FAST_BACKEND=0
+}
+
+# Docker API /info через unix-сокет (только GET). rc: 0 — JSON в stdout,
+# 2 — API недоступен/не поддержан (нужен fallback на CLI), 3 — определённый
+# отказ демона/сокета (unknown без повторного тяжёлого CLI).
+_docker_info_json_api() {
+    command -v curl >/dev/null 2>&1 || return 2
+    local sock="/var/run/docker.sock" out rc
+    if [ -n "${DOCKER_CONTEXT:-}" ]; then
+        return 2
+    fi
+    if [ -n "${DOCKER_HOST:-}" ]; then
+        case "$DOCKER_HOST" in
+            unix:///*) sock="${DOCKER_HOST#unix://}" ;;
+            unix://) sock="/var/run/docker.sock" ;;
+            *) return 2 ;;
+        esac
+    fi
+    out=$(curl -fsS --noproxy '*' --max-time 2 --unix-socket "$sock" http://localhost/info 2>/dev/null)
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        printf '%s' "$out"
+        return 0
+    fi
+    # Коды 1/2 обычно означают старый curl без --unix-socket или ошибку
+    # аргументов — это повод попробовать CLI. Сетевые/HTTP-ошибки (7,22,28…)
+    # уже доказывают, что API не отвечает: сразу unknown.
+    if [ "$rc" -eq 1 ] || [ "$rc" -eq 2 ]; then
+        return 2
+    fi
+    return 3
+}
+
+# Разбор /info: печатает "layer|raw_driver". Пустой/отсутствующий
+# FirewallBackend допустим только для заведомо старого Docker (<26);
+# на 26+ это fail-closed unknown.
+_parse_docker_info_json() {
+    local json="$1" parsed
+    command -v python3 >/dev/null 2>&1 || return 2
+    parsed=$(printf '%s' "$json" | python3 -c '
+import json, re, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(d, dict):
+    sys.exit(1)
+fb = d.get("FirewallBackend")
+drv = ""
+if isinstance(fb, dict):
+    v = fb.get("Driver")
+    if isinstance(v, str):
+        drv = v
+sv = str(d.get("ServerVersion") or "")
+api = str(d.get("ApiVersion") or "")
+old = False
+m = re.match(r"(\d+)", sv)
+if m:
+    old = int(m.group(1)) < 28
+else:
+    try:
+        p = api.split(".")
+        old = (int(p[0]), int(p[1])) < (1, 48)
+    except Exception:
+        old = False
+norm = "".join(drv.lower().split())
+if not norm:
+    layer = "iptables" if old else "unknown"
+elif norm.startswith("nftables"):
+    layer = "unsupported"
+elif norm.startswith("iptables"):
+    layer = "iptables"
+elif "firewalld" in norm:
+    layer = "unsupported"
+else:
+    layer = "unknown"
+print(layer + "|" + norm)
+') || return 1
+    printf '%s' "$parsed"
+}
+
+# CLI fallback (старый curl/python3, нестандартный DOCKER_HOST/context).
+_detect_docker_layer_cli() {
+    local out rc ver major
     out=$(_run_timeout 5 docker info --format '{{.FirewallBackend.Driver}}' 2>/dev/null); rc=$?
     if [ "$rc" -ne 0 ]; then
         # Old Docker has no FirewallBackend field and the template fails.
@@ -178,13 +270,61 @@ _detect_docker_layer() {
         return
     fi
     DOCKER_DRIVER_RAW=$(printf '%s' "$out" | tr -d '\r' | tr '[:upper:]' '[:lower:]' | tr -d ' ')
+    if [ -z "$DOCKER_DRIVER_RAW" ]; then
+        ver=$(_run_timeout 5 docker info --format '{{.ServerVersion}}' 2>/dev/null) || ver=""
+        major=${ver%%.*}
+        case "$major" in
+            ''|*[!0-9]*) DOCKER_LAYER=unknown ;;
+            *) if [ "$major" -lt 28 ]; then DOCKER_LAYER=iptables; else DOCKER_LAYER=unknown; fi ;;
+        esac
+        return
+    fi
     case "$DOCKER_DRIVER_RAW" in
-        "") DOCKER_LAYER=iptables ;;                 # поле отсутствует (старый docker) => iptables
         nftables*) DOCKER_LAYER=unsupported ;;       # nftables, nftables+firewalld
         iptables*) DOCKER_LAYER=iptables ;;          # iptables, iptables-legacy, iptables+firewalld
         *firewalld*) DOCKER_LAYER=unsupported ;;
         *) DOCKER_LAYER=unknown ;;
     esac
+}
+
+_detect_docker_layer() {
+    if [ "$_DOCKER_PROBE_DONE" = "1" ]; then
+        DOCKER_LAYER="$_DOCKER_PROBE_LAYER"
+        DOCKER_DRIVER_RAW="$_DOCKER_PROBE_RAW"
+        return 0
+    fi
+    DOCKER_DRIVER_RAW=""
+    if ! command -v docker >/dev/null 2>&1; then DOCKER_LAYER=absent; return; fi
+    local api_out api_rc parsed layer raw
+    api_out=$(_docker_info_json_api); api_rc=$?
+    if [ "$api_rc" -eq 0 ]; then
+        parsed=$(_parse_docker_info_json "$api_out"); api_rc=$?
+        if [ "$api_rc" -eq 0 ]; then
+            DOCKER_LAYER=${parsed%%|*}
+            DOCKER_DRIVER_RAW=${parsed#*|}
+            layer="$DOCKER_LAYER"; raw="$DOCKER_DRIVER_RAW"
+        elif [ "$api_rc" -eq 2 ]; then
+            _detect_docker_layer_cli
+            layer="$DOCKER_LAYER"; raw="$DOCKER_DRIVER_RAW"
+        else
+            DOCKER_LAYER=unknown
+            DOCKER_DRIVER_RAW=""
+            return
+        fi
+    elif [ "$api_rc" -eq 2 ]; then
+        _detect_docker_layer_cli
+        layer="$DOCKER_LAYER"; raw="$DOCKER_DRIVER_RAW"
+    else
+        DOCKER_LAYER=unknown
+        DOCKER_DRIVER_RAW=""
+        return
+    fi
+    # unknown не кэшируем: транзиентный сбой Docker не должен залипать на весь запуск.
+    if [ "$DOCKER_LAYER" != "unknown" ]; then
+        _DOCKER_PROBE_DONE=1
+        _DOCKER_PROBE_LAYER="$DOCKER_LAYER"
+        _DOCKER_PROBE_RAW="$DOCKER_DRIVER_RAW"
+    fi
 }
 
 docker_layer() {
@@ -474,6 +614,9 @@ _select_family() { # 4|6
 }
 
 detect_backend() {
+    if [ "$_RKN_FAST_BACKEND" = "1" ]; then
+        return 0
+    fi
     _detect_docker_layer
     BACKEND_LAYER="$DOCKER_LAYER"
     BACKEND_ERROR=""
@@ -2515,29 +2658,77 @@ lock_try() {
     flock -n 9 || return 1
 }
 
+# Быстрый путь ensure-jumps: обычный docker-режим iptables, когда DOCKER-USER
+# уже виден в iptables и наши jump'ы/цепочки на месте. Тогда backend
+# определяется без обращения к Docker API/CLI; при любом сомнении возвращаем 1
+# и идём обычным detect_backend (один Docker-зонд).
+_fast_backend_from_rules() {
+    BACKEND_LAYER="iptables"
+    BACKEND_ERROR=""
+    DOCKER_DRIVER=""
+    MODE4="forward"; MODE6="forward"
+    DOCKER_USER4=0; DOCKER_USER6=0
+    IPT4="iptables"; IPT6="ip6tables"
+    MODE_CAUSE4="forward"; MODE_CAUSE6="no IPv6"
+    SEL_CAUSE="select_failed"
+    _select_family 4 || return 1
+    [ "$DOCKER_USER4" = "1" ] || return 1
+    xt "$IPT4" -C FORWARD -j DOCKER-USER >/dev/null 2>&1 || return 1
+    xt "$IPT4" -C INPUT -j "$IN_CHAIN" >/dev/null 2>&1 || return 1
+    xt "$IPT4" -C OUTPUT -j "$OUT_CHAIN" >/dev/null 2>&1 || return 1
+    xt "$IPT4" -C DOCKER-USER -j "$DOCKER_CHAIN" >/dev/null 2>&1 || return 1
+    MODE4="docker"; MODE_CAUSE4="$SEL_CAUSE"
+    if have6 && command -v ip6tables >/dev/null 2>&1; then
+        _select_family 6 || return 1
+        MODE6=$([ "$DOCKER_USER6" = "1" ] && echo docker || echo forward)
+        MODE_CAUSE6="$SEL_CAUSE"
+        xt "$IPT6" -C INPUT -j "$IN_CHAIN" >/dev/null 2>&1 || return 1
+        xt "$IPT6" -C OUTPUT -j "$OUT_CHAIN" >/dev/null 2>&1 || return 1
+        if [ "$MODE6" = "docker" ]; then
+            xt "$IPT6" -C FORWARD -j DOCKER-USER >/dev/null 2>&1 || return 1
+            xt "$IPT6" -C DOCKER-USER -j "$DOCKER_CHAIN" >/dev/null 2>&1 || return 1
+        else
+            xt "$IPT6" -C FORWARD -j "$DOCKER_CHAIN" >/dev/null 2>&1 || return 1
+        fi
+    fi
+    return 0
+}
+
 cmd_ensure_jumps() {
     load_config
-    local msg=ok st
+    local msg=ok st ready=0
     st=$(get_state)
-    if ! detect_backend; then
-        msg="backend_$BACKEND_ERROR"
-    elif [ "$st" = "on" ]; then
-        if [ "$(set_count "$IN_SET4")" -lt 1 ] || [ "$(set_count "$OUT_SET4")" -lt 1 ]; then
-            msg=lists_missing
-        elif ! build_chains; then
-            msg=chains_failed
-        elif ! apply_topology --no-build; then
-            msg=topology_failed
-        elif ! cmd_verify >/dev/null 2>&1; then
-            msg=verify_failed
+    if [ "$st" = "on" ]; then
+        if _fast_backend_from_rules; then
+            _RKN_FAST_BACKEND=1
+            ready=1
+        elif detect_backend; then
+            ready=1
+        else
+            msg="backend_$BACKEND_ERROR"
+        fi
+        if [ "$ready" -eq 1 ]; then
+            if [ "$(set_count "$IN_SET4")" -lt 1 ] || [ "$(set_count "$OUT_SET4")" -lt 1 ]; then
+                msg=lists_missing
+            elif ! build_chains; then
+                msg=chains_failed
+            elif ! apply_topology --no-build; then
+                msg=topology_failed
+            elif ! cmd_verify >/dev/null 2>&1; then
+                msg=verify_failed
+            fi
         fi
     else
+        # state=off: чистим по всем доступным iptables-бинарям, Docker-зонд
+        # не нужен (на отключённом хосте это убирает поминутный вызов Docker).
+        IPT4="iptables"; IPT6="ip6tables"
         if ! remove_all_jumps; then
             msg=clean_failed
         elif ! verify_clean >/dev/null 2>&1; then
             msg=dirty
         fi
     fi
+    _RKN_FAST_BACKEND=0
     printf '%s rc=0 %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$msg" > "$ENSURE_STATUS_FILE" 2>/dev/null || true
     # Для выключенного и чистого контура текущей причины нет: снимаем залипший
     # last_error (при state=on это уже сделал cmd_verify по фактическим наборам).
@@ -2665,13 +2856,11 @@ EOF
 [Unit]
 Description=RKN extra block jump reconcile (docker restarts)
 After=network-online.target
+After=rkn-extra-block.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/rkn-extra-block ensure-jumps
-
-[Install]
-WantedBy=multi-user.target
 EOF
     mv -f "$dir/rkn-extra-block-ensure.service.tmp" "$dir/rkn-extra-block-ensure.service" || return 1
     chmod 0644 "$dir/rkn-extra-block-ensure.service" 2>/dev/null || true
@@ -2727,7 +2916,10 @@ cmd_repair() {
     systemctl enable rkn-extra-block.service || die "repair: could not enable rkn-extra-block.service"
     systemctl enable rkn-extra-block-ensure.timer || die "repair: could not enable rkn-extra-block-ensure.timer"
     systemctl enable --now rkn-extra-block-ensure.timer || die "repair: could not start rkn-extra-block-ensure.timer"
-    systemctl enable rkn-extra-block-ensure.service || die "repair: could not enable rkn-extra-block-ensure.service"
+    # Сервис ensure запускается только таймером; прямой enable на старых хостах
+    # давал гонку с rkn-extra-block.service (boot) за flock.
+    systemctl disable rkn-extra-block-ensure.service >/dev/null 2>&1 || true
+    rm -f "$UNIT_DIR/multi-user.target.wants/rkn-extra-block-ensure.service" 2>/dev/null || true
 
     local en
     en=$(systemctl is-enabled rkn-extra-block.service 2>/dev/null || true)
@@ -2939,7 +3131,9 @@ cmd_uninstall() {
           "$UNIT_AGENT_TIMER" "$UNIT_AGENT_SERVICE" \
           "$UNIT_DIR/rkn-extra-block-ensure.timer" \
           "$UNIT_DIR/rkn-extra-block-ensure.service" \
-          "$UNIT_DIR/rkn-extra-block.service.d/10-rkn-after.conf" 2>/dev/null || true
+          "$UNIT_DIR/multi-user.target.wants/rkn-extra-block-ensure.service" \
+          "$UNIT_DIR/rkn-extra-block.service.d/10-rkn-after.conf" \
+          /etc/logrotate.d/rkn-extra-block 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
     rm -f "$ENSURE_STATUS_FILE" 2>/dev/null || true
     rmdir "$UNIT_DIR/rkn-extra-block.service.d" 2>/dev/null || true
