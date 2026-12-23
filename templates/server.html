@@ -7592,7 +7592,15 @@
 
     function scrollToEntityList() {
         const section = document.getElementById('entityListSection');
-        if (section) section.scrollIntoView({ behavior: 'smooth' });
+        if (!section) return;
+        // Сразу после клика секция должна встать точно в верхний край экрана:
+        // без плавной анимации, которая на видимой вкладке едет ~секунду мимо
+        // целей. На узких окнах липкая шапка перекрывает верх — учитываем её.
+        const header = document.querySelector('.app-header');
+        const headerHeight = header && getComputedStyle(header).position === 'sticky'
+            ? header.getBoundingClientRect().height : 0;
+        const top = section.getBoundingClientRect().top + window.scrollY - headerHeight;
+        window.scrollTo({ top: Math.max(0, top), behavior: 'instant' });
     }
 
     function setActiveList(kind) {
