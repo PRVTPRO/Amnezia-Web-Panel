@@ -62,22 +62,22 @@ class ConnectionsSwitchStructureTests(unittest.TestCase):
 
     def test_scroll_to_entity_list_is_instant_and_flush_top(self):
         body = chunk('function pinConnectionsListToTop()', 'function setActiveList(')
-        # Clicking "Connections" must land the LIST itself at the very top
-        # edge immediately: no smooth animation, sticky header accounted for,
-        # target is the loading block while visible, otherwise the list.
-        # The click also records a pin so the post-render finally can repeat
-        # the jump (the click-time document is short and gets clamped).
+        # Clicking "Connections" must land the SECTION HEADER at the very top
+        # edge immediately (title/filter/add-button block, list right below
+        # it): no smooth animation, sticky header accounted for. The click
+        # also records a pin so the post-render finally can repeat the jump
+        # (the click-time document is short and gets clamped).
         self.assertIn("behavior: 'instant'", body)
         self.assertIn("connScrollPinProto = entityListKind === 'proxy'", body)
         self.assertIn('pinConnectionsListToTop();', body)
         self.assertIn("getComputedStyle(header).position === 'sticky'", body)
-        self.assertIn("getElementById('entityListLoading')", body)
-        self.assertIn("getElementById('entityListInner')", body)
+        self.assertIn("section.getBoundingClientRect().top", body)
         self.assertNotIn("behavior: 'smooth'", body)
         self.assertNotIn('scrollIntoView', body)
         # Post-render re-pin in loadConnections finally + proxy render.
         load = chunk('async function loadConnections(', '// Deep link from the users page')
         self.assertIn("if (connScrollPinProto !== null && connScrollPinProto === proto)", load)
+        self.assertIn("listEl.style.minHeight = window.innerHeight + 'px';", load)
         proxy = chunk('function renderProxyAccounts()', 'function proxyAccountRow(')
         self.assertIn("connScrollPinProto === 'proxy'", proxy)
 
@@ -158,6 +158,7 @@ const PeerQueue = { reapplyRowStates() {} };
 const ProbeQueue = { background: () => Promise.resolve() };
 const scrollCalls = [];
 globalThis.scrollY = 0;
+globalThis.innerHeight = 627;
 window.scrollTo = opts => { scrollCalls.push(opts); globalThis.scrollY = opts.top; };
 const getComputedStyle = () => ({ position: 'static' });
 """,
@@ -188,6 +189,7 @@ const getComputedStyle = () => ({ position: 'static' });
     select.value = 'awg3__2';
     p = loadConnections();
     assert.equal(list.innerHTML, '', 'stale peers cleared synchronously on switch');
+    assert.equal(list.style.minHeight, '627px', 'list keeps viewport height while loading so the scroll is not clamped');
     assert.equal(loading.classList.contains('hidden'), false, 'spinner visible during switch load');
     assert.equal(connRenderedProto, null);
     pending.shift().resolve(ok('Bob'));
@@ -219,23 +221,23 @@ const getComputedStyle = () => ({ position: 'static' });
     await pOld; await pTrigger; await flush(); await flush();
     assert.ok(list.innerHTML.includes('Bob3'));
 
-    // Click-style scroll pins the list start; the post-render finally pins
-    // again because the click-time document was short and clamped the jump.
-    elements.entityListInner._rectTop = 600;
-    elements.entityListLoading._rectTop = 520;
-    elements.entityListLoading.classList.remove('hidden');
+    // Click-style scroll pins the section header to the top; the post-render
+    // finally pins again because the click-time document was short and the
+    // browser clamped the first jump.
+    elements.entityListSection._rectTop = 400;
     scrollCalls.length = 0;
     globalThis.scrollY = 0;
     scrollToEntityList();
     assert.equal(connScrollPinProto, 'awg3__2');
     assert.equal(scrollCalls.length, 1);
-    assert.equal(scrollCalls[0].top, 520, 'immediate scroll targets the loading block');
-    elements.entityListInner._rectTop = 80; // relative top after scrolling to 520
+    assert.equal(scrollCalls[0].top, 400, 'immediate scroll targets the section top');
+    elements.entityListSection._rectTop = 0; // relative top once scrolled by 400
     p = loadConnections();
     pending.shift().resolve(ok('Bob4'));
     await p;
     assert.equal(connScrollPinProto, null);
-    assert.equal(scrollCalls[scrollCalls.length - 1].top, 600, 'post-render re-pin targets the list top');
+    assert.equal(scrollCalls[scrollCalls.length - 1].top, 400, 'post-render re-pin targets the section top');
+    assert.equal(list.style.minHeight, '');
     assert.ok(list.innerHTML.includes('Bob4'));
 
     // Kind switch clears the shared container and shows the proxy spinner.

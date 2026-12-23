@@ -7598,19 +7598,15 @@
     function pinConnectionsListToTop() {
         const section = document.getElementById('entityListSection');
         if (!section) return;
-        // У верхнего края экрана должен начинаться сам список подключений,
-        // а не шапка секции: целимся в блок загрузки, пока он виден, иначе —
-        // в начало списка (#entityListInner). Без плавной анимации, которая
-        // на видимой вкладке едет ~секунду мимо целей. На узких окнах липкая
+        // У верхнего края экрана должна встать шапка секции, а список идти
+        // сразу под ней: мгновенный скролл к началу секции (не к первой
+        // строке — шапка остаётся видимой). Без плавной анимации, которая на
+        // видимой вкладке едет ~секунду мимо целей. На узких окнах липкая
         // шапка перекрывает верх — учитываем её.
-        const loadingEl = document.getElementById('entityListLoading');
-        const listEl = document.getElementById('entityListInner');
-        const target = (loadingEl && !loadingEl.classList.contains('hidden'))
-            ? loadingEl : (listEl || section);
         const header = document.querySelector('.app-header');
         const headerHeight = header && getComputedStyle(header).position === 'sticky'
             ? header.getBoundingClientRect().height : 0;
-        const top = target.getBoundingClientRect().top + window.scrollY - headerHeight;
+        const top = section.getBoundingClientRect().top + window.scrollY - headerHeight;
         window.scrollTo({ top: Math.max(0, top), behavior: 'instant' });
     }
 
@@ -10673,6 +10669,10 @@
         // это следствие смены списка, не поллинга (тот защищён guard ниже).
         const switching = connRenderedProto !== null && connRenderedProto !== proto;
         if (!isPoll && switching) {
+            // Пока список пуст, документ короток и браузер ужимает скролл к
+            // его концу: шапку секции к верху экрана не дотянуть. Держим
+            // высоту контейнера на время загрузки, снимаем после рендера.
+            listEl.style.minHeight = window.innerHeight + 'px';
             listEl.innerHTML = '';
             emptyEl.classList.add('hidden');
             window.connectionsStore = {};
@@ -10721,6 +10721,7 @@
             connRenderedProto = proto;
             if (!data.clients || data.clients.length === 0) {
                 window.connectionsStore = {};
+                listEl.style.minHeight = '';
                 listEl.innerHTML = '';
                 emptyEl.classList.remove('hidden');
                 if (window.TorrentPlugin
@@ -10734,6 +10735,7 @@
                 return;
             }
             window.connectionsStore = {};
+            listEl.style.minHeight = '';
             listEl.innerHTML = '';
             data.clients.forEach((client, idx) => {
                 const userData = client.userData || {};
