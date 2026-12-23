@@ -7553,6 +7553,10 @@
     // активный список. Либо клиенты выбранного инстанса, либо учётки прокси —
     // раньше оба висели одновременно, и прокси вёл себя не как обычный инстанс.
     let entityListKind = 'none';
+    // Протокол, чьи строки сейчас в #entityListInner (null — список пуст или
+    // очищен). Отдельный от connMonitorRenderedProto: тот описывает только
+    // блок статуса монитора и при обычном статусе всегда null.
+    let connRenderedProto = null;
 
     // Шапка одна: меняются только заголовок, иконка, кнопка действия и
     // видимость селектора протокола (он нужен только клиентам инстанса).
@@ -7594,7 +7598,23 @@
     function setActiveList(kind) {
         const next = (kind === 'vpn' || kind === 'proxy') ? kind : 'none';
         const section = document.getElementById('entityListSection');
+        const prevKind = entityListKind;
         entityListKind = next;
+        if (prevKind !== next) {
+            // Общий контейнер один на оба вида: при смене вида или скрытии
+            // секции прежние строки не должны оставаться кликабельными под
+            // новым заголовком, пока грузится новый список.
+            const listEl = document.getElementById('entityListInner');
+            if (listEl) listEl.innerHTML = '';
+            const emptyEl = document.getElementById('entityListEmpty');
+            if (emptyEl) emptyEl.classList.add('hidden');
+            window.connectionsStore = {};
+            connRenderedProto = null;
+            if (next === 'proxy') {
+                const loadingEl = document.getElementById('entityListLoading');
+                if (loadingEl) loadingEl.classList.remove('hidden');
+            }
+        }
         if (section) section.classList.toggle('hidden', next === 'none');
         if (next !== 'vpn') clearConnMonitorStatus();
         if (next === 'none') return;
@@ -10578,12 +10598,19 @@
 
     async function loadConnections(isPoll, force) {
         const proto = document.getElementById('connProtoSelect').value;
+        const loading = document.getElementById('entityListLoading');
+        const emptyEl = document.getElementById('entityListEmpty');
+        const listEl = document.getElementById('entityListInner');
         if (!proto || entityListKind !== 'vpn'
                 || (connMonitorRenderedProto && connMonitorRenderedProto !== proto)) {
             clearConnMonitorStatus();
         }
         if (!proto) {
-            document.getElementById('entityListLoading').classList.add('hidden');
+            if (loading) loading.classList.add('hidden');
+            if (listEl) listEl.innerHTML = '';
+            if (emptyEl) emptyEl.classList.add('hidden');
+            window.connectionsStore = {};
+            connRenderedProto = null;
             return;
         }
         // Snapshot the mutation counter before the request: a mutation accepted
@@ -10604,13 +10631,19 @@
         if (entityListKind !== 'vpn') return;
         updateConnectionSortOptions(proto);
         markActiveProtocolCard();
-        const loading = document.getElementById('entityListLoading');
-        const emptyEl = document.getElementById('entityListEmpty');
-        const listEl = document.getElementById('entityListInner');
 
-        if (!proto) {
-            loading.classList.add('hidden');
-            return;
+        // Переключение инстанса: прежние строки убираем синхронно, до ответа
+        // сервера, иначе 1-2 секунды под новым заголовком видны и кликабельны
+        // пиры предыдущего инстанса. Поллинг того же инстанса не трогаем.
+        // Ручное переключение при открытом редакторе имени его уничтожает —
+        // это следствие смены списка, не поллинга (тот защищён guard ниже).
+        const switching = connRenderedProto !== null && connRenderedProto !== proto;
+        if (!isPoll && switching) {
+            listEl.innerHTML = '';
+            emptyEl.classList.add('hidden');
+            window.connectionsStore = {};
+            connRenderedProto = null;
+            if (loading) loading.classList.remove('hidden');
         }
 
         // Skip poll re-renders while the rename editor is open — a full innerHTML
@@ -10651,7 +10684,9 @@
             // Status block is rendered before the empty-clients early return:
             // a degraded monitor is visible even when no peers are listed.
             renderConnMonitorStatus(data.conn_monitor, proto);
+            connRenderedProto = proto;
             if (!data.clients || data.clients.length === 0) {
+                window.connectionsStore = {};
                 listEl.innerHTML = '';
                 emptyEl.classList.remove('hidden');
                 if (window.TorrentPlugin
@@ -10790,22 +10825,30 @@
                 }
             }
         } catch (err) {
-            loading.classList.add('hidden');
-            clearConnMonitorStatus();
-            showToast(_('connections_load_error') + ': ' + err.message, 'error');
+            if (loading) loading.classList.add('hidden');
+            // Запоздавший ответ брошенного переключением протокола не должен
+            // показывать тост чужой ошибки поверх уже выбранного инстанса.
+            const staleError = proto !== document.getElementById('connProtoSelect').value
+                || epoch !== (window.connMutationEpoch || 0);
+            if (!staleError) {
+                clearConnMonitorStatus();
+                showToast(_('connections_load_error') + ': ' + err.message, 'error');
+            }
         } finally {
             window.connLoading = false;
             PeerQueue.reapplyRowStates();
             applyConnectionSort();
-            highlightPeerFromQuery();
             applyEntitySearch();
             // A switch was requested mid-flight: load the currently selected
-            // protocol now (the stale response above was dropped).
+            // protocol now (the stale response above was dropped). Pending
+            // goes before the deep-link highlight, which could otherwise
+            // start a second load for the URL protocol over the user's pick.
             if (window.connPending) {
                 window.connPending = false;
                 loadConnections();
                 return;
             }
+            highlightPeerFromQuery();
             // Live refresh while the peers list is on screen; the interval is
             // opt-in per server (0 = off, management modal).
             clearTimeout(window.connPollTimer);
@@ -11096,7 +11139,15 @@
         if (window.connectionsStore) delete window.connectionsStore[clientId];
         const list = document.getElementById('entityListInner');
         const emptyEl = document.getElementById('entityListEmpty');
-        if (list && emptyEl && !list.querySelector('.client-item')) emptyEl.classList.remove('hidden');
+        // Не показываем пустое состояние молчавшей мутации поверх уже
+        // переключённого/загружаемого списка другого инстанса.
+        const currentProto = document.getElementById('connProtoSelect')?.value;
+        const loadingEl = document.getElementById('entityListLoading');
+        const loadingVisible = !!loadingEl && !loadingEl.classList.contains('hidden');
+        if (list && emptyEl && !list.querySelector('.client-item')
+                && entityListKind === 'vpn' && proto === currentProto && !loadingVisible) {
+            emptyEl.classList.remove('hidden');
+        }
         if (typeof PeerQueue !== 'undefined') PeerQueue.reapplyRowStates();
         applyEntitySearch();
     }

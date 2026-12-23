@@ -1,0 +1,221 @@
+"""Switching the connections instance must clear stale peers synchronously.
+
+Regression: after clicking "Connections" on another instance card the
+previous instance's rows stayed visible (and clickable) until the fresh
+/connections response arrived, because loadConnections only rebuilt
+#entityListInner after the await. These tests run the real extracted
+loadConnections/setActiveList code in Node with a controllable apiCall.
+"""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def read_template():
+    with open(os.path.join(ROOT, 'templates', 'server.html'), encoding='utf-8') as f:
+        return f.read()
+
+
+PAGE = read_template()
+
+
+def chunk(start_marker, end_marker):
+    start = PAGE.index(start_marker)
+    return PAGE[start:PAGE.index(end_marker, start)]
+
+
+class ConnectionsSwitchStructureTests(unittest.TestCase):
+    def test_switch_clears_before_the_inflight_check(self):
+        body = chunk('async function loadConnections(', '// Deep link from the users page')
+        clear_at = body.index("connRenderedProto !== proto")
+        loading_at = body.index('if (window.connLoading)')
+        self.assertLess(clear_at, loading_at)
+        self.assertIn("if (!isPoll && switching)", body)
+        self.assertIn("listEl.innerHTML = '';", body)
+        self.assertIn("loading.classList.remove('hidden');", body)
+        # tracker is set once, after the monitor status render, before the
+        # empty/non-empty branch
+        self.assertIn('renderConnMonitorStatus(data.conn_monitor, proto);\n            connRenderedProto = proto;', body)
+
+    def test_stale_error_toast_is_suppressed(self):
+        body = chunk('async function loadConnections(', '// Deep link from the users page')
+        self.assertIn("const staleError = proto !== document.getElementById('connProtoSelect').value", body)
+        self.assertIn("if (!staleError) {", body)
+
+    def test_pending_rerun_precedes_deep_link_highlight(self):
+        body = chunk('async function loadConnections(', '// Deep link from the users page')
+        finally_at = body.index('} finally {')
+        tail = body[finally_at:]
+        self.assertLess(tail.index('if (window.connPending)'), tail.index('highlightPeerFromQuery();'))
+
+    def test_kind_switch_clears_the_shared_container(self):
+        body = chunk('function setActiveList(', '// Единая точка входа')
+        self.assertIn('const prevKind = entityListKind;', body)
+        self.assertIn('if (prevKind !== next) {', body)
+        self.assertIn("listEl.innerHTML = '';", body)
+        self.assertIn('connRenderedProto = null;', body)
+
+
+@unittest.skipUnless(shutil.which('node'), 'node is not installed')
+class ConnectionsSwitchBehaviourTests(unittest.TestCase):
+    def test_switch_clears_stale_peers_before_response(self):
+        header = chunk('let entityListKind', '// Единая точка входа')
+        monitor = chunk('let connMonitorRenderedProto = null;', '// == CONN MONITOR STATUS END ==')
+        load = chunk('async function loadConnections(', '// Deep link from the users page')
+        source = '\n'.join((
+            "'use strict';",
+            """
+const assert = require('node:assert/strict');
+function makeEl(id, classes) {
+    const set = new Set(classes || []);
+    return {
+        id, value: '', textContent: '', innerHTML: '', style: {},
+        classList: {
+            add: (...c) => c.forEach(x => set.add(x)),
+            remove: (...c) => c.forEach(x => set.delete(x)),
+            toggle: (c, force) => { if (force === undefined) { set.has(c) ? set.delete(c) : set.add(c); } else if (force) { set.add(c); } else { set.delete(c); } },
+            contains: c => set.has(c),
+        },
+        setAttribute() {}, appendChild() {}, scrollIntoView() {},
+        querySelector: () => null, querySelectorAll: () => [],
+    };
+}
+const elements = {
+    connProtoSelect: makeEl('connProtoSelect'),
+    entityListLoading: makeEl('entityListLoading', ['hidden']),
+    entityListEmpty: makeEl('entityListEmpty', ['hidden']),
+    entityListInner: makeEl('entityListInner'),
+    entityListSection: makeEl('entityListSection'),
+    entityListTitle: makeEl('entityListTitle'),
+    entityListIcon: makeEl('entityListIcon'),
+    entityListCount: makeEl('entityListCount'),
+    entityListAddBtn: makeEl('entityListAddBtn'),
+    entityListAddText: makeEl('entityListAddText'),
+    entityListEmptyTitle: makeEl('entityListEmptyTitle'),
+    entityListEmptyDesc: makeEl('entityListEmptyDesc'),
+    connMonitorStatus: makeEl('connMonitorStatus', ['hidden']),
+};
+const document = {
+    getElementById: id => elements[id] || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+};
+const window = globalThis;
+const SERVER_ID = 0;
+const PEER_POLL_INTERVAL = 0;
+const toasts = [];
+const pending = [];
+const _ = key => key;
+const showToast = (message, kind) => toasts.push([message, kind]);
+const apiCall = url => new Promise((resolve, reject) => pending.push({ url, resolve, reject }));
+const updateConnectionSortOptions = () => {};
+const markActiveProtocolCard = () => {};
+const applyConnectionSort = () => {};
+const applyEntitySearch = () => {};
+const highlightPeerFromQuery = () => {};
+const peerQueueIdle = () => true;
+const formatDate = () => '';
+const parseHandshakeAgo = () => null;
+const isoAgeSeconds = () => null;
+const formatHandshakeCompact = () => '';
+const formatAgoCompact = () => '';
+const formatBytes = () => '0';
+const computeRates = () => null;
+const escapeHtml = value => String(value);
+const escapeJs = value => String(value);
+const protoBase = value => String(value).split('__')[0];
+const proxyIcon = () => '';
+const ICON_TRASH = 'x';
+const ICON_PENCIL = 'p';
+const PeerQueue = { reapplyRowStates() {} };
+const ProbeQueue = { background: () => Promise.resolve() };
+""",
+            header,
+            monitor,
+            load,
+            r"""
+(async () => {
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const clients = name => [{ clientId: 'id-' + name, enabled: true,
+        userData: { clientName: name, clientIp: '10.8.1.2', allowedIps: '10.8.1.2/32' } }];
+    const select = elements.connProtoSelect;
+    const list = elements.entityListInner;
+    const loading = elements.entityListLoading;
+    const ok = name => ({ clients: clients(name), conn_monitor: { status: 'ok' } });
+
+    setActiveList('vpn');
+    select.value = 'awg3';
+    let p = loadConnections();
+    assert.equal(pending.length, 1);
+    pending.shift().resolve(ok('Alice'));
+    await p;
+    assert.ok(list.innerHTML.includes('Alice'), 'first render: ' + JSON.stringify(toasts) + ' html=' + list.innerHTML.slice(0, 200));
+    assert.equal(connRenderedProto, 'awg3');
+
+    // Switch instance: stale rows must be gone synchronously, spinner shown,
+    // before the fresh response arrives.
+    select.value = 'awg3__2';
+    p = loadConnections();
+    assert.equal(list.innerHTML, '', 'stale peers cleared synchronously on switch');
+    assert.equal(loading.classList.contains('hidden'), false, 'spinner visible during switch load');
+    assert.equal(connRenderedProto, null);
+    pending.shift().resolve(ok('Bob'));
+    await p;
+    assert.ok(list.innerHTML.includes('Bob'));
+    assert.equal(connRenderedProto, 'awg3__2');
+
+    // Poll of the same instance keeps the rows while in flight.
+    p = loadConnections(true);
+    assert.ok(list.innerHTML.includes('Bob'), 'poll must not clear rows');
+    pending.shift().resolve(ok('Bob2'));
+    await p;
+    assert.ok(list.innerHTML.includes('Bob2'));
+
+    // Rapid A -> B: B's late error must not toast over the new selection,
+    // and the pending rerun loads the latest protocol.
+    select.value = 'awg3';
+    const pOld = loadConnections();
+    assert.equal(list.innerHTML, '');
+    select.value = 'awg3__2';
+    const pTrigger = loadConnections();
+    pending.shift().reject(new Error('boom-old'));
+    await flush(); await flush(); await flush();
+    assert.equal(pending.length, 1, 'pending rerun issued for the latest protocol');
+    assert.equal(list.innerHTML, '');
+    assert.deepEqual(toasts.filter(t => t[1] === 'error' && String(t[0]).includes('boom-old')), [],
+        'stale error toast suppressed');
+    pending.shift().resolve(ok('Bob3'));
+    await pOld; await pTrigger; await flush(); await flush();
+    assert.ok(list.innerHTML.includes('Bob3'));
+
+    // Kind switch clears the shared container and shows the proxy spinner.
+    setActiveList('proxy');
+    assert.equal(list.innerHTML, '');
+    assert.equal(connRenderedProto, null);
+    assert.equal(loading.classList.contains('hidden'), false, 'spinner shown on proxy switch');
+
+    console.log('CONNECTIONS_SWITCH_OK');
+    process.exit(0);
+})().catch(error => { console.error(error && error.stack || error); process.exit(1); });
+""",
+            '',
+        ))
+        with tempfile.NamedTemporaryFile('w', suffix='.js', encoding='utf-8', delete=False) as f:
+            f.write(source)
+            path = f.name
+        try:
+            result = subprocess.run(['node', path], capture_output=True, text=True,
+                                    timeout=30, check=False)
+        finally:
+            os.unlink(path)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('CONNECTIONS_SWITCH_OK', result.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()
