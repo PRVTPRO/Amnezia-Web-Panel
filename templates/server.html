@@ -7557,6 +7557,11 @@
     // очищен). Отдельный от connMonitorRenderedProto: тот описывает только
     // блок статуса монитора и при обычном статусе всегда null.
     let connRenderedProto = null;
+    // Протокол (или 'proxy'), к началу списка которого надо встать после
+    // завершения загрузки по клику пользователя. Без повторного пина браузер
+    // ужимает мгновенный скролл к концу короткого (очищенного) документа, и
+    // после загрузки список остаётся на ~высотy спиннера ниже края экрана.
+    let connScrollPinProto = null;
 
     // Шапка одна: меняются только заголовок, иконка, кнопка действия и
     // видимость селектора протокола (он нужен только клиентам инстанса).
@@ -7590,14 +7595,14 @@
         }
     }
 
-    function scrollToEntityList() {
+    function pinConnectionsListToTop() {
         const section = document.getElementById('entityListSection');
         if (!section) return;
-        // Сразу после клика у верхнего края экрана должен начинаться сам
-        // список подключений, а не шапка секции: целимся в блок загрузки,
-        // пока он виден, иначе — в начало списка (#entityListInner). Без
-        // плавной анимации, которая на видимой вкладке едет ~секунду мимо
-        // целей. На узких окнах липкая шапка перекрывает верх — учитываем её.
+        // У верхнего края экрана должен начинаться сам список подключений,
+        // а не шапка секции: целимся в блок загрузки, пока он виден, иначе —
+        // в начало списка (#entityListInner). Без плавной анимации, которая
+        // на видимой вкладке едет ~секунду мимо целей. На узких окнах липкая
+        // шапка перекрывает верх — учитываем её.
         const loadingEl = document.getElementById('entityListLoading');
         const listEl = document.getElementById('entityListInner');
         const target = (loadingEl && !loadingEl.classList.contains('hidden'))
@@ -7607,6 +7612,12 @@
             ? header.getBoundingClientRect().height : 0;
         const top = target.getBoundingClientRect().top + window.scrollY - headerHeight;
         window.scrollTo({ top: Math.max(0, top), behavior: 'instant' });
+    }
+
+    function scrollToEntityList() {
+        const select = document.getElementById('connProtoSelect');
+        connScrollPinProto = entityListKind === 'proxy' ? 'proxy' : (select ? select.value : null);
+        pinConnectionsListToTop();
     }
 
     function setActiveList(kind) {
@@ -7624,6 +7635,7 @@
             if (emptyEl) emptyEl.classList.add('hidden');
             window.connectionsStore = {};
             connRenderedProto = null;
+            connScrollPinProto = null;
             if (next === 'proxy') {
                 const loadingEl = document.getElementById('entityListLoading');
                 if (loadingEl) loadingEl.classList.remove('hidden');
@@ -9539,12 +9551,20 @@
         listEl.innerHTML = '';
         if (!accounts.length) {
             if (emptyEl) emptyEl.classList.remove('hidden');
+            if (connScrollPinProto === 'proxy') {
+                connScrollPinProto = null;
+                pinConnectionsListToTop();
+            }
             return;
         }
         if (emptyEl) emptyEl.classList.add('hidden');
         listEl.innerHTML = accounts.map(proxyAccountRow).join('');
         applyConnectionSort();
         applyEntitySearch();
+        if (connScrollPinProto === 'proxy') {
+            connScrollPinProto = null;
+            pinConnectionsListToTop();
+        }
     }
 
     // Поиск по общему списку: имя (data-sort-name) и логин/IP (data-sort-ip).
@@ -10861,6 +10881,12 @@
                 window.connPending = false;
                 loadConnections();
                 return;
+            }
+            // Клик пользователя мог упереться в короткую высоту документа
+            // (список был пуст): после рендера встаём к началу списка ещё раз.
+            if (connScrollPinProto !== null && connScrollPinProto === proto) {
+                connScrollPinProto = null;
+                pinConnectionsListToTop();
             }
             highlightPeerFromQuery();
             // Live refresh while the peers list is on screen; the interval is
