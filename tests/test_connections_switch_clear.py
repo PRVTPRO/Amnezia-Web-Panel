@@ -62,10 +62,13 @@ class ConnectionsSwitchStructureTests(unittest.TestCase):
 
     def test_scroll_to_entity_list_is_instant_and_flush_top(self):
         body = chunk('function scrollToEntityList()', 'function setActiveList(')
-        # Clicking "Connections" must land the section at the very top edge
-        # immediately: no smooth animation, sticky header accounted for.
+        # Clicking "Connections" must land the LIST itself at the very top
+        # edge immediately: no smooth animation, sticky header accounted for,
+        # target is the loading block while visible, otherwise the list.
         self.assertIn("behavior: 'instant'", body)
         self.assertIn("getComputedStyle(header).position === 'sticky'", body)
+        self.assertIn("getElementById('entityListLoading')", body)
+        self.assertIn("getElementById('entityListInner')", body)
         self.assertNotIn("behavior: 'smooth'", body)
         self.assertNotIn('scrollIntoView', body)
 

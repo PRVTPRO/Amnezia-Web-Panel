@@ -7593,13 +7593,19 @@
     function scrollToEntityList() {
         const section = document.getElementById('entityListSection');
         if (!section) return;
-        // Сразу после клика секция должна встать точно в верхний край экрана:
-        // без плавной анимации, которая на видимой вкладке едет ~секунду мимо
+        // Сразу после клика у верхнего края экрана должен начинаться сам
+        // список подключений, а не шапка секции: целимся в блок загрузки,
+        // пока он виден, иначе — в начало списка (#entityListInner). Без
+        // плавной анимации, которая на видимой вкладке едет ~секунду мимо
         // целей. На узких окнах липкая шапка перекрывает верх — учитываем её.
+        const loadingEl = document.getElementById('entityListLoading');
+        const listEl = document.getElementById('entityListInner');
+        const target = (loadingEl && !loadingEl.classList.contains('hidden'))
+            ? loadingEl : (listEl || section);
         const header = document.querySelector('.app-header');
         const headerHeight = header && getComputedStyle(header).position === 'sticky'
             ? header.getBoundingClientRect().height : 0;
-        const top = section.getBoundingClientRect().top + window.scrollY - headerHeight;
+        const top = target.getBoundingClientRect().top + window.scrollY - headerHeight;
         window.scrollTo({ top: Math.max(0, top), behavior: 'instant' });
     }
 
