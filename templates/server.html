@@ -1329,7 +1329,7 @@
                     }
                     if (data.result.exit_link && Array.isArray(data.result.exit_link.warnings)) {
                         data.result.exit_link.warnings.forEach(function (item) {
-                            notes.push(String(item));
+                            notes.push(_(String(item)));
                         });
                     }
                     if (data.result.smart_route) {
