@@ -10701,7 +10701,13 @@
             return;
         }
         window.connLoading = true;
-        if (!isPoll) loading.classList.remove('hidden'); // silent refresh on polls
+        // Спиннер — только когда показывать нечего: первая загрузка или
+        // переключение (список уже очищен). Перезагрузка уже отрисованного
+        // того же инстанса (например, отложенная очередь стартовой проверки
+        // после ручного клика) идёт тихо, без повторного спиннера поверх строк.
+        if (!isPoll && (switching || !listEl.querySelector('.client-item'))) {
+            loading.classList.remove('hidden');
+        }
         emptyEl.classList.add('hidden');
         try {
             const data = await apiCall(`/api/servers/${SERVER_ID}/connections?protocol=${proto}`);

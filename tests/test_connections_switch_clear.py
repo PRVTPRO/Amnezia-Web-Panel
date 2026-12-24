@@ -38,6 +38,9 @@ class ConnectionsSwitchStructureTests(unittest.TestCase):
         self.assertIn("if (!isPoll && switching)", body)
         self.assertIn("listEl.innerHTML = '';", body)
         self.assertIn("loading.classList.remove('hidden');", body)
+        # A reload of an already rendered instance stays silent (no spinner
+        # flash over on-screen rows when a queued refresh lands later).
+        self.assertIn("if (!isPoll && (switching || !listEl.querySelector('.client-item')))", body)
         # tracker is set once, after the monitor status render, before the
         # empty/non-empty branch
         self.assertIn('renderConnMonitorStatus(data.conn_monitor, proto);\n            connRenderedProto = proto;', body)
@@ -104,7 +107,8 @@ function makeEl(id, classes) {
         },
         setAttribute() {}, appendChild() {}, scrollIntoView() {},
         getBoundingClientRect() { return { top: this._rectTop || 0, height: 0 }; },
-        querySelector: () => null, querySelectorAll: () => [],
+        querySelector(sel) { return sel.includes('client-item') && this.innerHTML.includes('client-item') ? {} : null; },
+        querySelectorAll: () => [],
     };
 }
 const elements = {
@@ -203,6 +207,15 @@ const getComputedStyle = () => ({ position: 'static' });
     pending.shift().resolve(ok('Bob2'));
     await p;
     assert.ok(list.innerHTML.includes('Bob2'));
+
+    // A second non-poll reload of the already rendered instance (e.g. the
+    // boot check's queued connections refresh landing after a manual click)
+    // must stay silent: no spinner over the rows that are already on screen.
+    p = loadConnections();
+    assert.equal(loading.classList.contains('hidden'), true, 'reload of rendered instance shows no spinner');
+    assert.ok(list.innerHTML.includes('Bob2'), 'rows stay during silent reload');
+    pending.shift().resolve(ok('Bob2'));
+    await p;
 
     // Rapid A -> B: B's late error must not toast over the new selection,
     // and the pending rerun loads the latest protocol.
