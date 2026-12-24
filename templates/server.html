@@ -1979,7 +1979,8 @@
                 }, 900);
             }
             op.creepRunning = true;
-            op.display = Math.max(op.display || 0, op.percent);
+            // 100% only at a terminal state: Cancel is still alive here.
+            op.display = Math.min(99, Math.max(op.display || 0, op.percent));
         } else {
             op.creepRunning = false;
             if (op.creep) { clearInterval(op.creep); op.creep = null; }
@@ -2206,7 +2207,7 @@
                 }, 900);
             }
             installOp.creepRunning = true;
-            installOp.display = Math.max(installOp.display || 0, installOp.percent);
+            installOp.display = Math.min(99, Math.max(installOp.display || 0, installOp.percent));
         } else {
             installOp.creepRunning = false;
             if (installOp.creep) { clearInterval(installOp.creep); installOp.creep = null; }
@@ -7911,7 +7912,7 @@
         const step = document.getElementById('installStep');
         const stage = document.getElementById('installStage');
         const log = document.getElementById('installLog');
-        const pct = Math.max(0, Math.min(100, data.percent || 0));
+        const pct = Math.max(0, Math.min(data.state === 'running' ? 99 : 100, data.percent || 0));
         if (fill) fill.style.width = pct + '%';
         if (percent) percent.textContent = pct + '%';
         if (track) track.setAttribute('aria-valuenow', String(pct));

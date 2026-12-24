@@ -10799,6 +10799,10 @@ def op_log(op, stage, message):
             op['step'] = step
             op['total'] = total
             op['percent'] = int(round(step * 100.0 / total))
+            if op.get('state') == 'running':
+                # 100% is terminal-only (op_finish): the last stage can
+                # already map to step == total while still running.
+                op['percent'] = min(op['percent'], 99)
     logger.info("install %s server %s stage %s: %s",
                 op.get('flow'), op.get('server_id'), stage, text[:300])
     _install_ops_save()
@@ -10849,13 +10853,17 @@ def _install_op_payload(op, offset=0):
     """Poll payload shared by every install flow."""
     lines = op.get('lines') or []
     offset = max(0, offset)
+    percent = op.get('percent', 0)
+    if op.get('state') == 'running':
+        # Operations restored from disk may carry a pre-fix 100%.
+        percent = min(percent, 99)
     return {
         'operation_id': op['id'],
         'flow': op.get('flow'),
         'state': op.get('state'),
         'step': op.get('step', 0),
         'total': op.get('total', 0),
-        'percent': op.get('percent', 0),
+        'percent': percent,
         'result': op.get('result'),
         'error': op.get('error'),
         'started_at': op.get('started_at'),
@@ -12792,6 +12800,8 @@ async def _run_awg_plugin_update(op_id, server_id, component, target, allow_inte
                     op['step'] = step
                     op['total'] = total
                     op['percent'] = int(round(step * 100.0 / total))
+                    if op.get('state') == 'running':
+                        op['percent'] = min(op['percent'], 99)
             _awg_plugin_save()
 
     try:
@@ -12814,6 +12824,8 @@ async def _run_awg_plugin_update(op_id, server_id, component, target, allow_inte
             op['state'] = result_state
         else:
             op['state'] = 'success'
+        # Terminal state: allow the full 100% (the log caps it while running).
+        op['percent'] = 100
         log('done', 'state: %s' % op['state'])
     except PluginUpdateError as e:
         op['state'] = 'cancelled' if e.code == 'cancelled' else 'failed'
@@ -12904,13 +12916,16 @@ def api_awg_plugin_update_status(request: Request, server_id: int, op_id: str):
         if not op or op['server_id'] != server_id:
             return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
         lines = list(op.get('lines') or [])
+        percent = op.get('percent', 0)
+        if op.get('state') == 'running':
+            percent = min(percent, 99)
         snapshot = {
             'component': op.get('component'),
             'target': op.get('target'),
             'state': op.get('state'),
             'step': op.get('step', 0),
             'total': op.get('total', AWG_PLUGIN_TOTAL_STEPS),
-            'percent': op.get('percent', 0),
+            'percent': percent,
             'result': op.get('result'),
             'error': op.get('error'),
             'started_at': op.get('started_at'),
@@ -14629,12 +14644,15 @@ async def api_instance_copy_status(request: Request, server_id: int, op_id: str,
         return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
     lines = op.get('lines') or []
     offset = max(0, min(int(offset or 0), len(lines)))
+    percent = op.get('percent', 0)
+    if op.get('state') == 'running':
+        percent = min(percent, 99)
     return {
         'operation_id': op_id,
         'state': op.get('state'),
         'step': op.get('step', 0),
         'total': op.get('total', INSTANCE_COPY_STEPS),
-        'percent': op.get('percent', 0),
+        'percent': percent,
         'lines': lines[offset:],
         'next_offset': len(lines),
         'result': op.get('result'),
