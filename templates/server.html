@@ -5132,6 +5132,19 @@
         return parts.length > 1 ? (parseInt(parts[1], 10) || 1) : 1;
     }
 
+    // Mirrors the backend next_protocol_key(): the smallest unused instance
+    // index among the protocol records known at render time.
+    function nextInstanceIndex(base) {
+        const used = new Set();
+        const known = (typeof SERVER_PROTOCOL_KEYS !== 'undefined' && Array.isArray(SERVER_PROTOCOL_KEYS)) ? SERVER_PROTOCOL_KEYS : [];
+        known.forEach(proto => {
+            if (protoBase(proto) === protoBase(base)) used.add(protoInstance(proto));
+        });
+        let idx = 1;
+        while (used.has(idx)) idx += 1;
+        return idx;
+    }
+
     function protoDomKey(proto) {
         return String(proto || '').replace(/_/g, '-');
     }
@@ -7774,7 +7787,17 @@
         const base = protoBase(proto);
         currentInstallProto = installAnother ? base : proto;
         currentInstallAnother = !!installAnother;
-        const name = getProtoTitle(proto) + (currentInstallAnother ? ` #${_('new_instance')}` : '');
+        // A not-yet-created instance has no number and no custom name yet.
+        // Preview the exact title the backend will assign: the default base
+        // label plus the next free instance index. Appending the words for
+        // "new instance" put them where the number belongs, and
+        // getProtoTitle() leaked another instance's custom name into it.
+        let name = getProtoTitle(proto);
+        if (currentInstallAnother) {
+            const baseTitle = PROTOCOL_LABELS[base] || DEFAULT_PROTOCOL_LABELS[base] || base;
+            const nextIdx = nextInstanceIndex(base);
+            name = nextIdx > 1 ? `${baseTitle} #${nextIdx}` : baseTitle;
+        }
         document.getElementById('installModalTitle').textContent = `${_('install')} ${name}`;
 
         const portInput = document.getElementById('installPort');
