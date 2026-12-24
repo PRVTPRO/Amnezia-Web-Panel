@@ -33,6 +33,9 @@ LAST_ERROR_FILE="${LAST_ERROR_FILE:-$CONF_DIR/last_error}"
 BASELINE_FILE="${BASELINE_FILE:-$CONF_DIR/baseline}"
 UPDATE_STATUS_FILE="${UPDATE_STATUS_FILE:-$CONF_DIR/update_status}"
 ENSURE_STATUS_FILE="${ENSURE_STATUS_FILE:-/run/rkn-extra-block-ensure.status}"
+LOGROTATE_FILE="${LOGROTATE_FILE:-/etc/logrotate.d/rkn-extra-block}"
+DOCKER_CACHE_FILE="${DOCKER_CACHE_FILE:-/run/rkn-extra-block-docker-layer}"
+DOCKER_CACHE_MAX_AGE="${DOCKER_CACHE_MAX_AGE:-3600}"
 
 CACHE_DIR="${CACHE_DIR:-/var/lib/rkn-extra-block/cache}"
 DATA_DIR="${DATA_DIR:-/var/lib/rkn-extra-block}"
@@ -109,7 +112,6 @@ flag_val() {
 flags_line() { echo "flags: block_in=$(flag_val block_in) block_out=$(flag_val block_out) log_in=$(flag_val log_in) log_out=$(flag_val log_out)"; }
 
 load_config() {
-    reset_backend_cache
     # Значения по умолчанию; переопределяются /etc/rkn-extra-block/config
     URL_IN4="https://raw.githubusercontent.com/C24Be/AS_Network_List/main/blacklists_iptables/blacklist-v4.ipset"
     URL_IN6="https://raw.githubusercontent.com/C24Be/AS_Network_List/main/blacklists_iptables/blacklist-v6.ipset"
@@ -165,13 +167,41 @@ DOCKER_LAYER="unknown"
 _DOCKER_PROBE_DONE=0
 _DOCKER_PROBE_LAYER=""
 _DOCKER_PROBE_RAW=""
-_RKN_FAST_BACKEND=0
 
 reset_backend_cache() {
     _DOCKER_PROBE_DONE=0
     _DOCKER_PROBE_LAYER=""
     _DOCKER_PROBE_RAW=""
-    _RKN_FAST_BACKEND=0
+}
+
+# Межпроцессный краткоживущий кэш слоя Docker для быстрого пути ensure-jumps:
+# только подтверждённый iptables не старше DOCKER_CACHE_MAX_AGE. После смены
+# слоя Docker/рестарта хоста запись устаревает/исчезает и зонд выполняется снова.
+_persist_docker_layer() {
+    local tmp
+    case "$DOCKER_LAYER" in iptables|unsupported|absent) ;; *) return 0 ;; esac
+    [ -n "${DOCKER_CACHE_FILE:-}" ] || return 0
+    tmp="${DOCKER_CACHE_FILE}.tmp.$$"
+    mkdir -p "$(dirname "$DOCKER_CACHE_FILE")" 2>/dev/null || return 0
+    if printf '%s %s\n' "$DOCKER_LAYER" "$(date +%s)" > "$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$DOCKER_CACHE_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+    else
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+    return 0
+}
+
+_docker_cache_fresh_iptables() {
+    local f="${DOCKER_CACHE_FILE:-}" layer ts now age
+    [ -n "$f" ] && [ -f "$f" ] || return 1
+    read -r layer ts _ < "$f" 2>/dev/null || return 1
+    [ "$layer" = "iptables" ] || return 1
+    case "$ts" in ''|*[!0-9]*) return 1 ;; esac
+    case "$DOCKER_CACHE_MAX_AGE" in ''|*[!0-9]*) return 1 ;; esac
+    now=$(date +%s 2>/dev/null) || return 1
+    case "$now" in ''|*[!0-9]*) return 1 ;; esac
+    age=$((now - ts))
+    [ "$age" -ge 0 ] && [ "$age" -lt "$DOCKER_CACHE_MAX_AGE" ]
 }
 
 # Docker API /info через unix-сокет (только GET). rc: 0 — JSON в stdout,
@@ -206,8 +236,8 @@ _docker_info_json_api() {
 }
 
 # Разбор /info: печатает "layer|raw_driver". Пустой/отсутствующий
-# FirewallBackend допустим только для заведомо старого Docker (<26);
-# на 26+ это fail-closed unknown.
+# FirewallBackend допустим только для заведомо старого Docker (<28);
+# на 28+ это fail-closed unknown.
 _parse_docker_info_json() {
     local json="$1" parsed
     command -v python3 >/dev/null 2>&1 || return 2
@@ -258,15 +288,15 @@ _detect_docker_layer_cli() {
     local out rc ver major
     out=$(_run_timeout 5 docker info --format '{{.FirewallBackend.Driver}}' 2>/dev/null); rc=$?
     if [ "$rc" -ne 0 ]; then
-        # Old Docker has no FirewallBackend field and the template fails.
-        # Distinguish it from a dead daemon: if `docker info` still answers,
-        # the backend is the legacy iptables one.
-        if _run_timeout 5 docker info --format '{{.ServerVersion}}' >/dev/null 2>&1 \
-                || _run_timeout 5 docker info >/dev/null 2>&1; then
-            DOCKER_LAYER=iptables
-        else
-            DOCKER_LAYER=unknown
-        fi
+        # Старый Docker (<28) не отдаёт FirewallBackend; шаблон падает.
+        # Отличить его от мёртвого демона/нового Docker можно только по
+        # версии: при ошибке/пустой версии — fail-closed unknown.
+        ver=$(_run_timeout 5 docker info --format '{{.ServerVersion}}' 2>/dev/null) || ver=""
+        major=${ver%%.*}
+        case "$major" in
+            ''|*[!0-9]*) DOCKER_LAYER=unknown ;;
+            *) if [ "$major" -lt 28 ]; then DOCKER_LAYER=iptables; else DOCKER_LAYER=unknown; fi ;;
+        esac
         return
     fi
     DOCKER_DRIVER_RAW=$(printf '%s' "$out" | tr -d '\r' | tr '[:upper:]' '[:lower:]' | tr -d ' ')
@@ -294,18 +324,20 @@ _detect_docker_layer() {
         return 0
     fi
     DOCKER_DRIVER_RAW=""
-    if ! command -v docker >/dev/null 2>&1; then DOCKER_LAYER=absent; return; fi
-    local api_out api_rc parsed layer raw
+    if ! command -v docker >/dev/null 2>&1; then
+        DOCKER_LAYER=absent
+        _DOCKER_PROBE_DONE=1; _DOCKER_PROBE_LAYER=absent; _DOCKER_PROBE_RAW=""
+        return
+    fi
+    local api_out api_rc parsed
     api_out=$(_docker_info_json_api); api_rc=$?
     if [ "$api_rc" -eq 0 ]; then
         parsed=$(_parse_docker_info_json "$api_out"); api_rc=$?
         if [ "$api_rc" -eq 0 ]; then
             DOCKER_LAYER=${parsed%%|*}
             DOCKER_DRIVER_RAW=${parsed#*|}
-            layer="$DOCKER_LAYER"; raw="$DOCKER_DRIVER_RAW"
         elif [ "$api_rc" -eq 2 ]; then
             _detect_docker_layer_cli
-            layer="$DOCKER_LAYER"; raw="$DOCKER_DRIVER_RAW"
         else
             DOCKER_LAYER=unknown
             DOCKER_DRIVER_RAW=""
@@ -313,7 +345,6 @@ _detect_docker_layer() {
         fi
     elif [ "$api_rc" -eq 2 ]; then
         _detect_docker_layer_cli
-        layer="$DOCKER_LAYER"; raw="$DOCKER_DRIVER_RAW"
     else
         DOCKER_LAYER=unknown
         DOCKER_DRIVER_RAW=""
@@ -324,6 +355,7 @@ _detect_docker_layer() {
         _DOCKER_PROBE_DONE=1
         _DOCKER_PROBE_LAYER="$DOCKER_LAYER"
         _DOCKER_PROBE_RAW="$DOCKER_DRIVER_RAW"
+        _persist_docker_layer
     fi
 }
 
@@ -614,9 +646,6 @@ _select_family() { # 4|6
 }
 
 detect_backend() {
-    if [ "$_RKN_FAST_BACKEND" = "1" ]; then
-        return 0
-    fi
     _detect_docker_layer
     BACKEND_LAYER="$DOCKER_LAYER"
     BACKEND_ERROR=""
@@ -1497,7 +1526,6 @@ build_family_chains() { # $1=fam $2=bin
         if ! chain_matches "$bin" "$fam" "$ch"; then need=1; break; fi
     done
     if [ "$need" -eq 0 ]; then
-        log "CHAIN-CURRENT $fam: содержимое совпадает с ожидаемым, пересборка не нужна"
         return 0
     fi
 
@@ -2663,6 +2691,7 @@ lock_try() {
 # определяется без обращения к Docker API/CLI; при любом сомнении возвращаем 1
 # и идём обычным detect_backend (один Docker-зонд).
 _fast_backend_from_rules() {
+    _docker_cache_fresh_iptables || return 1
     BACKEND_LAYER="iptables"
     BACKEND_ERROR=""
     DOCKER_DRIVER=""
@@ -2691,6 +2720,9 @@ _fast_backend_from_rules() {
             xt "$IPT6" -C FORWARD -j "$DOCKER_CHAIN" >/dev/null 2>&1 || return 1
         fi
     fi
+    _DOCKER_PROBE_DONE=1
+    _DOCKER_PROBE_LAYER="iptables"
+    _DOCKER_PROBE_RAW=""
     return 0
 }
 
@@ -2700,7 +2732,6 @@ cmd_ensure_jumps() {
     st=$(get_state)
     if [ "$st" = "on" ]; then
         if _fast_backend_from_rules; then
-            _RKN_FAST_BACKEND=1
             ready=1
         elif detect_backend; then
             ready=1
@@ -2728,7 +2759,6 @@ cmd_ensure_jumps() {
             msg=dirty
         fi
     fi
-    _RKN_FAST_BACKEND=0
     printf '%s rc=0 %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$msg" > "$ENSURE_STATUS_FILE" 2>/dev/null || true
     # Для выключенного и чистого контура текущей причины нет: снимаем залипший
     # last_error (при state=on это уже сделал cmd_verify по фактическим наборам).
@@ -2815,6 +2845,38 @@ cmd_clearscans() {
 # Единый источник юнитов: heredoc-копии совпадают с
 # scripts/rknblock/rkn-extra-block.{service,timer} и
 # rkn-extra-block-ensure.{service,timer}; менять их нужно вместе.
+ensure_logrotate() {
+    local target="${LOGROTATE_FILE:-/etc/logrotate.d/rkn-extra-block}" tmp
+    mkdir -p "$(dirname "$target")" 2>/dev/null || return 1
+    tmp="${target}.tmp.$$"
+    cat > "$tmp" <<'EOF'
+/var/log/rkn-extra-block.log {
+    daily
+    rotate 7
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+    if [ -f "$target" ] && cmp -s "$tmp" "$target"; then
+        rm -f "$tmp" 2>/dev/null || true
+        return 0
+    fi
+    if [ -f "$target" ]; then
+        cp -a "$target" "$target.bak.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || {
+            rm -f "$tmp" 2>/dev/null || true
+            return 1
+        }
+    fi
+    mv -f "$tmp" "$target" || {
+        rm -f "$tmp" 2>/dev/null || true
+        return 1
+    }
+    chmod 0644 "$target" 2>/dev/null || true
+    return 0
+}
+
 write_units() {
     local dir dropdir after
     dir=$(dirname "$UNIT_SERVICE")
@@ -2901,6 +2963,7 @@ EOF
     else
         rm -f "$dropdir/10-rkn-after.conf" 2>/dev/null || true
     fi
+    ensure_logrotate || return 1
     return 0
 }
 
@@ -2920,6 +2983,7 @@ cmd_repair() {
     # давал гонку с rkn-extra-block.service (boot) за flock.
     systemctl disable rkn-extra-block-ensure.service >/dev/null 2>&1 || true
     rm -f "$UNIT_DIR/multi-user.target.wants/rkn-extra-block-ensure.service" 2>/dev/null || true
+    systemctl daemon-reload >/dev/null 2>&1 || true
 
     local en
     en=$(systemctl is-enabled rkn-extra-block.service 2>/dev/null || true)
@@ -3018,6 +3082,7 @@ build_backup_archive() { # $1=каталог бэкапа
     _archive_stage_path "$stage" "$UNIT_DIR/rkn-extra-block-ensure.service" || ok=1
     _archive_stage_path "$stage" "$UNIT_DIR/rkn-extra-block-ensure.timer" || ok=1
     _archive_stage_path "$stage" "$UNIT_DIR/rkn-extra-block.service.d" || ok=1
+    _archive_stage_path "$stage" "$LOGROTATE_FILE" || ok=1
     [ "$ok" -eq 0 ] || return 1
 
     mkdir -p "$stage/diagnostics" 2>/dev/null || return 1
@@ -3133,7 +3198,7 @@ cmd_uninstall() {
           "$UNIT_DIR/rkn-extra-block-ensure.service" \
           "$UNIT_DIR/multi-user.target.wants/rkn-extra-block-ensure.service" \
           "$UNIT_DIR/rkn-extra-block.service.d/10-rkn-after.conf" \
-          /etc/logrotate.d/rkn-extra-block 2>/dev/null || true
+          "$LOGROTATE_FILE" 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
     rm -f "$ENSURE_STATUS_FILE" 2>/dev/null || true
     rmdir "$UNIT_DIR/rkn-extra-block.service.d" 2>/dev/null || true
@@ -3277,6 +3342,7 @@ cmd_restore() {
     return 0
 }
 
+reset_backend_cache
 case "${1:-}" in
     on)      lock; ensure_deps; cmd_on ;;
     off)     lock; ensure_deps; cmd_off ;;

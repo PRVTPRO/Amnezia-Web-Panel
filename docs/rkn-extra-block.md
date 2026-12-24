@@ -40,11 +40,16 @@ jump'ы в `DOCKER-USER` (если Docker её создал) или в `FORWARD`
 
 Docker-слой определяется через Docker Engine API (`GET /info` по unix-сокету)
 с fallback на `docker info`; результат кэшируется в пределах одного запуска
-(повторные `detect_backend` не запускают Docker CLI заново). Если наши jump'ы
-и цепочки уже на месте в штатном docker-режиме iptables, `ensure-jumps`
-работает по быстрому пути и вообще не обращается к Docker; при `state=off`
-Docker-зонд тоже не выполняется. При ошибке API/сокета слой считается
-`unknown` (без повторного тяжёлого CLI).
+(повторные `detect_backend` не запускают Docker CLI заново; сброс — на входе в
+команду, а не в `load_config`). Успешный слой сохраняется в
+`/run/rkn-extra-block-docker-layer` на 1 час для быстрого пути `ensure-jumps`:
+если в штатном docker-режиме iptables наши jump'ы и цепочки уже на месте,
+`ensure-jumps` не обращается к Docker; после истечения TTL слой перепроверяется
+через API, чтобы смена backend'а Docker не давала ложный `ok`. При `state=off`
+Docker-зонд не выполняется. При ошибке API/сокета слой считается `unknown`
+(без повторного тяжёлого CLI); CLI-фолбэк при отказе шаблона `FirewallBackend`
+разрешает `iptables` только для Docker < 28 по `ServerVersion`, иначе
+fail-closed `unknown`.
 
 ## 2. Требования
 
@@ -212,7 +217,10 @@ sudo tar tzf /root/backups-rkn-manual-$TS.tgz >/dev/null && echo BACKUP-OK
   drop-in `After=docker.service` / `After=netfilter-persistent.service`, если
   такие юниты есть (никаких `Wants` и правок `docker.service`);
 * `/etc/logrotate.d/rkn-extra-block` — ежедневная ротация
-  `/var/log/rkn-extra-block.log` (7 файлов, сжатие, `copytruncate`).
+  `/var/log/rkn-extra-block.log` (7 файлов, сжатие, `copytruncate`);
+  создаётся идемпотентно в `write-units`/`repair`/`restore` (с бэкапом при
+  изменении существующего файла), входит в архив `uninstall` и
+  восстанавливается из него.
 
 Включаются: `rkn-extra-block.timer` (ежедневный запуск `boot`),
 `rkn-extra-block.service` (`boot` при загрузке), 
@@ -822,6 +830,7 @@ sudo /usr/local/sbin/rkn-extra-block uninstall
 | `/var/log/rkn-scans.json` | статистика срабатываний (до 5000 строк) |
 | `/run/rkn-extra-block.lock` | блокировка от параллельных запусков |
 | `/run/rkn-extra-block-ensure.status` | итог последнего `ensure-jumps` (поле `ensure`) |
+| `/run/rkn-extra-block-docker-layer` | краткоживущий кэш слоя Docker (TTL 1 час) для быстрого пути |
 | `/root/backups-rkn-repair-<метка>/` | копия файлов перед обновлением из панели |
 | `/root/backups/rkn-uninstall-<метка>/` | архив удаления: `source.tgz`, `.sha256`, `diagnostic.txt` |
 
