@@ -69,7 +69,7 @@ class TemplateJsSyntaxTests(unittest.TestCase):
                 tmp.write(js)
                 tmp_path = tmp.name
             try:
-                result = subprocess.run(['node', '--check', tmp_path], capture_output=True, text=True)
+                result = subprocess.run([shutil.which('node'), '--check', tmp_path], capture_output=True, text=True)
             finally:
                 os.unlink(tmp_path)
             self.assertEqual(result.returncode, 0, f'{name} does not parse:\n{result.stderr}')
@@ -79,7 +79,7 @@ class TemplateJsSyntaxTests(unittest.TestCase):
 
     def test_peer_queue_script_parses(self):
         path = os.path.join(os.path.dirname(TEMPLATES), 'static', 'js', 'peer-queue.js')
-        result = subprocess.run(['node', '--check', path], capture_output=True, text=True)
+        result = subprocess.run([shutil.which('node'), '--check', path], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
