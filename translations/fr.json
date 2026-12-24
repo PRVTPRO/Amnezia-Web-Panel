@@ -103,6 +103,8 @@
   "xray_transport_hint": "XHTTP achemine le trafic sous forme de requêtes HTTP/2 ordinaires, bien plus difficile à détecter qu'un flux TCP brut. TCP + Vision est conservé pour les clients qui ne prennent pas encore en charge XHTTP.",
   "xray_domain": "Domaine (SNI)",
   "xray_domain_hint": "Facultatif. Votre propre domaine avec un vrai site sur ce serveur offre le camouflage le plus fiable ; laissez vide pour conserver la valeur par défaut.",
+  "xray_vless_enc_install": "VLESS Encryption + Vision (recommandé)",
+  "xray_vless_enc_install_hint": "Activé par défaut pour les nouvelles instances XHTTP afin de rendre les négociations TLS encapsulées moins prévisibles. Nécessite un client Xray-core à jour ; désactivez cette option pour les clients incompatibles.",
   "subscription_title": "Abonnements (Xray / AmneziaWG)",
   "subscription_desc": "Pousse les configs Xray de chaque utilisateur sous forme de fichier d'abonnement base64 dans la racine html d'un serveur masque NGINX ; les clients le récupèrent via le domaine d'entrée. Les configs AmneziaWG peuvent être ajoutées avec l'option ci-dessous ; le panneau reste inaccessible.",
   "subscription_enable": "Activer la fonctionnalité d'abonnement",

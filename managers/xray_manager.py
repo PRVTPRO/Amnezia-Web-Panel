@@ -678,25 +678,31 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             self._invalidate_snapshot()
 
     def install_protocol(self, port=443, site_name='yahoo.com', transport='tcp',
-                         ingress_ip=None):
+                         ingress_ip=None, vless_encryption=None):
         # Контейнер создаётся/пересоздаётся в любом месте ниже, в том числе
         # на failed-путях после stop/rm: снимок обязан перечитаться в finally,
         # иначе следующий статус видит старое состояние.
         try:
             return self._install_protocol_impl(
-                port, site_name, transport, ingress_ip)
+                port, site_name, transport, ingress_ip, vless_encryption)
         finally:
             self._invalidate_snapshot()
 
     def _install_protocol_impl(self, port=443, site_name='yahoo.com', transport='tcp',
-                         ingress_ip=None):
+                         ingress_ip=None, vless_encryption=None):
         """Full installation of Xray.
 
         transport: 'tcp' keeps the legacy TCP+Vision preset, 'xhttp' moves
-        the traffic onto the XHTTP transport (plain HTTP/2 requests).
+        the traffic onto the XHTTP transport (plain HTTP/2 requests). New
+        XHTTP installs default to VLESS Encryption so Vision can be used from
+        the first issued link; callers can opt out for incompatible clients.
         """
         if transport not in ('tcp', 'xhttp'):
             raise ValueError(f"Unsupported Xray transport: {transport}")
+        if vless_encryption is None:
+            vless_encryption = transport == 'xhttp'
+        if vless_encryption and transport != 'xhttp':
+            raise ValueError("VLESS Encryption requires the XHTTP transport")
         from managers.port_validation import validate_port
         port = validate_port(port)
         # Resolve the architecture BEFORE touching the old container: an
@@ -748,6 +754,17 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         out_sid, _, _ = self.ssh.run_sudo_command(short_id_cmd)
         short_id = out_sid.strip()
 
+        vlessenc_pair = None
+        if vless_encryption:
+            # The container is not running yet: mint the pair in the image so
+            # the very first server.json and every later link share it.
+            out_enc, err_enc, code_enc = self.ssh.run_sudo_command(
+                f"docker run --rm --entrypoint=\"\" {self.image_name} "
+                "/usr/bin/xray vlessenc")
+            if code_enc != 0 or not (out_enc or '').strip():
+                raise RuntimeError(f'vlessenc failed: {err_enc or out_enc}')
+            vlessenc_pair = self._parse_vlessenc_output(out_enc)
+
         # Generate initial server.json with Stats and API enabled
         reality_settings = {
             "dest": f"{site_name}:443",
@@ -798,7 +815,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
                     "tag": "proxy",
                     "settings": {
                         "clients": [],
-                        "decryption": "none"
+                        "decryption": vlessenc_pair[0] if vlessenc_pair else "none"
                     },
                     "streamSettings": stream_settings,
                     # routeOnly: the sniffed domain feeds routing rules only,
@@ -844,6 +861,11 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
                                   mode=CONFIG_MODE)
         self.ssh.upload_file_sudo(pub_key + '\n', f"{config_dir}/xray_public.key", mode=CONFIG_MODE)
         self.ssh.upload_file_sudo(short_id + '\n', f"{config_dir}/xray_short_id.key", mode=CONFIG_MODE)
+        if vlessenc_pair:
+            self.ssh.upload_file_sudo(json.dumps({
+                'decryption': vlessenc_pair[0],
+                'encryption': vlessenc_pair[1],
+            }, indent=2), f"{config_dir}/{VLESS_ENC_KEY_FILE}", mode=CONFIG_MODE)
         # xray_uuid.key marks the install-time "default" client whose ID gets skipped on
         # auto-import. Panel installs do not reserve such a client, so we leave it empty.
         self.ssh.upload_file_sudo('\n', f"{config_dir}/xray_uuid.key", mode=CONFIG_MODE)
@@ -1778,13 +1800,9 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
                 'transport': stream.get('network', 'tcp'),
                 'decryption': decryption if isinstance(decryption, str) else ''}
 
-    def _generate_vlessenc_pair(self):
-        """Run `xray vlessenc` and return (decryption, encryption) - the
-        matched server/client strings it prints."""
-        out, err, code = self.ssh.run_sudo_command(
-            f"docker exec {self.container_name} /usr/bin/xray vlessenc")
-        if code != 0 or not (out or '').strip():
-            raise RuntimeError(f'vlessenc failed: {err or out}')
+    @staticmethod
+    def _parse_vlessenc_output(out):
+        """Parse JSON and legacy text emitted by `xray vlessenc`."""
         try:
             data = json.loads(out)
         except ValueError:
@@ -1796,6 +1814,15 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         if decryption and encryption:
             return decryption.group(1), encryption.group(1)
         raise RuntimeError('could not parse the vlessenc output')
+
+    def _generate_vlessenc_pair(self):
+        """Run `xray vlessenc` and return (decryption, encryption) - the
+        matched server/client strings it prints."""
+        out, err, code = self.ssh.run_sudo_command(
+            f"docker exec {self.container_name} /usr/bin/xray vlessenc")
+        if code != 0 or not (out or '').strip():
+            raise RuntimeError(f'vlessenc failed: {err or out}')
+        return self._parse_vlessenc_output(out)
 
     def set_vless_encryption(self, enable):
         """Toggle the VLESS Encryption layer (Vision over XHTTP).

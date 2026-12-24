@@ -4323,6 +4323,7 @@ class InstallProtocolRequest(BaseModel):
     # Xray
     xray_transport: Optional[str] = None  # 'tcp' (legacy) or 'xhttp'
     xray_domain: Optional[str] = None     # optional SNI/domain; empty keeps the default
+    xray_vless_encryption: Optional[bool] = None  # default: on for new XHTTP installs
     # Exit node
     exit_subnet: Optional[str] = None       # transit subnet, default 10.9.0.0/24
     exit_obfuscation: Optional[bool] = None  # AmneziaWG obfuscation on the transit link
@@ -11204,6 +11205,7 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
                 transport=req.xray_transport or 'tcp',
                 site_name=(req.xray_domain or '').strip() or 'yahoo.com',
                 ingress_ip=(server.get('ingress_ip') or None),
+                vless_encryption=req.xray_vless_encryption,
             )
         elif install_base == 'wireguard':
             install_args = ()
