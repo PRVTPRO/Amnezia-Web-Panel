@@ -7562,6 +7562,8 @@
     // ужимает мгновенный скролл к концу короткого (очищенного) документа, и
     // после загрузки список остаётся ниже края экрана на высоту спиннера.
     let connScrollPinProto = null;
+    let connPinObserver = null;
+    let connPinTimer = null;
 
     // Шапка одна: меняются только заголовок, иконка, кнопка действия и
     // видимость селектора протокола (он нужен только клиентам инстанса).
@@ -7610,9 +7612,47 @@
         window.scrollTo({ top: Math.max(0, top), behavior: 'instant' });
     }
 
+    function stopPinLock() {
+        connScrollPinProto = null;
+        if (connPinObserver) {
+            connPinObserver.disconnect();
+            connPinObserver = null;
+        }
+        if (connPinTimer) {
+            clearTimeout(connPinTimer);
+            connPinTimer = null;
+        }
+        // Deferred background probes may proceed again.
+        try { const queue = ProbeQueue; queue.pump(); } catch (e) { /* queue not ready yet */ }
+    }
+
+    function startPinLock() {
+        if (connPinTimer) clearTimeout(connPinTimer);
+        // Safety release: a wedged load must not freeze background probes.
+        connPinTimer = setTimeout(stopPinLock, 30000);
+        if (connPinObserver || typeof ResizeObserver === 'undefined') return;
+        connPinObserver = new ResizeObserver(() => {
+            if (connScrollPinProto !== null) pinConnectionsListToTop();
+        });
+        ['.srv-header', '#protocols-grid'].forEach(sel => {
+            const el = document.querySelector(sel);
+            if (el) connPinObserver.observe(el);
+        });
+    }
+
+    // User taking over the scroll ends the pin (and the probe hold) at once.
+    if (window.addEventListener) {
+        ['wheel', 'touchstart', 'keydown'].forEach(eventName => {
+            window.addEventListener(eventName, () => {
+                if (connScrollPinProto !== null) stopPinLock();
+            }, { passive: true });
+        });
+    }
+
     function scrollToEntityList() {
         const select = document.getElementById('connProtoSelect');
         connScrollPinProto = entityListKind === 'proxy' ? 'proxy' : (select ? select.value : null);
+        startPinLock();
         pinConnectionsListToTop();
     }
 
@@ -7631,7 +7671,7 @@
             if (emptyEl) emptyEl.classList.add('hidden');
             window.connectionsStore = {};
             connRenderedProto = null;
-            connScrollPinProto = null;
+            stopPinLock();
             if (next === 'proxy') {
                 const loadingEl = document.getElementById('entityListLoading');
                 if (loadingEl) loadingEl.classList.remove('hidden');
@@ -8948,8 +8988,22 @@
         if (!status && smartRoutePending) {
             // First probe still in flight: keep the card in place with a
             // skeleton badge so nothing jumps when the answer arrives.
+            // The info block stays visible with placeholder rows mirroring
+            // the installed layout, so the card (and its grid row) keeps
+            // roughly its final height instead of growing on the answer.
             badgeEl.innerHTML = '<span class="badge is-skeleton" aria-hidden="true">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span>';
-            if (info) info.classList.add('hidden');
+            if (info) {
+                info.classList.remove('hidden');
+                const grid = document.getElementById('smartroute-info-grid');
+                if (grid && !grid.innerHTML) {
+                    grid.innerHTML = [
+                        `${_('smartroute_prefixes_v4')}: —`,
+                        `${_('smartroute_prefixes_v6')}: —`,
+                        `${_('smartroute_card_active_instances')}: —`,
+                        `${_('smartroute_updated')}: —`,
+                    ].map(r => `<div>${r}</div>`).join('');
+                }
+            }
             return;
         }
         if (!installed) {
@@ -9548,8 +9602,8 @@
         if (!accounts.length) {
             if (emptyEl) emptyEl.classList.remove('hidden');
             if (connScrollPinProto === 'proxy') {
-                connScrollPinProto = null;
                 pinConnectionsListToTop();
+                stopPinLock();
             }
             return;
         }
@@ -9558,8 +9612,8 @@
         applyConnectionSort();
         applyEntitySearch();
         if (connScrollPinProto === 'proxy') {
-            connScrollPinProto = null;
             pinConnectionsListToTop();
+            stopPinLock();
         }
     }
 
@@ -10893,8 +10947,8 @@
             // Клик пользователя мог упереться в короткую высоту документа
             // (список был пуст): после рендера встаём к началу списка ещё раз.
             if (connScrollPinProto !== null && connScrollPinProto === proto) {
-                connScrollPinProto = null;
                 pinConnectionsListToTop();
+                stopPinLock();
             }
             highlightPeerFromQuery();
             // Live refresh while the peers list is on screen; the interval is
@@ -13090,6 +13144,12 @@
 
         pump() {
             if (pageClosing || this.active >= BG_CONCURRENCY) return;
+            // While a user-initiated connections load holds the scroll pin,
+            // don't start other background probes: their above-section
+            // repaints would shift the pinned section mid-load. The
+            // connections probes themselves (poll/boot refresh) may proceed.
+            if (typeof connScrollPinProto !== 'undefined' && connScrollPinProto !== null && this.queue.length
+                    && this.queue[0].key !== 'connections') return;
             const entry = this.queue.shift();
             if (!entry) return;
             this.active += 1;

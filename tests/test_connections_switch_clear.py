@@ -84,6 +84,25 @@ class ConnectionsSwitchStructureTests(unittest.TestCase):
         proxy = chunk('function renderProxyAccounts()', 'function proxyAccountRow(')
         self.assertIn("connScrollPinProto === 'proxy'", proxy)
 
+    def test_background_probes_hold_and_pinlock_follow_above_layout(self):
+        # While a user-initiated connections load holds the pin, other
+        # background probes must not start (their above-section repaints
+        # would shift the pinned section mid-load).
+        pump = chunk('        pump() {', '        refresh(key, task, timeoutMs) {')
+        self.assertIn("typeof connScrollPinProto !== 'undefined' && connScrollPinProto !== null && this.queue.length", pump)
+        self.assertIn("this.queue[0].key !== 'connections'", pump)
+        # A ResizeObserver re-pins the section when content above it changes
+        # height, and user input (wheel/touch/key) releases the pin.
+        lock = chunk('    function stopPinLock() {', '    function setActiveList(')
+        self.assertIn('new ResizeObserver', lock)
+        self.assertIn("['.srv-header', '#protocols-grid']", lock)
+        self.assertIn("['wheel', 'touchstart', 'keydown']", lock)
+        self.assertIn('setTimeout(stopPinLock, 30000)', lock)
+        # Smart Route skeleton reserves its info rows while pending.
+        sr = chunk('    function renderSmartRouteCard() {', '    async function toggleSmartRoute(')
+        self.assertIn("info.classList.remove('hidden')", sr)
+        self.assertIn('smartroute_prefixes_v4', sr)
+
 
 @unittest.skipUnless(shutil.which('node'), 'node is not installed')
 class ConnectionsSwitchBehaviourTests(unittest.TestCase):
