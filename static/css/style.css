@@ -3869,6 +3869,7 @@ body,
 
 .tp-alert { margin-top: var(--space-sm); }
 .tp-alert__btn { width: 100%; font-weight: 700; }
+.alert-slot-placeholder { visibility: hidden; }
 
 .tp-modal { max-width: 720px; }
 .tp-stack { display: flex; flex-direction: column; gap: var(--space-md); }

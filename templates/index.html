@@ -173,11 +173,11 @@
 
             {% if cheburcheck_enabled %}
             <div class="server-alerts" id="server-alerts-{{ loop.index0 }}" style="margin-top: var(--space-sm);">
-                <div id="chebur-alert-{{ loop.index0 }}"><button type="button" class="btn btn-danger btn-sm" style="width:100%; visibility:hidden;" disabled aria-hidden="true" tabindex="-1">&nbsp;</button></div>
+                <div id="chebur-alert-{{ loop.index0 }}"><button type="button" class="btn btn-danger btn-sm alert-slot-placeholder" style="width:100%;" disabled aria-hidden="true" tabindex="-1">&nbsp;</button></div>
             </div>
             {% endif %}
             {% if torrent_plugin_servers and torrent_plugin_servers[loop.index0] %}
-            <div class="server-alerts tp-alert" id="torrent-alert-{{ loop.index0 }}"><button type="button" class="btn btn-danger btn-sm tp-alert__btn" style="visibility:hidden;" disabled aria-hidden="true" tabindex="-1">&nbsp;</button></div>
+            <div class="server-alerts tp-alert" id="torrent-alert-{{ loop.index0 }}"><button type="button" class="btn btn-danger btn-sm tp-alert__btn alert-slot-placeholder" disabled aria-hidden="true" tabindex="-1">&nbsp;</button></div>
             {% endif %}
 
             <div class="server-actions">
@@ -999,7 +999,7 @@
 
     // Invisible placeholder with the same box as a real alert button: the
     // slot height is reserved from first paint and never shifts the card.
-    const ALERT_PLACEHOLDER = '<button type="button" class="btn btn-danger btn-sm" style="width:100%; visibility:hidden;" disabled aria-hidden="true" tabindex="-1">&nbsp;</button>';
+    const ALERT_PLACEHOLDER = '<button type="button" class="btn btn-danger btn-sm alert-slot-placeholder" style="width:100%;" disabled aria-hidden="true" tabindex="-1">&nbsp;</button>';
 
     // Ban badge per server card, fed from the cached cheburcheck flags.
     async function loadCheburcheckFlags() {

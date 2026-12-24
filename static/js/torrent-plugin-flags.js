@@ -14,7 +14,7 @@
 
     // Invisible placeholder with the same box as a real badge button: the
     // slot height is reserved from first paint and never shifts the card.
-    const PLACEHOLDER = '<button type="button" class="btn btn-danger btn-sm tp-alert__btn" style="visibility:hidden;" disabled aria-hidden="true" tabindex="-1">&nbsp;</button>';
+    const PLACEHOLDER = '<button type="button" class="btn btn-danger btn-sm tp-alert__btn alert-slot-placeholder" disabled aria-hidden="true" tabindex="-1">&nbsp;</button>';
 
     function hide(el) {
         el.innerHTML = PLACEHOLDER;
