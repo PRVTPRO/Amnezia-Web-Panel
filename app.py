@@ -2995,8 +2995,10 @@ def build_xray_client_config(link):
         alpn = [item for item in query['alpn'].split(',') if item and item != 'h2']
         if alpn:
             stream.setdefault(tls_key, {})['alpn'] = alpn
-    if security in ('xtls', 'reality'):
+    if security in ('xtls', 'reality', 'tls'):
         user['flow'] = query.get('flow', '')
+    if security in ('xtls', 'tls') and 'fp' in query:
+        stream.setdefault(tls_key, {})['fingerprint'] = query['fp']
     if security == 'reality':
         reality = stream.setdefault('realitySettings', {})
         for param, field in (('fp', 'fingerprint'), ('pbk', 'publicKey'), ('sid', 'shortId')):
@@ -4321,7 +4323,7 @@ class InstallProtocolRequest(BaseModel):
     nginx_domain: Optional[str] = None
     nginx_email: Optional[str] = None
     # Xray
-    xray_transport: Optional[str] = None  # 'tcp' (legacy) or 'xhttp'
+    xray_transport: Optional[str] = None  # 'tcp', 'xhttp', or 'xhttp-cdn'
     xray_domain: Optional[str] = None     # optional SNI/domain; empty keeps the default
     # Exit node
     exit_subnet: Optional[str] = None       # transit subnet, default 10.9.0.0/24

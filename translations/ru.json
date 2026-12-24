@@ -100,6 +100,8 @@
   "port_xray_hint": "Порт по умолчанию: 443 (рекомендуется для Xray). Убедитесь, что он не занят другим веб-сервером.",
   "xray_transport": "Транспорт",
   "xray_transport_xhttp": "XHTTP + Reality (рекомендуется)",
+  "xray_transport_xhttp_cdn": "XHTTP + TLS (CDN)",
+  "xray_cdn_hint": "Требуется домен и сертификат, выпущенный модулем NGINX на этом сервере. Включаются packet-up, маскировка padding и VLESS Encryption. Настройте CDN на HTTPS-подключение к origin и проверьте, что её правила разрешают прокси-трафик.",
   "xray_transport_tcp": "TCP + Vision (устаревший)",
   "xray_transport_hint": "XHTTP передаёт трафик обычными HTTP/2-запросами, что гораздо сложнее детектировать, чем сырой TCP-поток. TCP + Vision оставлен для клиентов, которые пока не поддерживают XHTTP.",
   "xray_domain": "Домен (SNI)",

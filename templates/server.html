@@ -3612,11 +3612,13 @@
                 style="display:none; padding: var(--space-md); background: rgba(0,0,0,0.03); border-radius: var(--radius-md); margin-bottom: var(--space-md);">
                 <div class="form-group">
                     <label class="form-label">{{ _('xray_transport') }}</label>
-                    <select class="form-input" id="installXrayTransport">
+                    <select class="form-input" id="installXrayTransport" onchange="updateXrayTransportOptions()">
                         <option value="xhttp">{{ _('xray_transport_xhttp') }}</option>
+                        <option value="xhttp-cdn">{{ _('xray_transport_xhttp_cdn') }}</option>
                         <option value="tcp">{{ _('xray_transport_tcp') }}</option>
                     </select>
                     <div class="form-hint">{{ _('xray_transport_hint') }}</div>
+                    <div class="form-hint" id="xrayCdnHint" style="display:none;">{{ _('xray_cdn_hint') }}</div>
                 </div>
                 <div class="form-group">
                     <label class="form-label">{{ _('xray_domain') }}</label>
@@ -7770,6 +7772,13 @@
         hint.innerHTML = `${_('nginx_dns_hint')} <code>A&nbsp;&nbsp;${domain}&nbsp;&nbsp;${SERVER_HOST}</code>`;
     }
 
+    function updateXrayTransportOptions() {
+        const cdn = document.getElementById('installXrayTransport').value === 'xhttp-cdn';
+        document.getElementById('xrayCdnHint').style.display = cdn ? 'block' : 'none';
+        document.getElementById('installXrayDomain').required = cdn;
+        document.getElementById('installXrayDomain').placeholder = cdn ? 'cdn.example.com' : 'yahoo.com';
+    }
+
     function openInstallModal(proto, installAnother = false) {
         const base = protoBase(proto);
         currentInstallProto = installAnother ? base : proto;
@@ -7809,6 +7818,7 @@
             xrayOpts.style.display = 'block';
             document.getElementById('installXrayTransport').value = 'xhttp';
             document.getElementById('installXrayDomain').value = '';
+            updateXrayTransportOptions();
         } else if (base === 'telemt') {
             portLabel.textContent = _('port') + ' (TCP)';
             portInput.value = currentInstallAnother ? nextSuggestedPort(currentInstallProto, 443) : '443';
