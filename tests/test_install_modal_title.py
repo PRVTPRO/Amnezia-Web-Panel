@@ -25,7 +25,12 @@ class InstallModalTitleTests(unittest.TestCase):
         end = self.template.index("document.getElementById('installPort')", start)
         body = self.template[start:end]
         self.assertIn('nextInstanceIndex(base)', body)
-        self.assertIn('PROTOCOL_LABELS[base] || DEFAULT_PROTOCOL_LABELS[base]', body)
+        # The saved label is protocol_display_name(install_protocol) with no
+        # version arguments, i.e. the DEFAULT label. PROTOCOL_LABELS[base]
+        # would leak an existing awg2 instance's versioned (3.x) label into
+        # a fresh 2.0 instance's preview.
+        self.assertIn('DEFAULT_PROTOCOL_LABELS[base] || base', body)
+        self.assertNotIn('= PROTOCOL_LABELS[base] ||', body)
         self.assertNotIn("_('new_instance')", self.template)
 
     @unittest.skipUnless(shutil.which('node'), 'Node.js required')

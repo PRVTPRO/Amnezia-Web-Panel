@@ -7794,7 +7794,7 @@
         // getProtoTitle() leaked another instance's custom name into it.
         let name = getProtoTitle(proto);
         if (currentInstallAnother) {
-            const baseTitle = PROTOCOL_LABELS[base] || DEFAULT_PROTOCOL_LABELS[base] || base;
+            const baseTitle = DEFAULT_PROTOCOL_LABELS[base] || base;
             const nextIdx = nextInstanceIndex(base);
             name = nextIdx > 1 ? `${baseTitle} #${nextIdx}` : baseTitle;
         }
