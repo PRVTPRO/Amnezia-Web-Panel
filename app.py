@@ -133,7 +133,12 @@ from mail_service import (
     MailService,
     merge_mail_settings,
 )
-from protocol_names import protocol_display_name, server_protocol_names
+from protocol_names import (
+    USER_CONNECTION_PROTOCOL_ORDER,
+    is_user_connection_protocol,
+    protocol_display_name,
+    server_protocol_names,
+)
 from managers.port_validation import InvalidPortError, canonical_port
 import config_naming
 from support_read_only_ui import gate_support_read_only_html
@@ -3763,6 +3768,11 @@ async def perform_mass_operations(delete_uids: List[str] = None, toggle_uids: Li
     Executes multiple SSH operations efficiently.
     Reloads data inside to ensure we don't overwrite other changes.
     """
+    # Validate the whole batch before toggles, deletes or SSH side effects.
+    for req in create_conns or []:
+        if not is_user_connection_protocol(req.get('protocol')):
+            raise ValueError(
+                f"Protocol '{req.get('protocol')}' does not support user connections")
     toggle_results = []
     if toggle_uids:
         async with DATA_LOCK:
@@ -4160,6 +4170,7 @@ def tpl(request, template, **kwargs):
         'protocol_display_name': protocol_display_name,
         'server_protocol_names': server_protocol_names,
         'server_protocol_labels': [server_protocol_names(s) for s in kwargs.get('servers', [])],
+        'user_connection_protocols': list(USER_CONNECTION_PROTOCOL_ORDER),
         'default_protocol_labels': {p: protocol_display_name(p) for p in BASE_PROTOCOLS},
         'protocol_short_name': protocol_short_name,
         'site_settings': data.get('settings', {}).get('appearance', {}),
@@ -16712,6 +16723,11 @@ def api_add_user(request: Request, req: AddUserRequest):
             return JSONResponse({'error': _t('invalid_role', lang)}, status_code=400)
         if req.role != 'none' and not req.password:
             return JSONResponse({'error': _t('password_required_for_role', lang)}, status_code=400)
+        if (req.server_id is not None and req.protocol
+                and not is_user_connection_protocol(req.protocol)):
+            return JSONResponse(
+                {'error': f"Protocol '{req.protocol}' does not support user connections"},
+                status_code=400)
         new_user = {
             'id': str(uuid.uuid4()),
             'username': req.username,
@@ -16933,6 +16949,10 @@ async def api_reset_user_traffic(request: Request, user_id: str):
 async def api_add_user_connection(request: Request, user_id: str, req: AddUserConnectionRequest):
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    if not is_user_connection_protocol(req.protocol):
+        return JSONResponse(
+            {'error': f"Protocol '{req.protocol}' does not support user connections"},
+            status_code=400)
     try:
         if not req.client_id and protocol_base(req.protocol) in ('awg', 'awg2', 'awg3', 'awg_legacy'):
             options = {}
@@ -18493,6 +18513,11 @@ async def save_settings(request: Request, payload: SaveSettingsRequest):
 
 
 async def _save_settings(request: Request, payload: SaveSettingsRequest):
+    if (payload.sync.remnawave_create_conns
+            and not is_user_connection_protocol(payload.sync.remnawave_protocol)):
+        return JSONResponse(
+            {'error': f"Protocol '{payload.sync.remnawave_protocol}' does not support user connections"},
+            status_code=400)
     data = load_data()
     settings = data.setdefault('settings', {})
     settings['appearance'] = payload.appearance.dict()
