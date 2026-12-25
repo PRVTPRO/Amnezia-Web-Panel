@@ -3649,11 +3649,18 @@
                 style="display:none; padding: var(--space-md); background: rgba(0,0,0,0.03); border-radius: var(--radius-md); margin-bottom: var(--space-md);">
                 <div class="form-group">
                     <label class="form-label">{{ _('xray_transport') }}</label>
-                    <select class="form-input" id="installXrayTransport">
+                    <select class="form-input" id="installXrayTransport" onchange="updateXrayInstallOptions()">
                         <option value="xhttp">{{ _('xray_transport_xhttp') }}</option>
                         <option value="tcp">{{ _('xray_transport_tcp') }}</option>
                     </select>
                     <div class="form-hint">{{ _('xray_transport_hint') }}</div>
+                </div>
+                <div class="form-group" id="installXrayVlessEncryptionField">
+                    <label style="display:flex; align-items:center; gap:var(--space-sm); cursor:pointer;">
+                        <input type="checkbox" id="installXrayVlessEncryption" checked>
+                        <span><strong>{{ _('xray_vless_enc_install') }}</strong></span>
+                    </label>
+                    <div class="form-hint">{{ _('xray_vless_enc_install_hint') }}</div>
                 </div>
                 <div class="form-group">
                     <label class="form-label">{{ _('xray_domain') }}</label>
@@ -7893,6 +7900,12 @@
         hint.innerHTML = `${_('nginx_dns_hint')} <code>A&nbsp;&nbsp;${domain}&nbsp;&nbsp;${SERVER_HOST}</code>`;
     }
 
+    function updateXrayInstallOptions() {
+        const transport = document.getElementById('installXrayTransport').value;
+        document.getElementById('installXrayVlessEncryptionField').style.display =
+            transport === 'xhttp' ? 'block' : 'none';
+    }
+
     function openInstallModal(proto, installAnother = false) {
         const base = protoBase(proto);
         currentInstallProto = installAnother ? base : proto;
@@ -7931,6 +7944,8 @@
             portHint.textContent = currentInstallAnother ? _('port_next_instance_hint') : _('port_xray_hint');
             xrayOpts.style.display = 'block';
             document.getElementById('installXrayTransport').value = 'xhttp';
+            document.getElementById('installXrayVlessEncryption').checked = true;
+            updateXrayInstallOptions();
             document.getElementById('installXrayDomain').value = '';
         } else if (base === 'telemt') {
             portLabel.textContent = _('port') + ' (TCP)';
@@ -8132,6 +8147,8 @@
             } else if (protoBase(currentInstallProto) === 'xray') {
                 params.xray_transport = document.getElementById('installXrayTransport').value;
                 params.xray_domain = document.getElementById('installXrayDomain').value.trim();
+                params.xray_vless_encryption = params.xray_transport === 'xhttp' &&
+                    document.getElementById('installXrayVlessEncryption').checked;
             } else if (protoBase(currentInstallProto) === 'exit') {
                 params.exit_subnet = document.getElementById('installExitSubnet').value.trim();
                 params.exit_obfuscation = document.getElementById('installExitObfuscation').checked;

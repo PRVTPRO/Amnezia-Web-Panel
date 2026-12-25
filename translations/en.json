@@ -104,6 +104,8 @@
   "xray_transport_hint": "XHTTP serves traffic as ordinary HTTP/2 requests, which is much harder to detect than a raw TCP stream. TCP + Vision is kept for clients that do not support XHTTP yet.",
   "xray_domain": "Domain (SNI)",
   "xray_domain_hint": "Optional. A domain of your own with a real site running on this server is the most reliable mask; leave empty to keep the default.",
+  "xray_vless_enc_install": "VLESS Encryption + Vision (recommended)",
+  "xray_vless_enc_install_hint": "Enabled by default for new XHTTP instances to make encapsulated TLS handshakes less predictable. Requires an up-to-date Xray-core client; disable it for incompatible clients.",
   "subscription_title": "Subscriptions (Xray / AmneziaWG)",
   "subscription_desc": "Pushes each user's Xray configs as a base64 subscription file into the html root of an NGINX mask server, so clients fetch it over the entry domain. AmneziaWG configs can be added with the option below; the panel itself stays unreachable.",
   "subscription_enable": "Enable subscription functionality",
