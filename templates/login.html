@@ -70,20 +70,7 @@
             display: block;
         }
 
-        .lang-check {
-            color: var(--success);
-            font-weight: 700;
-        }
-
-        [dir="rtl"] .lang-check {
-            margin-right: auto;
-        }
-
-        [dir="ltr"] .lang-check {
-            margin-left: auto;
-        }
-
-        .login-fixed-toggle {
+.login-fixed-toggle {
             position: fixed;
             top: calc(20px + env(safe-area-inset-top));
             z-index: 10;
@@ -191,30 +178,28 @@
 
     <!-- ===== Language Modal ===== -->
     <div class="modal-backdrop" id="langModal">
-        <div class="modal">
+        <div class="modal modal--decision" role="dialog" aria-modal="true" aria-labelledby="langModalTitle">
             <div class="modal-header">
-                <h2 class="modal-title">{{ _('select_lang') }}</h2>
-                <button class="modal-close" onclick="closeModal('langModal')">×</button>
+                <h2 class="modal-title" id="langModalTitle">{{ _('select_lang') }}</h2>
+                <button type="button" class="modal-close" aria-label="{{ _('close') }}" onclick="closeModal('langModal')">×</button>
             </div>
-            <div style="display: flex; flex-direction: column; gap: var(--space-sm);">
+            <nav class="lang-list" aria-label="{{ _('select_lang') }}">
                 {% set langs = [
-                ('en', '🇺🇸', 'lang_en'),
-                ('ru', '🇷🇺', 'lang_ru'),
-                ('fr', '🇫🇷', 'lang_fr'),
-                ('zh', '🇨🇳', 'lang_zh'),
-                ('fa', '🇮🇷', 'lang_fa')
+                ('en', 'lang_en'),
+                ('ru', 'lang_ru'),
+                ('fr', 'lang_fr'),
+                ('zh', 'lang_zh'),
+                ('fa', 'lang_fa')
                 ] %}
-                {% for l_code, l_flag, l_key in langs %}
-                <a href="/set_lang/{{ l_code }}" class="btn btn-secondary"
-                    style="justify-content: flex-start; gap: var(--space-md); padding: var(--space-md);">
-                    <span style="font-size: 1.4rem;">{{ l_flag }}</span>
-                    <span style="font-weight: 500;">{{ _(l_key) }}</span>
+                {% for l_code, l_key in langs %}
+                <a href="/set_lang/{{ l_code }}" class="lang-option{% if lang == l_code %} is-active{% endif %}"{% if lang == l_code %} aria-current="true"{% endif %}>
+                    <span>{{ _(l_key) }}</span>
                     {% if lang == l_code %}
-                    <span class="lang-check">✓</span>
+                    <svg class="lang-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="20 6 9 17 4 12"/></svg>
                     {% endif %}
                 </a>
                 {% endfor %}
-            </div>
+            </nav>
         </div>
     </div>
 

@@ -326,6 +326,53 @@ COPY_INSTANCE_KEYS = {
     "copy_instance_exit_linked", "copy_instance_exit_failed",
     "copy_instance_warning",
 }
+DIAG_KEYS = {
+    'diag_remove_mtr', 'diag_remove_ookla', 'diag_removing',
+    'diag_sent', 'diag_mtr_hint', 'diag_mtr_missing', 'diag_mtr_failed',
+    'diag_setup_log', 'diag_retry', 'diag_cancelled', 'diag_cancelling',
+    'diag_interrupted', 'diag_setup_failed', 'diag_prepare', 'diag_fetch',
+    'diag_extract', 'diag_verify', 'diag_poll_failed',
+    'diag_add_target',
+    'diag_done',
+    'diag_download',
+    'diag_duplicate_target',
+    'diag_footnote',
+    'diag_install_missing',
+    'diag_installing',
+    'diag_invalid_target',
+    'diag_jitter',
+    'diag_last_check',
+    'diag_license_hint',
+    'diag_loss_desc',
+    'diag_loss_hint',
+    'diag_loss_pct',
+    'diag_loss_title',
+    'diag_mbps',
+    'diag_measuring',
+    'diag_ms',
+    'diag_never',
+    'diag_no_targets',
+    'diag_not_measured',
+    'diag_open',
+    'diag_ping',
+    'diag_refresh',
+    'diag_remove_target',
+    'diag_rtt',
+    'diag_run_all',
+    'diag_run_test',
+    'diag_clear_targets',
+    'diag_speedtest_desc',
+    'diag_speedtest_failed',
+    'diag_speedtest_title',
+    'diag_speedtest_unreachable',
+    'diag_target',
+    'diag_target_not_found',
+    'diag_target_placeholder',
+    'diag_title',
+    'diag_too_many_targets',
+    'diag_upload',
+    'diag_when',
+}
 PANEL_ACCESS_KEYS = {
     'panel_access_title',
     'panel_access_intro',
@@ -843,7 +890,7 @@ class TestC6Translations(unittest.TestCase):
                                     - CHEBURCHECK_KEYS - PROTOCOL_UNINSTALL_KEYS
                                     - TORRENT_GUARD_KEYS
                                     - TORRENT_PLUGIN_KEYS
-                                    - AWG_I1_KEYS - SRV_WARP_NO_AWG_KEYS
+                                    - AWG_I1_KEYS - DIAG_KEYS - SRV_WARP_NO_AWG_KEYS
                                     - SRV_WARP_IMPORT_KEYS - SRV_WARP_INSTANCE_KEYS
                                     - COPY_INSTANCE_KEYS - LATER_FEATURE_KEYS
                                     - RELEASE_1811_KEYS - USER_LIMIT_KEYS - TELEGRAM_ACCOUNT_KEYS
@@ -869,7 +916,7 @@ class TestC6Translations(unittest.TestCase):
         for locale in LOCALES:
             data = translation(locale)
             for key in (NEW_KEYS | PANEL_ACCESS_KEYS | PROTOCOL_UNINSTALL_KEYS
-                        | TORRENT_GUARD_KEYS | TORRENT_PLUGIN_KEYS | AWG_I1_KEYS | USER_LIMIT_KEYS | TELEGRAM_ACCOUNT_KEYS
+                        | TORRENT_GUARD_KEYS | TORRENT_PLUGIN_KEYS | AWG_I1_KEYS | DIAG_KEYS | USER_LIMIT_KEYS | TELEGRAM_ACCOUNT_KEYS
                         | LIFECYCLE_FENCE_KEYS | SUBSCRIPTION_KEYS | CLOSE_KEYS
                         | SAVED_KEY | DB_FIRST_KEYS | WORKER_KEYS
                         | PEER_QUEUE_KEYS | EXIT_DNS_KEYS | WORKER_KEYS
