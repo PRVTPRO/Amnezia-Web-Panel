@@ -4,6 +4,7 @@ import json
 import random
 import unittest
 import urllib.parse
+from pathlib import Path
 from unittest.mock import Mock
 
 import app as panel
@@ -63,11 +64,20 @@ class XhttpInstallTests(unittest.TestCase):
         manager.check_docker_installed = lambda: True
         manager.check_protocol_installed = lambda: False
         manager._config_dir = lambda: '/opt/amnezia/xray'
-        manager.ssh.run_sudo_command = lambda *a, **k: ('', '', 0)
+        def run_sudo(*args, **kwargs):
+            command = str(args[0]) if args else ''
+            if 'vlessenc' in command:
+                return (json.dumps({
+                    'decryption': 'mlkem768x25519plus.native.600s.ServerPriv',
+                    'encryption': 'mlkem768x25519plus.native.0rtt.ClientPart',
+                }), '', 0)
+            return ('', '', 0)
+        manager.ssh.run_sudo_command = run_sudo
         manager.ssh.run_command = lambda *a, **k: (
             ('x86_64\n', '', 0) if a and 'uname' in str(a[0])
             else ('', '', 0))
         uploads = []
+        self.last_uploads = uploads
         manager.ssh.upload_file_sudo = lambda content, path, mode=None: uploads.append((content, path))
         manager.install_protocol(**kwargs)
         raw = next(content for content, path in uploads if path.endswith('/server.json'))
@@ -104,6 +114,22 @@ class XhttpInstallTests(unittest.TestCase):
         reality = stream['realitySettings']
         self.assertEqual(reality['dest'], 'own.example:443')
         self.assertEqual(reality['serverNames'], ['own.example'])
+        # New XHTTP installs carry the encryption layer from the first config.
+        self.assertEqual(server_json['inbounds'][0]['settings']['decryption'],
+                         'mlkem768x25519plus.native.600s.ServerPriv')
+        sidecar = next(json.loads(content) for content, path in self.last_uploads
+                       if path.endswith('/xray_vlessenc.key'))
+        self.assertEqual(sidecar['encryption'],
+                         'mlkem768x25519plus.native.0rtt.ClientPart')
+
+    def test_xhttp_install_can_opt_out_of_vless_encryption(self):
+        server_json = self._install(port=8443, site_name='own.example',
+                                    transport='xhttp', vless_encryption=False)
+        self.assertEqual(server_json['inbounds'][0]['settings']['decryption'], 'none')
+
+    def test_tcp_install_rejects_vless_encryption(self):
+        with self.assertRaisesRegex(ValueError, 'requires the XHTTP transport'):
+            self._install(port=443, transport='tcp', vless_encryption=True)
 
     def test_tcp_install_keeps_the_legacy_preset(self):
         server_json = self._install(port=443, site_name='yahoo.com')
@@ -111,6 +137,16 @@ class XhttpInstallTests(unittest.TestCase):
         self.assertEqual(stream['network'], 'tcp')
         self.assertNotIn('xhttpSettings', stream)
         self.assertEqual(stream['realitySettings']['dest'], 'yahoo.com:443')
+
+    def test_install_form_enables_encryption_and_posts_the_choice(self):
+        html = (Path(__file__).resolve().parents[1]
+                / 'templates' / 'server.html').read_text(encoding='utf-8')
+        self.assertIn('id="installXrayVlessEncryption" checked', html)
+        self.assertIn('params.xray_vless_encryption = params.xray_transport', html)
+        self.assertIn("transport === 'xhttp' ? 'block' : 'none'", html)
+        request = panel.InstallProtocolRequest(
+            protocol='xray', xray_transport='xhttp', xray_vless_encryption=True)
+        self.assertTrue(request.xray_vless_encryption)
 
     def test_unknown_transport_is_rejected_before_any_ssh_work(self):
         manager = XrayManager(Mock())
@@ -151,8 +187,45 @@ class XhttpLinkTests(unittest.TestCase):
         self.assertEqual(query['host'], 'own.example')
         # the installed mode reaches the client link verbatim
         self.assertEqual(query['mode'], 'stream-one')
-        self.assertEqual(json.loads(query['extra']), XHTTP_CONFIG['inbounds'][0]
+        expected_extra = json.loads(json.dumps(
+            XHTTP_CONFIG['inbounds'][0]['streamSettings']['xhttpSettings']['extra']))
+        expected_extra['headers'] = {'User-Agent': 'firefox'}
+        self.assertEqual(json.loads(query['extra']), expected_extra)
+        # Building a client link must not mutate the live server settings.
+        self.assertNotIn('headers', XHTTP_CONFIG['inbounds'][0]
                          ['streamSettings']['xhttpSettings']['extra'])
+
+    def test_browser_header_profile_follows_each_link_fingerprint(self):
+        for fingerprint in ('chrome', 'firefox', 'safari', 'edge'):
+            with self.subTest(fingerprint=fingerprint):
+                config = json.loads(json.dumps(XHTTP_CONFIG))
+                manager = make_link_manager(config)
+                link = manager.get_client_config(
+                    'xray', 'UUID-1', '203.0.113.9', 443,
+                    fingerprint=fingerprint)
+                query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(link).query))
+                extra = json.loads(query['extra'])
+                self.assertEqual(extra['headers']['User-Agent'], fingerprint)
+
+    def test_custom_user_agent_is_preserved(self):
+        config = json.loads(json.dumps(XHTTP_CONFIG))
+        extra = config['inbounds'][0]['streamSettings']['xhttpSettings']['extra']
+        extra['headers'] = {'User-Agent': 'MyClient/1.0', 'X-Custom': 'kept'}
+        manager = make_link_manager(config)
+        link = manager.get_client_config(
+            'xray', 'UUID-1', '203.0.113.9', 443, fingerprint='firefox')
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(link).query))
+        self.assertEqual(json.loads(query['extra'])['headers'], {
+            'User-Agent': 'MyClient/1.0', 'X-Custom': 'kept'})
+
+    def test_default_profile_is_added_when_extra_was_absent(self):
+        config = json.loads(json.dumps(XHTTP_CONFIG))
+        del config['inbounds'][0]['streamSettings']['xhttpSettings']['extra']
+        manager = make_link_manager(config)
+        link = manager.get_client_config('xray', 'UUID-1', '203.0.113.9', 443)
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(link).query))
+        self.assertEqual(json.loads(query['extra']),
+                         {'headers': {'User-Agent': 'firefox'}})
 
     def test_missing_xhttp_host_falls_back_to_the_sni(self):
         config = json.loads(json.dumps(XHTTP_CONFIG))

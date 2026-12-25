@@ -12,9 +12,12 @@
     const label = (cfg.i18n && cfg.i18n.badge) || 'Torrents';
     const errorLabel = (cfg.i18n && cfg.i18n.error) || 'Error';
 
+    // Invisible placeholder with the same box as a real badge button: the
+    // slot height is reserved from first paint and never shifts the card.
+    const PLACEHOLDER = '<button type="button" class="btn btn-danger btn-sm tp-alert__btn alert-slot-placeholder" disabled aria-hidden="true" tabindex="-1">&nbsp;</button>';
+
     function hide(el) {
-        el.classList.remove('is-visible');
-        el.innerHTML = '';
+        el.innerHTML = PLACEHOLDER;
     }
 
     function render(flags) {
@@ -37,7 +40,6 @@
             button.addEventListener('click', () => { window.location.href = url; });
             el.innerHTML = '';
             el.appendChild(button);
-            el.classList.add('is-visible');
         });
     }
 

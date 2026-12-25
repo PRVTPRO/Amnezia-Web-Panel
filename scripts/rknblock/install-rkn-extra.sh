@@ -300,8 +300,10 @@ phase_services() {
     fi
     echo "rknblock: services: boot restore enabled"
     systemctl enable --now rkn-extra-block-ensure.timer
-    systemctl enable rkn-extra-block-ensure.service
-    echo "rknblock: services: jump reconcile timer enabled"
+    systemctl disable rkn-extra-block-ensure.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/multi-user.target.wants/rkn-extra-block-ensure.service 2>/dev/null || true
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    echo "rknblock: services: jump reconcile timer enabled (ensure.service only via timer)"
     systemctl enable --now rkn-agent.timer
     echo "rknblock: services: rkn-agent.timer enabled"
 }

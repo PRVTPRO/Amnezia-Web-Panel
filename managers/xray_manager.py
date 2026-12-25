@@ -22,7 +22,7 @@ from managers.clients_table import save_clients_table
 
 logger = logging.getLogger(__name__)
 
-XRAY_CORE_VERSION = "v26.11.9"
+XRAY_CORE_VERSION = "v26.12.22"
 
 
 def _random_range(low_min, low_max, span_min, span_max):
@@ -108,15 +108,41 @@ def _xhttp_cdn_extra():
     }
 
 
+def _stream_transport(stream):
+    """Return the canonical transport name for current and legacy configs.
+
+    New Xray configs identify XHTTP with ``streamSettings.method``. Older
+    configs and share links use ``network``, with ``splithttp`` as the former
+    name. An explicit method takes precedence over a stale network value.
+    """
+    if not isinstance(stream, dict):
+        return 'tcp'
+    transport = stream.get('method') or stream.get('network') or 'tcp'
+    if not isinstance(transport, str):
+        return 'tcp'
+    transport = transport.lower()
+    return 'xhttp' if transport == 'splithttp' else transport
+
+
+def _xhttp_settings(stream, create=False):
+    """Read either spelling of the XHTTP settings without discarding one."""
+    settings = stream.get('xhttpSettings')
+    if not isinstance(settings, dict):
+        settings = stream.get('splithttpSettings')
+    if not isinstance(settings, dict):
+        settings = {}
+        if create:
+            stream['xhttpSettings'] = settings
+    return settings
+
+
 def _client_flow(inbound):
-    """Vision flow for the client entry: on raw TCP (legacy), or with
-    VLESS Encryption on XHTTP (Vision rides any transport when VLESS
-    Encryption is on)."""
+    """Vision flow for raw TCP, or any transport with VLESS Encryption."""
     if not inbound:
         return ""
     stream = inbound.get('streamSettings', {}) or {}
     settings = inbound.get('settings', {}) or {}
-    network = stream.get('network', 'tcp')
+    network = _stream_transport(stream)
     decryption = settings.get('decryption')
     encryption_on = isinstance(decryption, str) and decryption not in ('', 'none')
     if encryption_on or network == 'tcp':
@@ -148,17 +174,36 @@ def _serialized_table_write(method):
     return wrapper
 # uTLS client hello fingerprints a VLESS link may request. The Reality server
 # does not pin this value, so it is a per-link property, not a container
-# setting; chrome stays the historical default.
+# setting.
 XRAY_FINGERPRINTS = ('chrome', 'firefox', 'safari', 'ios', 'android', 'edge',
                      '360', 'qq', 'random', 'randomized')
-XRAY_DEFAULT_FINGERPRINT = 'chrome'
+XRAY_DEFAULT_FINGERPRINT = 'firefox'
 # Key pair minted by `xray vlessenc` for the VLESS Encryption layer:
 # server-side decryption string + client-side encryption string.
 VLESS_ENC_KEY_FILE = 'xray_vlessenc.key'
-# firefox over chrome: since October 2026 uTLS-chrome handshakes are
-# actively filtered by Russian censors, while firefox stays lenient
-# (field-tested; see the 2026 censorship-research synthesis).
-XRAY_DEFAULT_FINGERPRINT = 'firefox'
+
+# Xray recognizes these values as complete browser HTTP-header profiles, not
+# literal User-Agent strings. Keep the HTTP profile aligned with the uTLS
+# fingerprint; otherwise a Firefox ClientHello can carry Chrome headers.
+XHTTP_BROWSER_HEADER_PROFILES = frozenset({'chrome', 'firefox', 'safari', 'edge'})
+
+
+def _xhttp_client_extra(extra, fingerprint):
+    """Return per-link XHTTP settings with a matching browser HTTP profile.
+
+    The server-side object is never mutated. A custom User-Agent is left
+    alone, while absent or core profile names follow the selected fingerprint.
+    """
+    result = copy.deepcopy(extra) if isinstance(extra, dict) else {}
+    if fingerprint not in XHTTP_BROWSER_HEADER_PROFILES:
+        return result
+    headers = result.setdefault('headers', {})
+    if not isinstance(headers, dict):
+        return result
+    current = headers.get('User-Agent')
+    if not current or current in XHTTP_BROWSER_HEADER_PROFILES:
+        headers['User-Agent'] = fingerprint
+    return result
 
 # ---- safe configuration apply --------------------------------------------
 # server.json carries the Reality private key and the VLESS Encryption
@@ -468,6 +513,41 @@ class XrayManager:
                 % (machine or 'unknown', ', '.join(sorted(XRAY_ARCH_ZIPS))))
         return machine, arch
 
+    def _custom_container_networks(self):
+        """User-defined networks attached to the live container.
+
+        `docker run` always starts the replacement on the default bridge.
+        Additional attachments are not part of the image or the config volume,
+        so capture them before removing the old container. In particular,
+        self-steal Reality uses amnezia-selfsteal-net to resolve the NGINX
+        container name; losing it leaves the VPN connected but without data.
+        """
+        out, err, code = self.ssh.run_sudo_command(
+            f"docker inspect --format '{{{{json .NetworkSettings.Networks}}}}' "
+            f"{shlex.quote(self.container_name)}")
+        if code != 0:
+            raise RuntimeError(
+                f"Could not read the container networks: {_why(err, code)}")
+        try:
+            networks = json.loads((out or '').strip() or '{}')
+        except ValueError as exc:
+            raise RuntimeError('Could not parse the container networks') from exc
+        if not isinstance(networks, dict):
+            raise RuntimeError('Could not parse the container networks')
+        return sorted(name for name in networks
+                      if name not in ('bridge', 'host', 'none'))
+
+    def _restore_container_networks(self, networks):
+        """Reattach networks captured before a container recreation."""
+        for network in networks:
+            _, err, code = self.ssh.run_sudo_command(
+                f"docker network connect {shlex.quote(network)} "
+                f"{shlex.quote(self.container_name)}")
+            if code != 0:
+                raise RuntimeError(
+                    f"Could not reconnect Docker network {network}: "
+                    f"{_why(err, code)}")
+
     def _wait_for_core(self, target_version=None, timeout_sec=30):
         """One bounded remote poll for a freshly started core.
 
@@ -533,7 +613,9 @@ class XrayManager:
         """Rebuild the image with ``target_release`` and recreate the container.
 
         The config, keys and clientsTable live in the config_dir volume and
-        survive the recreation untouched. The previous image is kept under a
+        survive the recreation untouched. User-defined Docker networks are
+        captured before the swap and reattached to either the new container or
+        the rollback container. The previous image is kept under a
         ``:previous`` tag until the new container is seen running the target
         version; a failed start rolls the container back to it.
 
@@ -557,6 +639,7 @@ class XrayManager:
 
         machine, arch = self._release_arch()
         report('arch', f"node architecture: {machine} (asset: {arch})")
+        networks = self._custom_container_networks()
 
         # Keep the running image until the new one is proven working.
         self.ssh.run_sudo_command(
@@ -601,6 +684,7 @@ class XrayManager:
             _, err, code = self.ssh.run_sudo_command(run_cmd)
             if code != 0:
                 raise RuntimeError(f"Failed to run the new container: {err}")
+            self._restore_container_networks(networks)
 
             report('check', 'waiting for the core to start')
             ready, version_now, verdict = self._wait_for_core(
@@ -613,6 +697,7 @@ class XrayManager:
                 _, err, code = self.ssh.run_sudo_command(run_cmd)
                 if code != 0:
                     raise RuntimeError(f"rollback failed: {err}")
+                self._restore_container_networks(networks)
                 return {
                     'status': 'error',
                     'message': (f"Xray-core {target_release} did not start; "
@@ -750,18 +835,18 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             self._invalidate_snapshot()
 
     def install_protocol(self, port=443, site_name='yahoo.com', transport='tcp',
-                         ingress_ip=None):
+                         ingress_ip=None, vless_encryption=None):
         # Контейнер создаётся/пересоздаётся в любом месте ниже, в том числе
         # на failed-путях после stop/rm: снимок обязан перечитаться в finally,
         # иначе следующий статус видит старое состояние.
         try:
             return self._install_protocol_impl(
-                port, site_name, transport, ingress_ip)
+                port, site_name, transport, ingress_ip, vless_encryption)
         finally:
             self._invalidate_snapshot()
 
     def _install_protocol_impl(self, port=443, site_name='yahoo.com', transport='tcp',
-                         ingress_ip=None):
+                         ingress_ip=None, vless_encryption=None):
         """Full installation of Xray.
 
         transport: 'tcp' keeps TCP+Reality+Vision, 'xhttp' selects direct
@@ -769,6 +854,10 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         """
         if transport not in ('tcp', 'xhttp', 'xhttp-cdn'):
             raise ValueError(f"Unsupported Xray transport: {transport}")
+        if vless_encryption is None:
+            vless_encryption = transport == 'xhttp'
+        if vless_encryption and transport not in ('xhttp', 'xhttp-cdn'):
+            raise ValueError("VLESS Encryption requires the XHTTP transport")
         from managers.port_validation import validate_port
         port = validate_port(port)
         if transport == 'xhttp-cdn':
@@ -825,14 +914,16 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         out_sid, _, _ = self.ssh.run_sudo_command(short_id_cmd)
         short_id = out_sid.strip()
 
-        vless_pair = None
-        if transport == 'xhttp-cdn':
-            out, err, code = self.ssh.run_sudo_command(
-                f'docker run --rm --entrypoint="" {self.image_name} '
-                '/usr/bin/xray vlessenc')
-            if code != 0:
-                raise RuntimeError(f'Failed to generate VLESS Encryption keys: {err or out}')
-            vless_pair = self._parse_vlessenc_output(out)
+        vlessenc_pair = None
+        if vless_encryption or transport == 'xhttp-cdn':
+            # The container is not running yet: mint the pair in the image so
+            # the very first server.json and every later link share it.
+            out_enc, err_enc, code_enc = self.ssh.run_sudo_command(
+                f"docker run --rm --entrypoint=\"\" {self.image_name} "
+                "/usr/bin/xray vlessenc")
+            if code_enc != 0 or not (out_enc or '').strip():
+                raise RuntimeError(f'vlessenc failed: {err_enc or out_enc}')
+            vlessenc_pair = self._parse_vlessenc_output(out_enc)
 
         # Generate initial server.json with Stats and API enabled
         reality_settings = {
@@ -900,7 +991,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
                     "tag": "proxy",
                     "settings": {
                         "clients": [],
-                        "decryption": vless_pair[0] if vless_pair else "none"
+                        "decryption": vlessenc_pair[0] if vlessenc_pair else "none"
                     },
                     "streamSettings": stream_settings,
                     # routeOnly: the sniffed domain feeds routing rules only,
@@ -950,6 +1041,11 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
                                   mode=CONFIG_MODE)
         self.ssh.upload_file_sudo(pub_key + '\n', f"{config_dir}/xray_public.key", mode=CONFIG_MODE)
         self.ssh.upload_file_sudo(short_id + '\n', f"{config_dir}/xray_short_id.key", mode=CONFIG_MODE)
+        if vlessenc_pair:
+            self.ssh.upload_file_sudo(json.dumps({
+                'decryption': vlessenc_pair[0],
+                'encryption': vlessenc_pair[1],
+            }, indent=2), f"{config_dir}/{VLESS_ENC_KEY_FILE}", mode=CONFIG_MODE)
         # xray_uuid.key marks the install-time "default" client whose ID gets skipped on
         # auto-import. Panel installs do not reserve such a client, so we leave it empty.
         self.ssh.upload_file_sudo('\n', f"{config_dir}/xray_uuid.key", mode=CONFIG_MODE)
@@ -1789,7 +1885,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         # transport the panel did not install (hand-edited config) still
         # produces a usable link. The flow comes from the runtime client
         # entry: with the VLESS Encryption layer Vision rides XHTTP too.
-        network = stream.get('network', 'tcp')
+        network = _stream_transport(stream)
         # The instance-level fingerprint chosen in the panel beats the default;
         # an unknown value (hand-edited data.json) falls back instead of
         # reaching the link.
@@ -1811,15 +1907,17 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             ]
 
         if network == 'xhttp':
-            settings = stream.get('xhttpSettings', {}) or {}
+            settings = _xhttp_settings(stream)
             params.insert(0, "type=xhttp")
             params.append("path=" + urllib.parse.quote(settings.get('path', '/') or '/', safe=''))
             params.append("host=" + urllib.parse.quote(settings.get('host') or sni, safe=''))
             if settings.get('mode'):
                 params.append("mode=" + urllib.parse.quote(str(settings['mode']), safe=''))
-            extra = settings.get('extra')
+            extra = _xhttp_client_extra(settings.get('extra'), fp)
             if extra:
                 # Share links carry extra as compact, percent-encoded JSON.
+                # Browser headers follow this link's fingerprint, without
+                # changing the shared server-side settings object.
                 params.append("extra=" + urllib.parse.quote(
                     json.dumps(extra, separators=(',', ':')), safe=''))
         else:
@@ -1884,7 +1982,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         reality = stream.get('realitySettings', {}) or {}
         names = reality.get('serverNames') or []
         return {
-            'network': stream.get('network', 'tcp'),
+            'network': _stream_transport(stream),
             'dest': reality.get('dest'),
             'sni': names[0] if names else None,
         }
@@ -1902,7 +2000,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         decryption = inbound.get('settings', {}).get('decryption')
         enabled = isinstance(decryption, str) and decryption not in ('', 'none')
         return {'enabled': enabled,
-                'transport': stream.get('network', 'tcp'),
+                'transport': _stream_transport(stream),
                 'decryption': decryption if isinstance(decryption, str) else ''}
 
     @staticmethod
@@ -1921,8 +2019,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         raise RuntimeError('could not parse the vlessenc output')
 
     def _generate_vlessenc_pair(self):
-        """Run `xray vlessenc` and return (decryption, encryption) - the
-        matched server/client strings it prints."""
+        """Run `xray vlessenc` and return (decryption, encryption)."""
         out, err, code = self.ssh.run_sudo_command(
             f"docker exec {self.container_name} /usr/bin/xray vlessenc")
         if code != 0 or not (out or '').strip():
@@ -1949,7 +2046,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         if not inbound:
             raise RuntimeError('Xray VLESS inbound not found')
         stream = inbound.get('streamSettings', {}) or {}
-        if stream.get('network') != 'xhttp':
+        if _stream_transport(stream) != 'xhttp':
             raise RuntimeError(
                 'VLESS Encryption requires the XHTTP transport')
         settings = inbound.setdefault('settings', {})
@@ -1991,11 +2088,12 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             raise RuntimeError("Reality is not configured on this instance.")
         reality['dest'] = dest
         reality['serverNames'] = [domain]
-        # XHTTP carries the mask in the Host header as well.
-        if stream.get('network') == 'xhttp':
-            stream.setdefault('xhttpSettings', {})['host'] = domain
+        # XHTTP carries the mask in the Host header as well. Preserve a
+        # hand-written legacy splithttpSettings block instead of shadowing it.
+        if _stream_transport(stream) == 'xhttp':
+            _xhttp_settings(stream, create=True)['host'] = domain
         self._write_server_json(config, restart=True)
-        return {'dest': dest, 'sni': domain, 'network': stream.get('network', 'tcp')}
+        return {'dest': dest, 'sni': domain, 'network': _stream_transport(stream)}
 
     def _persist_clients_change(self, config, added=(), removed=()):
         """Write the config after a hot client change made through the

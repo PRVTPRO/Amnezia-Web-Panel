@@ -1165,6 +1165,9 @@
         'failed': _('copy_instance_failed'),
         'cancelled': _('copy_instance_cancelled'),
         'connections': _('copy_instance_connections'),
+        'exit_linked': _('copy_instance_exit_linked'),
+        'exit_failed': _('copy_instance_exit_failed'),
+        'warning': _('copy_instance_warning'),
         'error': _('error')
     } | tojson }};
     let copySource = null;
@@ -1277,7 +1280,10 @@
             const data = await apiCall(`/api/servers/${SERVER_ID}/copy/` +
                 encodeURIComponent(op.opId) + '?offset=' + op.offset);
             op.offset = data.next_offset;
-            const percent = Math.max(0, Math.min(100, data.percent || 0));
+            // While running, never show 100%: the Cancel button is still
+            // meaningful then. 100% is only for a terminal state.
+            const running = data.state === 'running';
+            const percent = Math.max(0, Math.min(running ? 99 : 100, data.percent || 0));
             const fill = document.getElementById('copyInstanceFill');
             const label = document.getElementById('copyInstancePercent');
             const track = document.getElementById('copyInstanceTrack');
@@ -1290,7 +1296,7 @@
                 if (log) log.textContent += '[' + line.ts + '] ' + line.text + '\n';
             });
             if (log) log.scrollTop = log.scrollHeight;
-            if (data.state === 'running') {
+            if (running) {
                 if (stepEl) stepEl.textContent = copyFmt(COPY_LABELS.step,
                     {step: data.step || 0, total: data.total || 8});
                 op.timer = setTimeout(pollCopyInstance, 1000);
@@ -1308,6 +1314,36 @@
                 if (data.result && data.result.connections !== undefined && stepEl) {
                     stepEl.textContent += ' · ' +
                         copyFmt(COPY_LABELS.connections, {n: data.result.connections});
+                }
+                if (data.result && data.result.exit_link && stepEl) {
+                    const exitLink = data.result.exit_link;
+                    if (exitLink.status === 'linked') {
+                        stepEl.textContent += ' · ' + copyFmt(COPY_LABELS.exit_linked,
+                            {name: exitLink.exit_name || exitLink.exit_uid || ''});
+                    } else if (exitLink.status === 'failed') {
+                        stepEl.textContent += ' · ' + copyFmt(COPY_LABELS.exit_failed,
+                            {error: exitLink.error || ''});
+                    }
+                }
+                if (data.result && stepEl) {
+                    const notes = [];
+                    if (data.result.public_port_warning) {
+                        notes.push(data.result.public_port_warning);
+                    }
+                    if (data.result.exit_link && Array.isArray(data.result.exit_link.warnings)) {
+                        data.result.exit_link.warnings.forEach(function (item) {
+                            notes.push(_(String(item)));
+                        });
+                    }
+                    if (data.result.smart_route) {
+                        const smart = data.result.smart_route;
+                        if (smart.warning) notes.push(String(smart.warning));
+                        if (smart.error) notes.push(String(smart.error));
+                    }
+                    if (notes.length) {
+                        stepEl.textContent += ' · ' + copyFmt(COPY_LABELS.warning,
+                            {text: notes.join('; ')});
+                    }
                 }
             } else if (data.state === 'cancelled') {
                 copyFinished = 'cancelled';
@@ -1979,7 +2015,8 @@
                 }, 900);
             }
             op.creepRunning = true;
-            op.display = Math.max(op.display || 0, op.percent);
+            // 100% only at a terminal state: Cancel is still alive here.
+            op.display = Math.min(99, Math.max(op.display || 0, op.percent));
         } else {
             op.creepRunning = false;
             if (op.creep) { clearInterval(op.creep); op.creep = null; }
@@ -2206,7 +2243,7 @@
                 }, 900);
             }
             installOp.creepRunning = true;
-            installOp.display = Math.max(installOp.display || 0, installOp.percent);
+            installOp.display = Math.min(99, Math.max(installOp.display || 0, installOp.percent));
         } else {
             installOp.creepRunning = false;
             if (installOp.creep) { clearInterval(installOp.creep); installOp.creep = null; }
@@ -3619,6 +3656,13 @@
                     </select>
                     <div class="form-hint">{{ _('xray_transport_hint') }}</div>
                     <div class="form-hint" id="xrayCdnHint" style="display:none;">{{ _('xray_cdn_hint') }}</div>
+                </div>
+                <div class="form-group" id="installXrayVlessEncryptionField">
+                    <label style="display:flex; align-items:center; gap:var(--space-sm); cursor:pointer;">
+                        <input type="checkbox" id="installXrayVlessEncryption" checked>
+                        <span><strong>{{ _('xray_vless_enc_install') }}</strong></span>
+                    </label>
+                    <div class="form-hint">{{ _('xray_vless_enc_install_hint') }}</div>
                 </div>
                 <div class="form-group">
                     <label class="form-label">{{ _('xray_domain') }}</label>
@@ -5134,6 +5178,19 @@
         return parts.length > 1 ? (parseInt(parts[1], 10) || 1) : 1;
     }
 
+    // Mirrors the backend next_protocol_key(): the smallest unused instance
+    // index among the protocol records known at render time.
+    function nextInstanceIndex(base) {
+        const used = new Set();
+        const known = (typeof SERVER_PROTOCOL_KEYS !== 'undefined' && Array.isArray(SERVER_PROTOCOL_KEYS)) ? SERVER_PROTOCOL_KEYS : [];
+        known.forEach(proto => {
+            if (protoBase(proto) === protoBase(base)) used.add(protoInstance(proto));
+        });
+        let idx = 1;
+        while (used.has(idx)) idx += 1;
+        return idx;
+    }
+
     function protoDomKey(proto) {
         return String(proto || '').replace(/_/g, '-');
     }
@@ -6405,8 +6462,8 @@
         return `<span class="badge badge-${tone}">${HEADER_BADGE_ICONS[icon] || ''} ${text}</span>`;
     }
 
-    async function checkServer(forcePlugins, boot) {
-        setInstalledAppsLoading(true);
+    async function checkServer(forcePlugins, boot, silent) {
+        if (!silent) setInstalledAppsLoading(true);
         // Every other probe is started by the queue after this request
         // answers: loadRknBlock/loadWarpStatus/loadAwgPluginStatus/
         // loadSmartRouteStatus used to start here, in parallel with /check,
@@ -6472,7 +6529,7 @@
                     ProbeQueue.background('connections', 10, () => loadConnections(), 25000);
                 }
             }
-            updateStatusCounts(data.protocols || {});
+            updateStatusCounts(data.protocols || {}, silent);
             if (!boot) {
                 // Базовая версия обновляла хостовые карточки при КАЖДОМ
                 // checkServer(). Стартовая проверка (boot) получает те же три
@@ -6491,35 +6548,39 @@
                 // проверка не состоялась бы (приоритет 95 — после карточек).
                 ProbeQueue.background('plugin', 95, () => loadAwgPluginStatus(true), 30000, true);
             }
-            if (data.cached) {
+            if (data.cached && !silent) {
                 // The grid is already painted from the panel snapshot: run the
                 // fresh check in the background. Its answer has no `cached`
                 // flag, so there is no second round.
                 // Принудительная проба плагинов уже поставлена ручной
                 // проверкой: свежий /check не должен ставить её второй раз.
-                ProbeQueue.background('check-fresh', 96, () => checkServer(false), 120000)
+                ProbeQueue.background('check-fresh', 96, () => checkServer(false, false, true), 120000)
                     .catch(error => console.warn('Fresh server check failed:', error));
-            } else {
+            } else if (!silent) {
                 showToast(_('server_check_complete'), 'success');
             }
         } catch (err) {
-            showToast(_('error') + ': ' + err.message, 'error');
-            const statusDiv = document.getElementById('serverStatus');
-            const badges = document.getElementById('statusBadges');
-            statusDiv.classList.remove('hidden');
-            badges.innerHTML = `<span class="badge badge-danger">${HEADER_BADGE_ICONS.error} ${_('server_connection_error')}</span>`;
+            if (silent) {
+                console.warn('Background server check failed:', err);
+            } else {
+                showToast(_('error') + ': ' + err.message, 'error');
+                const statusDiv = document.getElementById('serverStatus');
+                const badges = document.getElementById('statusBadges');
+                statusDiv.classList.remove('hidden');
+                badges.innerHTML = `<span class="badge badge-danger">${HEADER_BADGE_ICONS.error} ${_('server_connection_error')}</span>`;
+            }
         } finally {
             // Do not await the probe here: on the error path /check may have
             // thrown before the settle above, and a slow probe must not keep
             // the spinner and the retry button blocked.
-            setInstalledAppsLoading(false);
+            if (!silent) setInstalledAppsLoading(false);
             applyInstalledAppsVisibility();
         }
     }
 
-    function updateStatusCounts(protocols) {
+    function updateStatusCounts(protocols, silent) {
         currentProtocolStatus = protocols || {};
-        setInstalledAppsLoading(false);
+        if (!silent) setInstalledAppsLoading(false);
         installedProtocols = {};
         MARKETPLACE_APPS.forEach(app => {
             installedProtocols[app.proto] = isAppInstalled(currentProtocolStatus[app.proto]);
@@ -7555,6 +7616,17 @@
     // активный список. Либо клиенты выбранного инстанса, либо учётки прокси —
     // раньше оба висели одновременно, и прокси вёл себя не как обычный инстанс.
     let entityListKind = 'none';
+    // Протокол, чьи строки сейчас в #entityListInner (null — список пуст или
+    // очищен). Отдельный от connMonitorRenderedProto: тот описывает только
+    // блок статуса монитора и при обычном статусе всегда null.
+    let connRenderedProto = null;
+    // Протокол (или 'proxy'), к началу списка которого надо встать после
+    // завершения загрузки по клику пользователя. Без повторного пина браузер
+    // ужимает мгновенный скролл к концу короткого (очищенного) документа, и
+    // после загрузки список остаётся ниже края экрана на высоту спиннера.
+    let connScrollPinProto = null;
+    let connPinObserver = null;
+    let connPinTimer = null;
 
     // Шапка одна: меняются только заголовок, иконка, кнопка действия и
     // видимость селектора протокола (он нужен только клиентам инстанса).
@@ -7588,15 +7660,86 @@
         }
     }
 
-    function scrollToEntityList() {
+    function pinConnectionsListToTop() {
         const section = document.getElementById('entityListSection');
-        if (section) section.scrollIntoView({ behavior: 'smooth' });
+        if (!section) return;
+        // У верхнего края экрана должна встать шапка секции, а список идти
+        // сразу под ней: мгновенный скролл к началу секции (не к первой
+        // строке — шапка остаётся видимой). Без плавной анимации, которая на
+        // видимой вкладке едет ~секунду мимо целей. На узких окнах липкая
+        // шапка перекрывает верх — учитываем её.
+        const header = document.querySelector('.app-header');
+        const headerHeight = header && getComputedStyle(header).position === 'sticky'
+            ? header.getBoundingClientRect().height : 0;
+        const top = section.getBoundingClientRect().top + window.scrollY - headerHeight;
+        window.scrollTo({ top: Math.max(0, top), behavior: 'instant' });
+    }
+
+    function stopPinLock() {
+        connScrollPinProto = null;
+        if (connPinObserver) {
+            connPinObserver.disconnect();
+            connPinObserver = null;
+        }
+        if (connPinTimer) {
+            clearTimeout(connPinTimer);
+            connPinTimer = null;
+        }
+        // Deferred background probes may proceed again.
+        try { const queue = ProbeQueue; queue.pump(); } catch (e) { /* queue not ready yet */ }
+    }
+
+    function startPinLock() {
+        if (connPinTimer) clearTimeout(connPinTimer);
+        // Safety release: a wedged load must not freeze background probes.
+        connPinTimer = setTimeout(stopPinLock, 30000);
+        if (connPinObserver || typeof ResizeObserver === 'undefined') return;
+        connPinObserver = new ResizeObserver(() => {
+            if (connScrollPinProto !== null) pinConnectionsListToTop();
+        });
+        ['.srv-header', '#protocols-grid'].forEach(sel => {
+            const el = document.querySelector(sel);
+            if (el) connPinObserver.observe(el);
+        });
+    }
+
+    // User taking over the scroll ends the pin (and the probe hold) at once.
+    if (window.addEventListener) {
+        ['wheel', 'touchstart', 'keydown'].forEach(eventName => {
+            window.addEventListener(eventName, () => {
+                if (connScrollPinProto !== null) stopPinLock();
+            }, { passive: true });
+        });
+    }
+
+    function scrollToEntityList() {
+        const select = document.getElementById('connProtoSelect');
+        connScrollPinProto = entityListKind === 'proxy' ? 'proxy' : (select ? select.value : null);
+        startPinLock();
+        pinConnectionsListToTop();
     }
 
     function setActiveList(kind) {
         const next = (kind === 'vpn' || kind === 'proxy') ? kind : 'none';
         const section = document.getElementById('entityListSection');
+        const prevKind = entityListKind;
         entityListKind = next;
+        if (prevKind !== next) {
+            // Общий контейнер один на оба вида: при смене вида или скрытии
+            // секции прежние строки не должны оставаться кликабельными под
+            // новым заголовком, пока грузится новый список.
+            const listEl = document.getElementById('entityListInner');
+            if (listEl) listEl.innerHTML = '';
+            const emptyEl = document.getElementById('entityListEmpty');
+            if (emptyEl) emptyEl.classList.add('hidden');
+            window.connectionsStore = {};
+            connRenderedProto = null;
+            stopPinLock();
+            if (next === 'proxy') {
+                const loadingEl = document.getElementById('entityListLoading');
+                if (loadingEl) loadingEl.classList.remove('hidden');
+            }
+        }
         if (section) section.classList.toggle('hidden', next === 'none');
         if (next !== 'vpn') clearConnMonitorStatus();
         if (next === 'none') return;
@@ -7773,17 +7916,38 @@
     }
 
     function updateXrayTransportOptions() {
-        const cdn = document.getElementById('installXrayTransport').value === 'xhttp-cdn';
-        document.getElementById('xrayCdnHint').style.display = cdn ? 'block' : 'none';
-        document.getElementById('installXrayDomain').required = cdn;
-        document.getElementById('installXrayDomain').placeholder = cdn ? 'cdn.example.com' : 'yahoo.com';
+        const transport = document.getElementById('installXrayTransport').value;
+        const cdn = transport === 'xhttp-cdn';
+        const cdnHint = document.getElementById('xrayCdnHint');
+        const encryptionField = document.getElementById('installXrayVlessEncryptionField');
+        const domain = document.getElementById('installXrayDomain');
+        if (cdnHint) cdnHint.style.display = cdn ? 'block' : 'none';
+        if (encryptionField) encryptionField.style.display = transport === 'xhttp' ? 'block' : 'none';
+        if (domain) {
+            domain.required = cdn;
+            domain.placeholder = cdn ? 'cdn.example.com' : 'yahoo.com';
+        }
+    }
+
+    function updateXrayInstallOptions() {
+        updateXrayTransportOptions();
     }
 
     function openInstallModal(proto, installAnother = false) {
         const base = protoBase(proto);
         currentInstallProto = installAnother ? base : proto;
         currentInstallAnother = !!installAnother;
-        const name = getProtoTitle(proto) + (currentInstallAnother ? ` #${_('new_instance')}` : '');
+        // A not-yet-created instance has no number and no custom name yet.
+        // Preview the exact title the backend will assign: the default base
+        // label plus the next free instance index. Appending the words for
+        // "new instance" put them where the number belongs, and
+        // getProtoTitle() leaked another instance's custom name into it.
+        let name = getProtoTitle(proto);
+        if (currentInstallAnother) {
+            const baseTitle = DEFAULT_PROTOCOL_LABELS[base] || base;
+            const nextIdx = nextInstanceIndex(base);
+            name = nextIdx > 1 ? `${baseTitle} #${nextIdx}` : baseTitle;
+        }
         document.getElementById('installModalTitle').textContent = `${_('install')} ${name}`;
 
         const portInput = document.getElementById('installPort');
@@ -7817,6 +7981,7 @@
             portHint.textContent = currentInstallAnother ? _('port_next_instance_hint') : _('port_xray_hint');
             xrayOpts.style.display = 'block';
             document.getElementById('installXrayTransport').value = 'xhttp';
+            document.getElementById('installXrayVlessEncryption').checked = true;
             document.getElementById('installXrayDomain').value = '';
             updateXrayTransportOptions();
         } else if (base === 'telemt') {
@@ -7921,7 +8086,7 @@
         const step = document.getElementById('installStep');
         const stage = document.getElementById('installStage');
         const log = document.getElementById('installLog');
-        const pct = Math.max(0, Math.min(100, data.percent || 0));
+        const pct = Math.max(0, Math.min(data.state === 'running' ? 99 : 100, data.percent || 0));
         if (fill) fill.style.width = pct + '%';
         if (percent) percent.textContent = pct + '%';
         if (track) track.setAttribute('aria-valuenow', String(pct));
@@ -8019,6 +8184,8 @@
             } else if (protoBase(currentInstallProto) === 'xray') {
                 params.xray_transport = document.getElementById('installXrayTransport').value;
                 params.xray_domain = document.getElementById('installXrayDomain').value.trim();
+                params.xray_vless_encryption = params.xray_transport === 'xhttp' &&
+                    document.getElementById('installXrayVlessEncryption').checked;
             } else if (protoBase(currentInstallProto) === 'exit') {
                 params.exit_subnet = document.getElementById('installExitSubnet').value.trim();
                 params.exit_obfuscation = document.getElementById('installExitObfuscation').checked;
@@ -8916,8 +9083,22 @@
         if (!status && smartRoutePending) {
             // First probe still in flight: keep the card in place with a
             // skeleton badge so nothing jumps when the answer arrives.
+            // The info block stays visible with placeholder rows mirroring
+            // the installed layout, so the card (and its grid row) keeps
+            // roughly its final height instead of growing on the answer.
             badgeEl.innerHTML = '<span class="badge is-skeleton" aria-hidden="true">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span>';
-            if (info) info.classList.add('hidden');
+            if (info) {
+                info.classList.remove('hidden');
+                const grid = document.getElementById('smartroute-info-grid');
+                if (grid && !grid.innerHTML) {
+                    grid.innerHTML = [
+                        `${_('smartroute_prefixes_v4')}: —`,
+                        `${_('smartroute_prefixes_v6')}: —`,
+                        `${_('smartroute_card_active_instances')}: —`,
+                        `${_('smartroute_updated')}: —`,
+                    ].map(r => `<div>${r}</div>`).join('');
+                }
+            }
             return;
         }
         if (!installed) {
@@ -9515,12 +9696,20 @@
         listEl.innerHTML = '';
         if (!accounts.length) {
             if (emptyEl) emptyEl.classList.remove('hidden');
+            if (connScrollPinProto === 'proxy') {
+                pinConnectionsListToTop();
+                stopPinLock();
+            }
             return;
         }
         if (emptyEl) emptyEl.classList.add('hidden');
         listEl.innerHTML = accounts.map(proxyAccountRow).join('');
         applyConnectionSort();
         applyEntitySearch();
+        if (connScrollPinProto === 'proxy') {
+            pinConnectionsListToTop();
+            stopPinLock();
+        }
     }
 
     // Поиск по общему списку: имя (data-sort-name) и логин/IP (data-sort-ip).
@@ -9820,7 +10009,7 @@
             + ' data-sort-ip="' + escapeHtml(login) + '"'
             + ' data-sort-quota="' + quotaMb + '"'
             + ' data-sort-maxspeed="' + maxRate + '"'
-            + ' data-sort-rx="0" data-sort-tx="0" data-sort-handshake="0"'
+            + ' data-sort-rx="0" data-sort-tx="0" data-sort-handshake=""'
             + ' data-sort-expiry="0">'
             + '<div class="client-info">'
             + '<div class="' + avatarClass + '"'
@@ -10588,12 +10777,19 @@
 
     async function loadConnections(isPoll, force) {
         const proto = document.getElementById('connProtoSelect').value;
+        const loading = document.getElementById('entityListLoading');
+        const emptyEl = document.getElementById('entityListEmpty');
+        const listEl = document.getElementById('entityListInner');
         if (!proto || entityListKind !== 'vpn'
                 || (connMonitorRenderedProto && connMonitorRenderedProto !== proto)) {
             clearConnMonitorStatus();
         }
         if (!proto) {
-            document.getElementById('entityListLoading').classList.add('hidden');
+            if (loading) loading.classList.add('hidden');
+            if (listEl) listEl.innerHTML = '';
+            if (emptyEl) emptyEl.classList.add('hidden');
+            window.connectionsStore = {};
+            connRenderedProto = null;
             return;
         }
         // Snapshot the mutation counter before the request: a mutation accepted
@@ -10614,13 +10810,23 @@
         if (entityListKind !== 'vpn') return;
         updateConnectionSortOptions(proto);
         markActiveProtocolCard();
-        const loading = document.getElementById('entityListLoading');
-        const emptyEl = document.getElementById('entityListEmpty');
-        const listEl = document.getElementById('entityListInner');
 
-        if (!proto) {
-            loading.classList.add('hidden');
-            return;
+        // Переключение инстанса: прежние строки убираем синхронно, до ответа
+        // сервера, иначе 1-2 секунды под новым заголовком видны и кликабельны
+        // пиры предыдущего инстанса. Поллинг того же инстанса не трогаем.
+        // Ручное переключение при открытом редакторе имени его уничтожает —
+        // это следствие смены списка, не поллинга (тот защищён guard ниже).
+        const switching = connRenderedProto !== proto;
+        if (!isPoll && switching) {
+            // Пока список пуст, документ короток и браузер ужимает скролл к
+            // его концу: шапку секции к верху экрана не дотянуть. Держим
+            // высоту контейнера на время загрузки, снимаем после рендера.
+            listEl.style.minHeight = window.innerHeight + 'px';
+            listEl.innerHTML = '';
+            emptyEl.classList.add('hidden');
+            window.connectionsStore = {};
+            connRenderedProto = null;
+            if (loading) loading.classList.remove('hidden');
         }
 
         // Skip poll re-renders while the rename editor is open — a full innerHTML
@@ -10644,7 +10850,13 @@
             return;
         }
         window.connLoading = true;
-        if (!isPoll) loading.classList.remove('hidden'); // silent refresh on polls
+        // Спиннер — только когда показывать нечего: первая загрузка или
+        // переключение (список уже очищен). Перезагрузка уже отрисованного
+        // того же инстанса (например, отложенная очередь стартовой проверки
+        // после ручного клика) идёт тихо, без повторного спиннера поверх строк.
+        if (!isPoll && (switching || !listEl.querySelector('.client-item'))) {
+            loading.classList.remove('hidden');
+        }
         emptyEl.classList.add('hidden');
         try {
             const data = await apiCall(`/api/servers/${SERVER_ID}/connections?protocol=${proto}`);
@@ -10661,7 +10873,10 @@
             // Status block is rendered before the empty-clients early return:
             // a degraded monitor is visible even when no peers are listed.
             renderConnMonitorStatus(data.conn_monitor, proto);
+            connRenderedProto = proto;
             if (!data.clients || data.clients.length === 0) {
+                window.connectionsStore = {};
+                listEl.style.minHeight = '';
                 listEl.innerHTML = '';
                 emptyEl.classList.remove('hidden');
                 if (window.TorrentPlugin
@@ -10675,6 +10890,7 @@
                 return;
             }
             window.connectionsStore = {};
+            listEl.style.minHeight = '';
             listEl.innerHTML = '';
             data.clients.forEach((client, idx) => {
                 const userData = client.userData || {};
@@ -10725,7 +10941,9 @@
                 const maxSpeed = parseFloat(userData.maxSpeed || 0) || 0;
                 const createdTimestamp = Date.parse(created) || 0;
                 const handshakeAge = parseHandshakeAgo(handshake);
-                const handshakeTimestamp = handshakeAge === null ? 0 : handshakeAge;
+                // Empty means "never handshaked" — a separate zone that
+                // sorts last; a real "Now" handshake is the valid age 0.
+                const handshakeSort = handshakeAge === null ? '' : String(handshakeAge);
                 const rxBytes = Number(userData.dataReceivedBytes) || 0;
                 const txBytes = Number(userData.dataSentBytes) || 0;
                 const totalBytes = proto === 'telemt'
@@ -10770,7 +10988,7 @@
                 const canShowConfig = proto === 'xray' || true; // always show 📄 button
 
                 listEl.innerHTML += `
-                    <div class="client-item" style="${disabledStyle}" data-state="${enabled ? 'enabled' : 'disabled'}" data-maxspeed="${maxSpeed}" data-sort-name="${escapeHtml(name)}" data-sort-created="${createdTimestamp}" data-sort-handshake="${handshakeTimestamp}" data-sort-rx="${rxBytes}" data-sort-tx="${txBytes}" data-sort-maxspeed="${maxSpeed}" data-sort-total="${totalBytes}" data-sort-ip="${escapeHtml(peerIp)}" data-sort-quota="${quotaBytes}" data-sort-expiry="${expiryTimestamp}" data-assigned-user="${client.assigned_user_id || ''}" data-server-id="${SERVER_ID}" data-protocol="${escapeHtml(proto)}" data-client-id="${escapeHtml(client.clientId).replace(/"/g, '&quot;')}" data-peer-name="${escapeHtml(name).replace(/"/g, '&quot;')}">
+                    <div class="client-item" style="${disabledStyle}" data-state="${enabled ? 'enabled' : 'disabled'}" data-maxspeed="${maxSpeed}" data-sort-name="${escapeHtml(name)}" data-sort-created="${createdTimestamp}" data-sort-handshake="${handshakeSort}" data-sort-rx="${rxBytes}" data-sort-tx="${txBytes}" data-sort-maxspeed="${maxSpeed}" data-sort-total="${totalBytes}" data-sort-ip="${escapeHtml(peerIp)}" data-sort-quota="${quotaBytes}" data-sort-expiry="${expiryTimestamp}" data-assigned-user="${client.assigned_user_id || ''}" data-server-id="${SERVER_ID}" data-protocol="${escapeHtml(proto)}" data-client-id="${escapeHtml(client.clientId).replace(/"/g, '&quot;')}" data-peer-name="${escapeHtml(name).replace(/"/g, '&quot;')}">
                         <div class="client-info">
                             <div class="client-avatar${client._online ? ' avatar-online' : ''}">${initial}</div>
                             <div>
@@ -10800,22 +11018,36 @@
                 }
             }
         } catch (err) {
-            loading.classList.add('hidden');
-            clearConnMonitorStatus();
-            showToast(_('connections_load_error') + ': ' + err.message, 'error');
+            if (loading) loading.classList.add('hidden');
+            // Запоздавший ответ брошенного переключением протокола не должен
+            // показывать тост чужой ошибки поверх уже выбранного инстанса.
+            const staleError = proto !== document.getElementById('connProtoSelect').value
+                || epoch !== (window.connMutationEpoch || 0);
+            if (!staleError) {
+                clearConnMonitorStatus();
+                showToast(_('connections_load_error') + ': ' + err.message, 'error');
+            }
         } finally {
             window.connLoading = false;
             PeerQueue.reapplyRowStates();
             applyConnectionSort();
-            highlightPeerFromQuery();
             applyEntitySearch();
             // A switch was requested mid-flight: load the currently selected
-            // protocol now (the stale response above was dropped).
+            // protocol now (the stale response above was dropped). Pending
+            // goes before the deep-link highlight, which could otherwise
+            // start a second load for the URL protocol over the user's pick.
             if (window.connPending) {
                 window.connPending = false;
                 loadConnections();
                 return;
             }
+            // Клик пользователя мог упереться в короткую высоту документа
+            // (список был пуст): после рендера встаём к началу списка ещё раз.
+            if (connScrollPinProto !== null && connScrollPinProto === proto) {
+                pinConnectionsListToTop();
+                stopPinLock();
+            }
+            highlightPeerFromQuery();
             // Live refresh while the peers list is on screen; the interval is
             // opt-in per server (0 = off, management modal).
             clearTimeout(window.connPollTimer);
@@ -11106,7 +11338,15 @@
         if (window.connectionsStore) delete window.connectionsStore[clientId];
         const list = document.getElementById('entityListInner');
         const emptyEl = document.getElementById('entityListEmpty');
-        if (list && emptyEl && !list.querySelector('.client-item')) emptyEl.classList.remove('hidden');
+        // Не показываем пустое состояние молчавшей мутации поверх уже
+        // переключённого/загружаемого списка другого инстанса.
+        const currentProto = document.getElementById('connProtoSelect')?.value;
+        const loadingEl = document.getElementById('entityListLoading');
+        const loadingVisible = !!loadingEl && !loadingEl.classList.contains('hidden');
+        if (list && emptyEl && !list.querySelector('.client-item')
+                && entityListKind === 'vpn' && proto === currentProto && !loadingVisible) {
+            emptyEl.classList.remove('hidden');
+        }
         if (typeof PeerQueue !== 'undefined') PeerQueue.reapplyRowStates();
         applyEntitySearch();
     }
@@ -11749,7 +11989,21 @@
             const av = a.dataset[attr] || '';
             const bv = b.dataset[attr] || '';
             let result;
-            if (field === 'name' || field === 'ip') {
+            if (field === 'handshake') {
+                // Two zones: peers with a handshake sort by age in the
+                // chosen direction; peers without one (empty sort value)
+                // always go last, whichever direction was picked. Age 0
+                // ("Now") is a real handshake and stays in the first zone.
+                const aAge = Number(av);
+                const bAge = Number(bv);
+                const aMissing = av === '' || Number.isNaN(aAge);
+                const bMissing = bv === '' || Number.isNaN(bAge);
+                if (aMissing !== bMissing) return aMissing ? 1 : -1;
+                if (!aMissing) {
+                    result = aAge - bAge;
+                    if (result) return result * direction;
+                }
+            } else if (field === 'name' || field === 'ip') {
                 result = av.localeCompare(bv, undefined, { numeric: true, sensitivity: 'base' });
             } else {
                 // Missing, empty and invalid numeric values are all zero.
@@ -13001,6 +13255,12 @@
 
         pump() {
             if (pageClosing || this.active >= BG_CONCURRENCY) return;
+            // While a user-initiated connections load holds the scroll pin,
+            // don't start other background probes: their above-section
+            // repaints would shift the pinned section mid-load. The
+            // connections probes themselves (poll/boot refresh) may proceed.
+            if (typeof connScrollPinProto !== 'undefined' && connScrollPinProto !== null && this.queue.length
+                    && this.queue[0].key !== 'connections') return;
             const entry = this.queue.shift();
             if (!entry) return;
             this.active += 1;

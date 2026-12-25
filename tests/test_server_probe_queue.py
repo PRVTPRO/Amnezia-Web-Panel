@@ -130,6 +130,32 @@ class ProbeQueueStructureTests(unittest.TestCase):
         self.assertIn("ProbeQueue.background('plugin', 95,", fn)
         self.assertIn('loadAwgPluginStatus(true)', fn)
 
+    def test_background_refill_is_silent_and_never_hides_the_grid(self):
+        fn = body('async function checkServer(', 'function updateStatusCounts(')
+        # The warm-cache refill runs as a silent check: it must not put the
+        # grid into the pending (cards hidden) state, must not clear a
+        # loading state owned by a parallel manual check, and must not toast.
+        self.assertIn('async function checkServer(forcePlugins, boot, silent)', fn)
+        self.assertIn('if (!silent) setInstalledAppsLoading(true);', fn)
+        self.assertIn('updateStatusCounts(data.protocols || {}, silent);', fn)
+        self.assertIn('if (data.cached && !silent) {', fn)
+        self.assertIn("ProbeQueue.background('check-fresh', 96, () => checkServer(false, false, true), 120000)", fn)
+        self.assertIn("else if (!silent) {\n                showToast(_('server_check_complete'), 'success');", fn)
+        self.assertIn("if (silent) {\n                console.warn('Background server check failed:', err);", fn)
+        self.assertIn('if (!silent) setInstalledAppsLoading(false);', fn)
+        # The silent error path must not repaint the header with the danger
+        # badge: that line stays strictly inside the non-silent branch.
+        silent_catch = fn[fn.index('if (silent) {'):]
+        silent_catch = silent_catch[:silent_catch.index('} finally {')]
+        self.assertNotIn("badges.innerHTML", silent_catch.split('} else {')[0])
+        self.assertNotIn('server_connection_error', silent_catch.split('} else {')[0])
+
+    def test_update_status_counts_respects_silent_loading_ownership(self):
+        fn = body('function updateStatusCounts(', 'let serverConfigFilename')
+        self.assertIn('function updateStatusCounts(protocols, silent)', fn)
+        self.assertIn('if (!silent) setInstalledAppsLoading(false);', fn)
+        self.assertNotIn('\n        setInstalledAppsLoading(false);', fn)
+
 
 def _queue_js():
     """The real queue + its two dependencies, extracted verbatim from the page."""

@@ -59,7 +59,20 @@ def _chunk(source, start, end):
 
 def _api_users_seed():
     return {
-        'servers': [],
+        'servers': [
+            {'uid': 'node-a', 'name': 'Node A', 'host': '198.51.100.10',
+             'ssh_port': 22, 'protocols': {
+                 'awg': {'installed': True},
+                 'xray': {'installed': True},
+                 'awg2': {'installed': False},
+                 'exit': {'installed': True},
+             }},
+            {'uid': 'node-b', 'name': 'Node B', 'host': '198.51.100.11',
+             'ssh_port': 22, 'protocols': {
+                 'awg3': {'installed': True},
+                 'telemt': {'installed': True},
+             }},
+        ],
         'users': [
             {'id': 'admin-id', 'username': 'admin',
              'password_hash': app.hash_password('admin'),
@@ -230,6 +243,8 @@ class UsersPageBrowserTests(unittest.TestCase):
         self.page = self.browser.new_page()
         self.page_errors = []
         self.console_errors = []
+        self.connection_requests = []
+        self.connection_failures = 0
         self.page.on('pageerror', lambda error: self.page_errors.append(str(error)))
         self.page.on('console', lambda msg: self.console_errors.append(msg.text)
                     if msg.type == 'error' else None)
@@ -260,6 +275,19 @@ class UsersPageBrowserTests(unittest.TestCase):
         elif path.endswith('/connections'):
             route.fulfill(status=200, content_type='application/json',
                           body=json.dumps(CONNECTIONS_PAYLOAD))
+        elif (path == '/api/users/victim-id/connections/add'
+              and route.request.method == 'POST'):
+            self.connection_requests.append(json.loads(route.request.post_data or '{}'))
+            if self.connection_failures:
+                self.connection_failures -= 1
+                route.fulfill(status=500, content_type='application/json',
+                              body=json.dumps({'error': 'Synthetic timeout'}))
+                return
+            # A config in every response must stay unused in bulk mode.
+            route.fulfill(status=200, content_type='application/json',
+                          body=json.dumps({'status': 'success',
+                                           'config': '[Interface]\nPrivateKey = secret',
+                                           'vpn_link': 'awg://secret'}))
         elif path.startswith('/api/'):
             route.fulfill(status=200, content_type='application/json', body='{}')
         else:
@@ -317,6 +345,74 @@ class UsersPageBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator('#mailRecipient').input_value(), EMAIL_XSS)
         self.assertEqual(self.page_errors, [])
         self.assertEqual(self.console_errors, [])
+
+    def test_bulk_create_uses_selected_targets_and_shows_only_success(self):
+        self._open_users()
+        self.page.locator('#user-victim-id [data-action="add-connection"]').click()
+        self.page.locator('#ucMode').select_option('bulk')
+
+        self.assertTrue(self.page.locator('#ucBulkGroup').is_visible())
+        self.assertEqual(self.page.locator('#ucBulkServers [data-bulk-server]').count(), 2)
+        self.assertEqual(self.page.locator('[data-bulk-protocol="exit"]').count(), 0)
+        self.assertEqual(self.page.locator('[data-bulk-protocol="awg2"]').count(), 0)
+
+        # Whole-server selection checks every installed protocol. Individual
+        # protocol selection still allows leaving Telemt out on the second node.
+        self.page.locator('[data-bulk-server="0"]').check()
+        self.page.locator('[data-bulk-server="1"]').check()
+        self.page.locator('[data-bulk-protocol="telemt"]').uncheck()
+        self.assertEqual(
+            self.page.locator('#ucBulkServers [data-bulk-protocol]:checked').count(), 3)
+
+        self.page.locator('#ucAddBtn').click()
+        self.page.wait_for_selector('#bulkConnSuccessModal.active')
+
+        self.assertEqual(
+            [(body['server_id'], body['protocol']) for body in self.connection_requests],
+            [(0, 'awg'), (0, 'xray'), (1, 'awg3')],
+        )
+        operation_ids = [body['operation_id'] for body in self.connection_requests]
+        self.assertEqual(len(set(operation_ids)), 3)
+        self.assertTrue(all(len(value) == 36 for value in operation_ids))
+        self.assertIn('3', self.page.locator('#bulkConnSuccessMessage').inner_text())
+        self.assertEqual(self.page.locator('#configModal.active').count(), 0)
+        self.assertEqual(self.page.locator('#addUserConnModal.active').count(), 0)
+        self.assertEqual(self.page.locator('#ucBulkServers [data-bulk-protocol]:disabled').count(), 3)
+
+        self.page.locator('#bulkConnSuccessModal .btn-primary').click()
+        self.assertEqual(self.page.locator('#bulkConnSuccessModal.active').count(), 0)
+        self.assertEqual(self.page_errors, [])
+        self.assertEqual(self.console_errors, [])
+
+    def test_bulk_retry_only_repeats_failed_target_with_same_operation(self):
+        self._open_users()
+        self.page.locator('#user-victim-id [data-action="add-connection"]').click()
+        self.page.locator('#ucMode').select_option('bulk')
+        self.page.locator('[data-bulk-server="0"]').check()
+        self.page.locator('[data-bulk-protocol="xray"]').uncheck()
+        self.page.locator('[data-bulk-server="1"]').check()
+        self.page.locator('[data-bulk-protocol="telemt"]').uncheck()
+        self.connection_failures = 1
+
+        self.page.locator('#ucAddBtn').click()
+        self.page.wait_for_selector('#ucBulkErrors:not(.hidden)')
+        self.assertEqual(len(self.connection_requests), 2)
+        self.assertEqual(self.page.locator('#bulkConnSuccessModal.active').count(), 0)
+        self.assertEqual(self.page.locator('#ucBulkServers [data-bulk-protocol]:disabled').count(), 1)
+        self.assertEqual(self.page.locator('#ucBulkServers [data-bulk-protocol]:checked').count(), 1)
+
+        failed_operation = self.connection_requests[0]['operation_id']
+        self.page.locator('#ucAddBtn').click()
+        self.page.wait_for_selector('#bulkConnSuccessModal.active')
+        self.assertEqual(len(self.connection_requests), 3)
+        self.assertEqual(self.connection_requests[2]['server_id'], 0)
+        self.assertEqual(self.connection_requests[2]['operation_id'], failed_operation)
+        self.assertEqual(self.page.locator('#configModal.active').count(), 0)
+        self.assertEqual(self.page_errors, [])
+        # Chromium logs the deliberately injected HTTP 500; no other console
+        # error is expected on the successful retry.
+        self.assertEqual(len(self.console_errors), 1)
+        self.assertIn('500 (Internal Server Error)', self.console_errors[0])
 
     def test_delete_uses_delegated_action_and_keeps_the_grid(self):
         self._open_users()

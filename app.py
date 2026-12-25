@@ -2117,46 +2117,90 @@ def get_protocol_manager(ssh, protocol: str):
 
 
 
-def ensure_docker_installed(ssh):
-    """Ensure Docker is installed and running before installing any protocol/service."""
+def ensure_docker_installed(ssh, on_line=None):
+    """Ensure Docker is installed and running before installing any protocol/service.
+
+    When ``on_line`` is given, package-manager output and state lines are
+    delivered to it as they arrive, so the install journal reports progress
+    during a slow Docker installation instead of staying on the check line.
+    """
+    def emit(value):
+        if on_line is None:
+            return
+        for raw in str(value).replace('\r', '\n').splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                on_line(line)
+            except Exception:
+                logger.warning("Docker install log callback failed", exc_info=True)
+
+    def service_active(value):
+        text = (value or '').strip().lower()
+        return text == 'active' or ('running' in text and 'not running' not in text)
+
     out, _, code = ssh.run_command("docker --version 2>/dev/null")
     if code == 0 and out.strip():
         status, _, _ = ssh.run_command("systemctl is-active docker 2>/dev/null || service docker status 2>/dev/null")
-        if 'active' in status or 'running' in status.lower():
+        if service_active(status):
             return 'Docker already installed'
+        emit('Docker is installed but not running; starting Docker service...')
         ssh.run_sudo_command("systemctl enable --now docker 2>/dev/null || service docker start 2>/dev/null || true", timeout=60)
         status, _, _ = ssh.run_command("systemctl is-active docker 2>/dev/null || service docker status 2>/dev/null")
-        if 'active' in status or 'running' in status.lower():
+        if service_active(status):
             return 'Docker service started'
+        emit('Docker service did not start; installing Docker...')
 
+    emit('Docker is not installed; installing Docker...')
     script = r"""
 set -e
+export LC_ALL=C
+run_pm() {
+  if command -v stdbuf >/dev/null 2>&1; then
+    stdbuf -oL -eL "$@"
+  else
+    "$@"
+  fi
+}
 if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -y
-  apt-get install -y docker.io
+  echo "> apt-get update"
+  run_pm apt-get update -y
+  echo "> apt-get install docker.io"
+  run_pm apt-get install -y docker.io
 elif command -v dnf >/dev/null 2>&1; then
-  dnf install -y docker
+  echo "> dnf install docker"
+  run_pm dnf install -y docker
 elif command -v yum >/dev/null 2>&1; then
-  yum install -y docker
+  echo "> yum install docker"
+  run_pm yum install -y docker
 elif command -v zypper >/dev/null 2>&1; then
-  zypper --non-interactive refresh
-  zypper --non-interactive install docker
+  echo "> zypper refresh"
+  run_pm zypper --non-interactive refresh
+  echo "> zypper install docker"
+  run_pm zypper --non-interactive install docker
 elif command -v pacman >/dev/null 2>&1; then
-  pacman -Sy --noconfirm --noprogressbar docker
+  echo "> pacman install docker"
+  run_pm pacman -Sy --noconfirm --noprogressbar docker
 else
   echo "Packet manager not found" >&2
   exit 1
 fi
+echo "> systemctl enable --now docker"
 (systemctl enable --now docker || service docker start || true)
 sleep 3
 docker --version
 """
-    out, err, code = ssh.run_sudo_script(script, timeout=300)
+    if on_line is None:
+        out, err, code = ssh.run_sudo_script(script, timeout=300)
+    else:
+        out, err, code = ssh.run_sudo_script(script, timeout=300, on_line=emit)
     if code != 0:
         raise RuntimeError(f"Failed to install Docker: {err or out}")
     status, _, _ = ssh.run_command("systemctl is-active docker 2>/dev/null || service docker status 2>/dev/null")
-    if 'active' not in status and 'running' not in status.lower():
+    if not service_active(status):
+        emit('Docker service is not running after installation')
         raise RuntimeError("Docker installed but service is not running")
     return 'Docker installed successfully'
 
@@ -2939,6 +2983,8 @@ def build_xray_client_config(link):
     stream = {}
 
     network = query.get('type', 'tcp')
+    if network == 'splithttp':
+        network = 'xhttp'
     if network != 'tcp':
         stream['network'] = network
     if network == 'kcp':
@@ -4325,6 +4371,7 @@ class InstallProtocolRequest(BaseModel):
     # Xray
     xray_transport: Optional[str] = None  # 'tcp', 'xhttp', or 'xhttp-cdn'
     xray_domain: Optional[str] = None     # optional SNI/domain; empty keeps the default
+    xray_vless_encryption: Optional[bool] = None  # default: on for new XHTTP installs
     # Exit node
     exit_subnet: Optional[str] = None       # transit subnet, default 10.9.0.0/24
     exit_obfuscation: Optional[bool] = None  # AmneziaWG obfuscation on the transit link
@@ -10801,6 +10848,10 @@ def op_log(op, stage, message):
             op['step'] = step
             op['total'] = total
             op['percent'] = int(round(step * 100.0 / total))
+            if op.get('state') == 'running':
+                # 100% is terminal-only (op_finish): the last stage can
+                # already map to step == total while still running.
+                op['percent'] = min(op['percent'], 99)
     logger.info("install %s server %s stage %s: %s",
                 op.get('flow'), op.get('server_id'), stage, text[:300])
     _install_ops_save()
@@ -10851,13 +10902,17 @@ def _install_op_payload(op, offset=0):
     """Poll payload shared by every install flow."""
     lines = op.get('lines') or []
     offset = max(0, offset)
+    percent = op.get('percent', 0)
+    if op.get('state') == 'running':
+        # Operations restored from disk may carry a pre-fix 100%.
+        percent = min(percent, 99)
     return {
         'operation_id': op['id'],
         'flow': op.get('flow'),
         'state': op.get('state'),
         'step': op.get('step', 0),
         'total': op.get('total', 0),
-        'percent': op.get('percent', 0),
+        'percent': percent,
         'result': op.get('result'),
         'error': op.get('error'),
         'started_at': op.get('started_at'),
@@ -11139,7 +11194,9 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
         op_log(op, 'start', f"installing {protocol_display_name(install_protocol)} "
                             f"on {server.get('name') or server.get('host') or server_id}")
         op_log(op, 'docker', 'checking Docker on the server')
-        docker_install_log = await asyncio.to_thread(ensure_docker_installed, ssh)
+        docker_install_log = await asyncio.to_thread(
+            ensure_docker_installed, ssh,
+            on_line=lambda line: op_log(op, 'docker', line))
         if docker_install_log:
             for line in str(docker_install_log).splitlines():
                 op_log(op, 'docker', line)
@@ -11206,6 +11263,7 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
                 transport=req.xray_transport or 'tcp',
                 site_name=(req.xray_domain or '').strip() or 'yahoo.com',
                 ingress_ip=(server.get('ingress_ip') or None),
+                vless_encryption=req.xray_vless_encryption,
             )
         elif install_base == 'wireguard':
             install_args = ()
@@ -12794,6 +12852,8 @@ async def _run_awg_plugin_update(op_id, server_id, component, target, allow_inte
                     op['step'] = step
                     op['total'] = total
                     op['percent'] = int(round(step * 100.0 / total))
+                    if op.get('state') == 'running':
+                        op['percent'] = min(op['percent'], 99)
             _awg_plugin_save()
 
     try:
@@ -12816,6 +12876,8 @@ async def _run_awg_plugin_update(op_id, server_id, component, target, allow_inte
             op['state'] = result_state
         else:
             op['state'] = 'success'
+        # Terminal state: allow the full 100% (the log caps it while running).
+        op['percent'] = 100
         log('done', 'state: %s' % op['state'])
     except PluginUpdateError as e:
         op['state'] = 'cancelled' if e.code == 'cancelled' else 'failed'
@@ -12906,13 +12968,16 @@ def api_awg_plugin_update_status(request: Request, server_id: int, op_id: str):
         if not op or op['server_id'] != server_id:
             return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
         lines = list(op.get('lines') or [])
+        percent = op.get('percent', 0)
+        if op.get('state') == 'running':
+            percent = min(percent, 99)
         snapshot = {
             'component': op.get('component'),
             'target': op.get('target'),
             'state': op.get('state'),
             'step': op.get('step', 0),
             'total': op.get('total', AWG_PLUGIN_TOTAL_STEPS),
-            'percent': op.get('percent', 0),
+            'percent': percent,
             'result': op.get('result'),
             'error': op.get('error'),
             'started_at': op.get('started_at'),
@@ -14376,9 +14441,16 @@ def _instance_copy_apply(plan, source_server_id, target_server_id, source_protoc
     params = entry.get('awg_params')
     if isinstance(params, dict):
         params['port'] = str(plan['port'])
-    entry['public_host'] = None
-    entry['public_port'] = None
+    for key in ('public_host', 'public_port'):
+        value = source_entry.get(key)
+        if value:
+            entry[key] = value
+        else:
+            entry.pop(key, None)
     entry['installed'] = True
+    # The source exit-link keys belong to the source peer id. The target is
+    # linked afterwards by the worker as a fresh peer on the same exit node.
+    entry.pop('exit_link', None)
     display = str(entry.get('display_name') or '').strip()
     if plan['target_index'] > 1 and '#' not in display:
         display = ('%s #%d' % (display, plan['target_index'])).strip()
@@ -14414,6 +14486,117 @@ def _instance_copy_apply(plan, source_server_id, target_server_id, source_protoc
     return copied
 
 
+def _instance_copy_restore_smart_route_prev_dns(source_link, target_server_id, target_key):
+    """Keep the source DNS snapshot after Smart Route is enabled on the copy."""
+    if 'smart_route_prev_dns' not in source_link:
+        return False
+    data = load_data()
+    servers = data.get('servers') or []
+    if not isinstance(target_server_id, int) or not 0 <= target_server_id < len(servers):
+        return False
+    rec = ((servers[target_server_id].get('protocols') or {}).get(target_key) or {})
+    link = rec.get('exit_link')
+    if not isinstance(link, dict):
+        return False
+    link['smart_route_prev_dns'] = copy_module.deepcopy(source_link['smart_route_prev_dns'])
+    save_data(data)
+    return True
+
+
+async def _instance_copy_enable_smart_route(source_link, target_server_id, target_key):
+    """Enable Smart Route split on the copy only where the target supports it.
+
+    Copying the source `smart_route` flag without touching the target smart
+    router would leave split=true in data.json while the copy routes
+    everything through exit0. Delegate the enable to the real service; when
+    the target has no active Smart Route, leave the copy unsplit and report
+    a warning instead.
+    """
+    if not source_link.get('smart_route'):
+        return None
+    data = load_data()
+    servers = data.get('servers') or []
+    if not isinstance(target_server_id, int) or not 0 <= target_server_id < len(servers):
+        return {'status': 'skipped',
+                'warning': 'Smart Route is not installed on the target; split was not enabled'}
+    sm = servers[target_server_id].get('smartroute') or {}
+    if not sm.get('installed'):
+        return {'status': 'skipped',
+                'warning': 'Smart Route is not installed on the target; split was not enabled'}
+    if not sm.get('enabled', True):
+        return {'status': 'skipped',
+                'warning': 'Smart Route is paused on the target; split was not enabled'}
+    try:
+        await smartroute_svc.set_split(target_server_id, target_key, True)
+    except Exception as exc:
+        logger.warning(
+            'instance copy: Smart Route split failed for %s/%s: %s',
+            target_server_id, target_key, exc)
+        return {'status': 'failed', 'error': str(exc)}
+    warning = None
+    if 'smart_route_prev_dns' in source_link:
+        try:
+            async with DATA_LOCK:
+                restored = await asyncio.to_thread(
+                    _instance_copy_restore_smart_route_prev_dns, source_link,
+                    target_server_id, target_key)
+            if not restored:
+                warning = 'Smart Route previous DNS snapshot was not restored'
+        except Exception as exc:
+            logger.warning(
+                'instance copy: keep Smart Route DNS snapshot failed for %s/%s: %s',
+                target_server_id, target_key, exc)
+            warning = 'Smart Route previous DNS snapshot was not restored: %s' % exc
+    return {'status': 'enabled', 'warning': warning} if warning else {'status': 'enabled'}
+
+
+def _instance_copy_apply_public_forward(target_ssh, target_server_id, target_key):
+    """Publish the copy's inherited public port on the target host.
+
+    The public host/port now travel with the copy. A custom port still needs
+    its own forward rule on the target, otherwise it points at the source
+    container. Best effort; returns a warning or ''.
+    """
+    data = load_data()
+    servers = data.get('servers') or []
+    if not isinstance(target_server_id, int) or not 0 <= target_server_id < len(servers):
+        return ''
+    target = servers[target_server_id]
+    entry = (target.get('protocols') or {}).get(target_key)
+    if not isinstance(entry, dict):
+        return ''
+    public_port = str(entry.get('public_port') or '').strip()
+    listen_port = str(entry.get('port') or '').strip()
+    if not public_port or not listen_port or public_port == listen_port:
+        return ''
+    return _apply_public_port_forward(
+        target_ssh, target, target_key, public_port, listen_port) or ''
+
+
+def _instance_copy_disable_failover(target_server_id, target_key):
+    """An unlinked copy must not keep inherited exit-failover enabled."""
+    data = load_data()
+    servers = data.get('servers') or []
+    if not isinstance(target_server_id, int) or not 0 <= target_server_id < len(servers):
+        return False
+    rec = ((servers[target_server_id].get('protocols') or {}).get(target_key) or {})
+    failover = rec.get('exit_failover')
+    if not isinstance(failover, dict) or not failover.get('enabled'):
+        return False
+    failover['enabled'] = False
+    state = failover.get('state')
+    if isinstance(state, dict):
+        state.update({
+            'active_uid': '',
+            'consecutive_failures': 0,
+            'consecutive_successes': 0,
+            'primary_healthy_since': None,
+            'last_reason': 'not_linked',
+        })
+    save_data(data)
+    return True
+
+
 def _instance_copy_rollback_panel(plan, target_server_id):
     try:
         data = load_data()
@@ -14447,7 +14630,11 @@ async def _run_instance_copy(op_id):
         'planning': (1, 12), 'inspecting': (2, 25), 'patching': (2, 32),
         'image': (3, 45), 'creating': (4, 55), 'uploading': (5, 70),
         'starting': (6, 80), 'verifying': (7, 90), 'tools': (7, 93),
-        'done': (8, 100),
+        # 'done' inside copier.execute() is not the end: the worker still
+        # records the copy in the panel and relinks the exit node, so the
+        # bar must stay below 100 (and the Cancel button alive) until the
+        # terminal success below sets percent=100.
+        'done': (8, 99),
     }
 
     def log(stage, text):
@@ -14462,8 +14649,13 @@ async def _run_instance_copy(op_id):
 
     try:
         data = load_data()
-        source_server, _entry, container = _instance_copy_source(
+        source_server, source_entry, container = _instance_copy_source(
             data, op['source_server_id'], op['protocol'])
+        source_exit_link = None
+        if isinstance(source_entry, dict):
+            candidate = source_entry.get('exit_link')
+            if isinstance(candidate, dict) and candidate.get('exit_uid'):
+                source_exit_link = copy_module.deepcopy(candidate)
         if op['target_server_id'] < 0 or op['target_server_id'] >= len(data.get('servers') or []):
             # The panel state may change between the start request and the
             # worker (a server removed in between must not crash the task).
@@ -14508,6 +14700,66 @@ async def _run_instance_copy(op_id):
             await asyncio.to_thread(copier.destroy, plan)
             raise
         result['connections'] = copied
+        public_warning = None
+        try:
+            public_warning = await asyncio.to_thread(
+                _instance_copy_apply_public_forward, target_ssh,
+                op['target_server_id'], plan['target_key'])
+        except Exception as exc:
+            public_warning = str(exc)
+        if public_warning:
+            result['public_port_warning'] = public_warning
+            log('verifying', 'public port forward warning: %s' % public_warning)
+        if source_exit_link:
+            exit_uid = source_exit_link['exit_uid']
+            exit_name = source_exit_link.get('exit_name') or exit_uid
+            log('verifying', 'linking the copy to exit node %s' % exit_name)
+            try:
+                link_result = await exit_link_svc.link(
+                    op['target_server_id'], plan['target_key'], exit_uid,
+                    dns_via_exit=source_exit_link.get('dns_via_exit'))
+                result['exit_link'] = {
+                    'status': 'linked',
+                    'exit_uid': exit_uid,
+                    'exit_name': exit_name,
+                    'warnings': list((link_result or {}).get('warnings') or []),
+                }
+                log('verifying', 'exit link restored: %s' % exit_name)
+                for warning in result['exit_link']['warnings']:
+                    log('verifying', 'exit link warning: %s' % warning)
+            except Exception as exc:
+                logger.warning(
+                    'instance copy: exit link relink failed for %s/%s: %s',
+                    target_server.get('name') or target_server.get('host'),
+                    plan['target_key'], exc)
+                try:
+                    async with DATA_LOCK:
+                        await asyncio.to_thread(
+                            _instance_copy_disable_failover,
+                            op['target_server_id'], plan['target_key'])
+                except Exception:
+                    logger.warning(
+                        'instance copy: cannot disable failover on unlinked copy',
+                        exc_info=True)
+                result['exit_link'] = {
+                    'status': 'failed',
+                    'exit_uid': exit_uid,
+                    'exit_name': exit_name,
+                    'error': str(exc),
+                }
+                log('verifying', 'exit link relink failed: %s' % exc)
+            else:
+                # Smart Route is enabled only after the exit link is in place.
+                # Its failure must not turn the working exit link into a
+                # failed relink.
+                smart_route_result = await _instance_copy_enable_smart_route(
+                    source_exit_link, op['target_server_id'], plan['target_key'])
+                if smart_route_result:
+                    result['smart_route'] = smart_route_result
+                    smart_warning = (smart_route_result.get('warning')
+                                     or smart_route_result.get('error'))
+                    if smart_warning:
+                        log('verifying', 'Smart Route warning: %s' % smart_warning)
         op['result'] = result
         op['state'] = 'success'
         op['step'] = op['total']
@@ -14631,12 +14883,15 @@ async def api_instance_copy_status(request: Request, server_id: int, op_id: str,
         return JSONResponse({'error': 'Operation not found', 'code': 'not_found'}, status_code=404)
     lines = op.get('lines') or []
     offset = max(0, min(int(offset or 0), len(lines)))
+    percent = op.get('percent', 0)
+    if op.get('state') == 'running':
+        percent = min(percent, 99)
     return {
         'operation_id': op_id,
         'state': op.get('state'),
         'step': op.get('step', 0),
         'total': op.get('total', INSTANCE_COPY_STEPS),
-        'percent': op.get('percent', 0),
+        'percent': percent,
         'lines': lines[offset:],
         'next_offset': len(lines),
         'result': op.get('result'),
