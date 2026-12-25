@@ -14374,9 +14374,16 @@ def _instance_copy_apply(plan, source_server_id, target_server_id, source_protoc
     params = entry.get('awg_params')
     if isinstance(params, dict):
         params['port'] = str(plan['port'])
-    entry['public_host'] = None
-    entry['public_port'] = None
+    for key in ('public_host', 'public_port'):
+        value = source_entry.get(key)
+        if value:
+            entry[key] = value
+        else:
+            entry.pop(key, None)
     entry['installed'] = True
+    # The source exit-link keys belong to the source peer id. The target is
+    # linked afterwards by the worker as a fresh peer on the same exit node.
+    entry.pop('exit_link', None)
     display = str(entry.get('display_name') or '').strip()
     if plan['target_index'] > 1 and '#' not in display:
         display = ('%s #%d' % (display, plan['target_index'])).strip()
@@ -14410,6 +14417,117 @@ def _instance_copy_apply(plan, source_server_id, target_server_id, source_protoc
         copied += 1
     save_data(data)
     return copied
+
+
+def _instance_copy_restore_smart_route_prev_dns(source_link, target_server_id, target_key):
+    """Keep the source DNS snapshot after Smart Route is enabled on the copy."""
+    if 'smart_route_prev_dns' not in source_link:
+        return False
+    data = load_data()
+    servers = data.get('servers') or []
+    if not isinstance(target_server_id, int) or not 0 <= target_server_id < len(servers):
+        return False
+    rec = ((servers[target_server_id].get('protocols') or {}).get(target_key) or {})
+    link = rec.get('exit_link')
+    if not isinstance(link, dict):
+        return False
+    link['smart_route_prev_dns'] = copy_module.deepcopy(source_link['smart_route_prev_dns'])
+    save_data(data)
+    return True
+
+
+async def _instance_copy_enable_smart_route(source_link, target_server_id, target_key):
+    """Enable Smart Route split on the copy only where the target supports it.
+
+    Copying the source `smart_route` flag without touching the target smart
+    router would leave split=true in data.json while the copy routes
+    everything through exit0. Delegate the enable to the real service; when
+    the target has no active Smart Route, leave the copy unsplit and report
+    a warning instead.
+    """
+    if not source_link.get('smart_route'):
+        return None
+    data = load_data()
+    servers = data.get('servers') or []
+    if not isinstance(target_server_id, int) or not 0 <= target_server_id < len(servers):
+        return {'status': 'skipped',
+                'warning': 'Smart Route is not installed on the target; split was not enabled'}
+    sm = servers[target_server_id].get('smartroute') or {}
+    if not sm.get('installed'):
+        return {'status': 'skipped',
+                'warning': 'Smart Route is not installed on the target; split was not enabled'}
+    if not sm.get('enabled', True):
+        return {'status': 'skipped',
+                'warning': 'Smart Route is paused on the target; split was not enabled'}
+    try:
+        await smartroute_svc.set_split(target_server_id, target_key, True)
+    except Exception as exc:
+        logger.warning(
+            'instance copy: Smart Route split failed for %s/%s: %s',
+            target_server_id, target_key, exc)
+        return {'status': 'failed', 'error': str(exc)}
+    warning = None
+    if 'smart_route_prev_dns' in source_link:
+        try:
+            async with DATA_LOCK:
+                restored = await asyncio.to_thread(
+                    _instance_copy_restore_smart_route_prev_dns, source_link,
+                    target_server_id, target_key)
+            if not restored:
+                warning = 'Smart Route previous DNS snapshot was not restored'
+        except Exception as exc:
+            logger.warning(
+                'instance copy: keep Smart Route DNS snapshot failed for %s/%s: %s',
+                target_server_id, target_key, exc)
+            warning = 'Smart Route previous DNS snapshot was not restored: %s' % exc
+    return {'status': 'enabled', 'warning': warning} if warning else {'status': 'enabled'}
+
+
+def _instance_copy_apply_public_forward(target_ssh, target_server_id, target_key):
+    """Publish the copy's inherited public port on the target host.
+
+    The public host/port now travel with the copy. A custom port still needs
+    its own forward rule on the target, otherwise it points at the source
+    container. Best effort; returns a warning or ''.
+    """
+    data = load_data()
+    servers = data.get('servers') or []
+    if not isinstance(target_server_id, int) or not 0 <= target_server_id < len(servers):
+        return ''
+    target = servers[target_server_id]
+    entry = (target.get('protocols') or {}).get(target_key)
+    if not isinstance(entry, dict):
+        return ''
+    public_port = str(entry.get('public_port') or '').strip()
+    listen_port = str(entry.get('port') or '').strip()
+    if not public_port or not listen_port or public_port == listen_port:
+        return ''
+    return _apply_public_port_forward(
+        target_ssh, target, target_key, public_port, listen_port) or ''
+
+
+def _instance_copy_disable_failover(target_server_id, target_key):
+    """An unlinked copy must not keep inherited exit-failover enabled."""
+    data = load_data()
+    servers = data.get('servers') or []
+    if not isinstance(target_server_id, int) or not 0 <= target_server_id < len(servers):
+        return False
+    rec = ((servers[target_server_id].get('protocols') or {}).get(target_key) or {})
+    failover = rec.get('exit_failover')
+    if not isinstance(failover, dict) or not failover.get('enabled'):
+        return False
+    failover['enabled'] = False
+    state = failover.get('state')
+    if isinstance(state, dict):
+        state.update({
+            'active_uid': '',
+            'consecutive_failures': 0,
+            'consecutive_successes': 0,
+            'primary_healthy_since': None,
+            'last_reason': 'not_linked',
+        })
+    save_data(data)
+    return True
 
 
 def _instance_copy_rollback_panel(plan, target_server_id):
@@ -14460,8 +14578,13 @@ async def _run_instance_copy(op_id):
 
     try:
         data = load_data()
-        source_server, _entry, container = _instance_copy_source(
+        source_server, source_entry, container = _instance_copy_source(
             data, op['source_server_id'], op['protocol'])
+        source_exit_link = None
+        if isinstance(source_entry, dict):
+            candidate = source_entry.get('exit_link')
+            if isinstance(candidate, dict) and candidate.get('exit_uid'):
+                source_exit_link = copy_module.deepcopy(candidate)
         if op['target_server_id'] < 0 or op['target_server_id'] >= len(data.get('servers') or []):
             # The panel state may change between the start request and the
             # worker (a server removed in between must not crash the task).
@@ -14506,6 +14629,66 @@ async def _run_instance_copy(op_id):
             await asyncio.to_thread(copier.destroy, plan)
             raise
         result['connections'] = copied
+        public_warning = None
+        try:
+            public_warning = await asyncio.to_thread(
+                _instance_copy_apply_public_forward, target_ssh,
+                op['target_server_id'], plan['target_key'])
+        except Exception as exc:
+            public_warning = str(exc)
+        if public_warning:
+            result['public_port_warning'] = public_warning
+            log('verifying', 'public port forward warning: %s' % public_warning)
+        if source_exit_link:
+            exit_uid = source_exit_link['exit_uid']
+            exit_name = source_exit_link.get('exit_name') or exit_uid
+            log('verifying', 'linking the copy to exit node %s' % exit_name)
+            try:
+                link_result = await exit_link_svc.link(
+                    op['target_server_id'], plan['target_key'], exit_uid,
+                    dns_via_exit=source_exit_link.get('dns_via_exit'))
+                result['exit_link'] = {
+                    'status': 'linked',
+                    'exit_uid': exit_uid,
+                    'exit_name': exit_name,
+                    'warnings': list((link_result or {}).get('warnings') or []),
+                }
+                log('verifying', 'exit link restored: %s' % exit_name)
+                for warning in result['exit_link']['warnings']:
+                    log('verifying', 'exit link warning: %s' % warning)
+            except Exception as exc:
+                logger.warning(
+                    'instance copy: exit link relink failed for %s/%s: %s',
+                    target_server.get('name') or target_server.get('host'),
+                    plan['target_key'], exc)
+                try:
+                    async with DATA_LOCK:
+                        await asyncio.to_thread(
+                            _instance_copy_disable_failover,
+                            op['target_server_id'], plan['target_key'])
+                except Exception:
+                    logger.warning(
+                        'instance copy: cannot disable failover on unlinked copy',
+                        exc_info=True)
+                result['exit_link'] = {
+                    'status': 'failed',
+                    'exit_uid': exit_uid,
+                    'exit_name': exit_name,
+                    'error': str(exc),
+                }
+                log('verifying', 'exit link relink failed: %s' % exc)
+            else:
+                # Smart Route is enabled only after the exit link is in place.
+                # Its failure must not turn the working exit link into a
+                # failed relink.
+                smart_route_result = await _instance_copy_enable_smart_route(
+                    source_exit_link, op['target_server_id'], plan['target_key'])
+                if smart_route_result:
+                    result['smart_route'] = smart_route_result
+                    smart_warning = (smart_route_result.get('warning')
+                                     or smart_route_result.get('error'))
+                    if smart_warning:
+                        log('verifying', 'Smart Route warning: %s' % smart_warning)
         op['result'] = result
         op['state'] = 'success'
         op['step'] = op['total']
