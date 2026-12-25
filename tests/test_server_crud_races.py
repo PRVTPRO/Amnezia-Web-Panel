@@ -18,6 +18,7 @@ import uuid
 from peer_accounting import ownership_rows as real_ownership_rows
 from peer_finalization import finalize_connection_record as real_finalize_connection_record
 from peer_recovery import digest as real_recovery_digest
+from protocol_names import is_user_connection_protocol
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -69,6 +70,7 @@ class CrudTests(unittest.IsolatedAsyncioTestCase):
                       warp_state_store=Mock(),
                       SKIP_SAVE=object(),
                       serialize_peer_lifecycle=lambda f: f,
+                      is_user_connection_protocol=is_user_connection_protocol,
                       SSHManager=Mock(return_value=self.ssh), drop_ssh=Mock(), exit_link_svc=self.exit)
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), self.p)
         self.save = self.p['save_data']

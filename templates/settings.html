@@ -1081,6 +1081,7 @@
     // серверов содержат SSH-секреты и не должны сериализоваться в эту страницу.
     const serversData = {{ servers_public | tojson }};
     const protocolLabels = {{ server_protocol_labels | tojson }};
+    const userConnectionProtocolBases = {{ user_connection_protocols | tojson }};
     let botEnabled = {{ 'true' if telegram_settings.enabled else 'false' }};
 
     function updateProtocolsForSync() {
@@ -1094,7 +1095,7 @@
         let count = 0;
 
         for (const [key, info] of Object.entries(protocols)) {
-            if (info.installed && key !== 'exit') {  // exit node has no client connections
+            if (info.installed && userConnectionProtocolBases.includes(key.split('__', 1)[0])) {
                 const opt = document.createElement('option');
                 opt.value = key;
                 opt.textContent = (protocolLabels[serverIdx] || {})[key] || key;

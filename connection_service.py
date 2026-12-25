@@ -3,7 +3,11 @@ from peer_accounting import serialize_peer_lifecycle
 import logging
 import time
 import uuid
-from protocol_names import protocol_display_name
+from protocol_names import (
+    USER_CONNECTION_PROTOCOL_ORDER,
+    USER_CONNECTION_PROTOCOLS,
+    protocol_display_name,
+)
 from collections import defaultdict
 from datetime import datetime
 
@@ -12,11 +16,8 @@ DISALLOWED_CONNECTION_NAME_CHARS = set('<>"\'&')
 
 logger = logging.getLogger(__name__)
 
-SELF_SERVICE_PROTOCOL_ORDER = (
-    'awg', 'awg2', 'awg3', 'awg_legacy', 'xray', 'telemt', 'wireguard',
-)
-
-SELF_SERVICE_PROTOCOLS = frozenset(SELF_SERVICE_PROTOCOL_ORDER)
+SELF_SERVICE_PROTOCOL_ORDER = USER_CONNECTION_PROTOCOL_ORDER
+SELF_SERVICE_PROTOCOLS = USER_CONNECTION_PROTOCOLS
 
 def protocol_base(protocol: str) -> str:
     return str(protocol or 'awg').split('__', 1)[0]
