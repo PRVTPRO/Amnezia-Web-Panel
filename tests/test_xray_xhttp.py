@@ -151,8 +151,45 @@ class XhttpLinkTests(unittest.TestCase):
         self.assertEqual(query['host'], 'own.example')
         # the installed mode reaches the client link verbatim
         self.assertEqual(query['mode'], 'stream-one')
-        self.assertEqual(json.loads(query['extra']), XHTTP_CONFIG['inbounds'][0]
+        expected_extra = json.loads(json.dumps(
+            XHTTP_CONFIG['inbounds'][0]['streamSettings']['xhttpSettings']['extra']))
+        expected_extra['headers'] = {'User-Agent': 'firefox'}
+        self.assertEqual(json.loads(query['extra']), expected_extra)
+        # Building a client link must not mutate the live server settings.
+        self.assertNotIn('headers', XHTTP_CONFIG['inbounds'][0]
                          ['streamSettings']['xhttpSettings']['extra'])
+
+    def test_browser_header_profile_follows_each_link_fingerprint(self):
+        for fingerprint in ('chrome', 'firefox', 'safari', 'edge'):
+            with self.subTest(fingerprint=fingerprint):
+                config = json.loads(json.dumps(XHTTP_CONFIG))
+                manager = make_link_manager(config)
+                link = manager.get_client_config(
+                    'xray', 'UUID-1', '203.0.113.9', 443,
+                    fingerprint=fingerprint)
+                query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(link).query))
+                extra = json.loads(query['extra'])
+                self.assertEqual(extra['headers']['User-Agent'], fingerprint)
+
+    def test_custom_user_agent_is_preserved(self):
+        config = json.loads(json.dumps(XHTTP_CONFIG))
+        extra = config['inbounds'][0]['streamSettings']['xhttpSettings']['extra']
+        extra['headers'] = {'User-Agent': 'MyClient/1.0', 'X-Custom': 'kept'}
+        manager = make_link_manager(config)
+        link = manager.get_client_config(
+            'xray', 'UUID-1', '203.0.113.9', 443, fingerprint='firefox')
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(link).query))
+        self.assertEqual(json.loads(query['extra'])['headers'], {
+            'User-Agent': 'MyClient/1.0', 'X-Custom': 'kept'})
+
+    def test_default_profile_is_added_when_extra_was_absent(self):
+        config = json.loads(json.dumps(XHTTP_CONFIG))
+        del config['inbounds'][0]['streamSettings']['xhttpSettings']['extra']
+        manager = make_link_manager(config)
+        link = manager.get_client_config('xray', 'UUID-1', '203.0.113.9', 443)
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(link).query))
+        self.assertEqual(json.loads(query['extra']),
+                         {'headers': {'User-Agent': 'firefox'}})
 
     def test_missing_xhttp_host_falls_back_to_the_sni(self):
         config = json.loads(json.dumps(XHTTP_CONFIG))

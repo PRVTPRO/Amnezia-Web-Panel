@@ -112,17 +112,36 @@ def _serialized_table_write(method):
     return wrapper
 # uTLS client hello fingerprints a VLESS link may request. The Reality server
 # does not pin this value, so it is a per-link property, not a container
-# setting; chrome stays the historical default.
+# setting.
 XRAY_FINGERPRINTS = ('chrome', 'firefox', 'safari', 'ios', 'android', 'edge',
                      '360', 'qq', 'random', 'randomized')
-XRAY_DEFAULT_FINGERPRINT = 'chrome'
+XRAY_DEFAULT_FINGERPRINT = 'firefox'
 # Key pair minted by `xray vlessenc` for the VLESS Encryption layer:
 # server-side decryption string + client-side encryption string.
 VLESS_ENC_KEY_FILE = 'xray_vlessenc.key'
-# firefox over chrome: since October 2026 uTLS-chrome handshakes are
-# actively filtered by Russian censors, while firefox stays lenient
-# (field-tested; see the 2026 censorship-research synthesis).
-XRAY_DEFAULT_FINGERPRINT = 'firefox'
+
+# Xray recognizes these values as complete browser HTTP-header profiles, not
+# literal User-Agent strings. Keep the HTTP profile aligned with the uTLS
+# fingerprint; otherwise a Firefox ClientHello can carry Chrome headers.
+XHTTP_BROWSER_HEADER_PROFILES = frozenset({'chrome', 'firefox', 'safari', 'edge'})
+
+
+def _xhttp_client_extra(extra, fingerprint):
+    """Return per-link XHTTP settings with a matching browser HTTP profile.
+
+    The server-side object is never mutated. A custom User-Agent is left
+    alone, while absent or core profile names follow the selected fingerprint.
+    """
+    result = copy.deepcopy(extra) if isinstance(extra, dict) else {}
+    if fingerprint not in XHTTP_BROWSER_HEADER_PROFILES:
+        return result
+    headers = result.setdefault('headers', {})
+    if not isinstance(headers, dict):
+        return result
+    current = headers.get('User-Agent')
+    if not current or current in XHTTP_BROWSER_HEADER_PROFILES:
+        headers['User-Agent'] = fingerprint
+    return result
 
 # ---- safe configuration apply --------------------------------------------
 # server.json carries the Reality private key and the VLESS Encryption
@@ -1732,9 +1751,11 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             params.append("host=" + urllib.parse.quote(settings.get('host') or sni, safe=''))
             if settings.get('mode'):
                 params.append("mode=" + urllib.parse.quote(str(settings['mode']), safe=''))
-            extra = settings.get('extra')
+            extra = _xhttp_client_extra(settings.get('extra'), fp)
             if extra:
                 # Share links carry extra as compact, percent-encoded JSON.
+                # Browser headers follow this link's fingerprint, without
+                # changing the shared server-side settings object.
                 params.append("extra=" + urllib.parse.quote(
                     json.dumps(extra, separators=(',', ':')), safe=''))
         else:
