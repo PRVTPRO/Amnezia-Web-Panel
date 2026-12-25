@@ -1280,7 +1280,10 @@
             const data = await apiCall(`/api/servers/${SERVER_ID}/copy/` +
                 encodeURIComponent(op.opId) + '?offset=' + op.offset);
             op.offset = data.next_offset;
-            const percent = Math.max(0, Math.min(100, data.percent || 0));
+            // While running, never show 100%: the Cancel button is still
+            // meaningful then. 100% is only for a terminal state.
+            const running = data.state === 'running';
+            const percent = Math.max(0, Math.min(running ? 99 : 100, data.percent || 0));
             const fill = document.getElementById('copyInstanceFill');
             const label = document.getElementById('copyInstancePercent');
             const track = document.getElementById('copyInstanceTrack');
@@ -1293,7 +1296,7 @@
                 if (log) log.textContent += '[' + line.ts + '] ' + line.text + '\n';
             });
             if (log) log.scrollTop = log.scrollHeight;
-            if (data.state === 'running') {
+            if (running) {
                 if (stepEl) stepEl.textContent = copyFmt(COPY_LABELS.step,
                     {step: data.step || 0, total: data.total || 8});
                 op.timer = setTimeout(pollCopyInstance, 1000);

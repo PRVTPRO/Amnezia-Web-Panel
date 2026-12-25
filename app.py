@@ -14609,7 +14609,11 @@ async def _run_instance_copy(op_id):
         'planning': (1, 12), 'inspecting': (2, 25), 'patching': (2, 32),
         'image': (3, 45), 'creating': (4, 55), 'uploading': (5, 70),
         'starting': (6, 80), 'verifying': (7, 90), 'tools': (7, 93),
-        'done': (8, 100),
+        # 'done' inside copier.execute() is not the end: the worker still
+        # records the copy in the panel and relinks the exit node, so the
+        # bar must stay below 100 (and the Cancel button alive) until the
+        # terminal success below sets percent=100.
+        'done': (8, 99),
     }
 
     def log(stage, text):
