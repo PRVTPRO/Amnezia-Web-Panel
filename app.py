@@ -2983,6 +2983,8 @@ def build_xray_client_config(link):
     stream = {}
 
     network = query.get('type', 'tcp')
+    if network == 'splithttp':
+        network = 'xhttp'
     if network != 'tcp':
         stream['network'] = network
     if network == 'kcp':

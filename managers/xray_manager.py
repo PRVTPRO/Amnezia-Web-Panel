@@ -72,15 +72,41 @@ def _xhttp_extra():
     }
 
 
+def _stream_transport(stream):
+    """Return the canonical transport name for current and legacy configs.
+
+    New Xray configs identify XHTTP with ``streamSettings.method``. Older
+    configs and share links use ``network``, with ``splithttp`` as the former
+    name. An explicit method takes precedence over a stale network value.
+    """
+    if not isinstance(stream, dict):
+        return 'tcp'
+    transport = stream.get('method') or stream.get('network') or 'tcp'
+    if not isinstance(transport, str):
+        return 'tcp'
+    transport = transport.lower()
+    return 'xhttp' if transport == 'splithttp' else transport
+
+
+def _xhttp_settings(stream, create=False):
+    """Read either spelling of the XHTTP settings without discarding one."""
+    settings = stream.get('xhttpSettings')
+    if not isinstance(settings, dict):
+        settings = stream.get('splithttpSettings')
+    if not isinstance(settings, dict):
+        settings = {}
+        if create:
+            stream['xhttpSettings'] = settings
+    return settings
+
+
 def _client_flow(inbound):
-    """Vision flow for the client entry: on raw TCP (legacy), or with
-    VLESS Encryption on XHTTP (Vision rides any transport when VLESS
-    Encryption is on)."""
+    """Vision flow for raw TCP, or any transport with VLESS Encryption."""
     if not inbound:
         return ""
     stream = inbound.get('streamSettings', {}) or {}
     settings = inbound.get('settings', {}) or {}
-    network = stream.get('network', 'tcp')
+    network = _stream_transport(stream)
     decryption = settings.get('decryption')
     encryption_on = isinstance(decryption, str) and decryption not in ('', 'none')
     if encryption_on or network == 'tcp':
@@ -1752,7 +1778,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         # transport the panel did not install (hand-edited config) still
         # produces a usable link. The flow comes from the runtime client
         # entry: with the VLESS Encryption layer Vision rides XHTTP too.
-        network = stream.get('network', 'tcp')
+        network = _stream_transport(stream)
         # The instance-level fingerprint chosen in the panel beats the default;
         # an unknown value (hand-edited data.json) falls back instead of
         # reaching the link.
@@ -1767,7 +1793,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         ]
 
         if network == 'xhttp':
-            settings = stream.get('xhttpSettings', {}) or {}
+            settings = _xhttp_settings(stream)
             params.insert(0, "type=xhttp")
             params.append("path=" + urllib.parse.quote(settings.get('path', '/') or '/', safe=''))
             params.append("host=" + urllib.parse.quote(settings.get('host') or sni, safe=''))
@@ -1840,7 +1866,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         reality = stream.get('realitySettings', {}) or {}
         names = reality.get('serverNames') or []
         return {
-            'network': stream.get('network', 'tcp'),
+            'network': _stream_transport(stream),
             'dest': reality.get('dest'),
             'sni': names[0] if names else None,
         }
@@ -1858,7 +1884,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         decryption = inbound.get('settings', {}).get('decryption')
         enabled = isinstance(decryption, str) and decryption not in ('', 'none')
         return {'enabled': enabled,
-                'transport': stream.get('network', 'tcp'),
+                'transport': _stream_transport(stream),
                 'decryption': decryption if isinstance(decryption, str) else ''}
 
     @staticmethod
@@ -1905,7 +1931,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         if not inbound:
             raise RuntimeError('Xray VLESS inbound not found')
         stream = inbound.get('streamSettings', {}) or {}
-        if stream.get('network') != 'xhttp':
+        if _stream_transport(stream) != 'xhttp':
             raise RuntimeError(
                 'VLESS Encryption requires the XHTTP transport')
         settings = inbound.setdefault('settings', {})
@@ -1947,11 +1973,12 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
             raise RuntimeError("Reality is not configured on this instance.")
         reality['dest'] = dest
         reality['serverNames'] = [domain]
-        # XHTTP carries the mask in the Host header as well.
-        if stream.get('network') == 'xhttp':
-            stream.setdefault('xhttpSettings', {})['host'] = domain
+        # XHTTP carries the mask in the Host header as well. Preserve a
+        # hand-written legacy splithttpSettings block instead of shadowing it.
+        if _stream_transport(stream) == 'xhttp':
+            _xhttp_settings(stream, create=True)['host'] = domain
         self._write_server_json(config, restart=True)
-        return {'dest': dest, 'sni': domain, 'network': stream.get('network', 'tcp')}
+        return {'dest': dest, 'sni': domain, 'network': _stream_transport(stream)}
 
     def _persist_clients_change(self, config, added=(), removed=()):
         """Write the config after a hot client change made through the
