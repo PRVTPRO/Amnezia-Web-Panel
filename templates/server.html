@@ -9972,7 +9972,7 @@
             + ' data-sort-ip="' + escapeHtml(login) + '"'
             + ' data-sort-quota="' + quotaMb + '"'
             + ' data-sort-maxspeed="' + maxRate + '"'
-            + ' data-sort-rx="0" data-sort-tx="0" data-sort-handshake="0"'
+            + ' data-sort-rx="0" data-sort-tx="0" data-sort-handshake=""'
             + ' data-sort-expiry="0">'
             + '<div class="client-info">'
             + '<div class="' + avatarClass + '"'
@@ -10904,7 +10904,9 @@
                 const maxSpeed = parseFloat(userData.maxSpeed || 0) || 0;
                 const createdTimestamp = Date.parse(created) || 0;
                 const handshakeAge = parseHandshakeAgo(handshake);
-                const handshakeTimestamp = handshakeAge === null ? 0 : handshakeAge;
+                // Empty means "never handshaked" — a separate zone that
+                // sorts last; a real "Now" handshake is the valid age 0.
+                const handshakeSort = handshakeAge === null ? '' : String(handshakeAge);
                 const rxBytes = Number(userData.dataReceivedBytes) || 0;
                 const txBytes = Number(userData.dataSentBytes) || 0;
                 const totalBytes = proto === 'telemt'
@@ -10949,7 +10951,7 @@
                 const canShowConfig = proto === 'xray' || true; // always show 📄 button
 
                 listEl.innerHTML += `
-                    <div class="client-item" style="${disabledStyle}" data-state="${enabled ? 'enabled' : 'disabled'}" data-maxspeed="${maxSpeed}" data-sort-name="${escapeHtml(name)}" data-sort-created="${createdTimestamp}" data-sort-handshake="${handshakeTimestamp}" data-sort-rx="${rxBytes}" data-sort-tx="${txBytes}" data-sort-maxspeed="${maxSpeed}" data-sort-total="${totalBytes}" data-sort-ip="${escapeHtml(peerIp)}" data-sort-quota="${quotaBytes}" data-sort-expiry="${expiryTimestamp}" data-assigned-user="${client.assigned_user_id || ''}" data-server-id="${SERVER_ID}" data-protocol="${escapeHtml(proto)}" data-client-id="${escapeHtml(client.clientId).replace(/"/g, '&quot;')}" data-peer-name="${escapeHtml(name).replace(/"/g, '&quot;')}">
+                    <div class="client-item" style="${disabledStyle}" data-state="${enabled ? 'enabled' : 'disabled'}" data-maxspeed="${maxSpeed}" data-sort-name="${escapeHtml(name)}" data-sort-created="${createdTimestamp}" data-sort-handshake="${handshakeSort}" data-sort-rx="${rxBytes}" data-sort-tx="${txBytes}" data-sort-maxspeed="${maxSpeed}" data-sort-total="${totalBytes}" data-sort-ip="${escapeHtml(peerIp)}" data-sort-quota="${quotaBytes}" data-sort-expiry="${expiryTimestamp}" data-assigned-user="${client.assigned_user_id || ''}" data-server-id="${SERVER_ID}" data-protocol="${escapeHtml(proto)}" data-client-id="${escapeHtml(client.clientId).replace(/"/g, '&quot;')}" data-peer-name="${escapeHtml(name).replace(/"/g, '&quot;')}">
                         <div class="client-info">
                             <div class="client-avatar${client._online ? ' avatar-online' : ''}">${initial}</div>
                             <div>
@@ -11950,7 +11952,21 @@
             const av = a.dataset[attr] || '';
             const bv = b.dataset[attr] || '';
             let result;
-            if (field === 'name' || field === 'ip') {
+            if (field === 'handshake') {
+                // Two zones: peers with a handshake sort by age in the
+                // chosen direction; peers without one (empty sort value)
+                // always go last, whichever direction was picked. Age 0
+                // ("Now") is a real handshake and stays in the first zone.
+                const aAge = Number(av);
+                const bAge = Number(bv);
+                const aMissing = av === '' || Number.isNaN(aAge);
+                const bMissing = bv === '' || Number.isNaN(bAge);
+                if (aMissing !== bMissing) return aMissing ? 1 : -1;
+                if (!aMissing) {
+                    result = aAge - bAge;
+                    if (result) return result * direction;
+                }
+            } else if (field === 'name' || field === 'ip') {
                 result = av.localeCompare(bv, undefined, { numeric: true, sensitivity: 'base' });
             } else {
                 // Missing, empty and invalid numeric values are all zero.
