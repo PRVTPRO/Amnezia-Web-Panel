@@ -19,6 +19,78 @@
     @media (prefers-reduced-motion: reduce) {
         .conn-skeleton-block { animation: none; }
     }
+    .bulk-conn-list {
+        display: flex;
+        flex-direction: column;
+        gap: var(--space-sm);
+        max-height: 320px;
+        overflow-y: auto;
+        padding-right: var(--space-xs);
+    }
+    .bulk-conn-server {
+        padding: var(--space-md);
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius-md);
+        background: var(--bg-tertiary);
+    }
+    .bulk-conn-server-toggle,
+    .bulk-conn-protocol {
+        display: flex;
+        align-items: center;
+        gap: var(--space-sm);
+        min-height: 32px;
+        cursor: pointer;
+    }
+    .bulk-conn-server-toggle {
+        font-weight: 600;
+    }
+    .bulk-conn-server-toggle input,
+    .bulk-conn-protocol input {
+        width: 16px;
+        height: 16px;
+        flex: 0 0 auto;
+        margin: 0;
+        cursor: pointer;
+    }
+    .bulk-conn-protocols {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-xs) var(--space-md);
+        margin: var(--space-sm) 0 0 24px;
+    }
+    .bulk-conn-protocol {
+        font-size: 0.85rem;
+        font-weight: 400;
+    }
+    .bulk-conn-server-toggle input:disabled,
+    .bulk-conn-protocol input:disabled {
+        cursor: not-allowed;
+    }
+    .bulk-conn-summary {
+        margin-top: var(--space-sm);
+        color: var(--text-muted);
+        font-size: 0.85rem;
+    }
+    .bulk-conn-errors {
+        margin-top: var(--space-md);
+        padding: var(--space-md);
+        border: 1px solid var(--danger);
+        border-radius: var(--radius-md);
+        color: var(--danger);
+        font-size: 0.85rem;
+        overflow-wrap: anywhere;
+    }
+    .bulk-conn-success-icon {
+        width: 48px;
+        height: 48px;
+        margin: 0 auto var(--space-md);
+        color: var(--success);
+    }
+    .bulk-conn-success-message {
+        margin: 0;
+        text-align: center;
+        line-height: 1.6;
+    }
 </style>
 <section>
     <div class="page-header page-header--with-search">
@@ -308,6 +380,7 @@
             <select class="form-select" id="ucMode" onchange="toggleUCMode()">
                 <option value="new">{{ _('create_new_conn') }}</option>
                 <option value="existing">{{ _('link_existing_conn') }}</option>
+                <option value="bulk">{{ _('bulk_create_conn') }}</option>
             </select>
         </div>
 
@@ -325,6 +398,14 @@
             <select class="form-select" id="ucProtocol">
                 <!-- Dynamic -->
             </select>
+        </div>
+
+        <div class="form-group" id="ucBulkGroup" style="display:none;">
+            <label class="form-label">{{ _('bulk_servers_protocols_label') }}</label>
+            <div class="form-hint">{{ _('bulk_servers_protocols_hint') }}</div>
+            <div class="bulk-conn-list" id="ucBulkServers"></div>
+            <div class="bulk-conn-summary" id="ucBulkSummary" aria-live="polite"></div>
+            <div class="bulk-conn-errors hidden" id="ucBulkErrors" role="alert"></div>
         </div>
 
         <div class="form-group" id="ucExistingClientGroup" style="display:none;">
@@ -373,6 +454,21 @@
                 <span id="ucAddBtnText">{{ _('add') }}</span>
                 <div class="spinner hidden" id="ucAddSpinner"></div>
             </button>
+        </div>
+    </div>
+</div>
+
+<!-- ===== Bulk Connection Creation Result ===== -->
+<div class="modal-backdrop" id="bulkConnSuccessModal">
+    <div class="modal" style="max-width:440px;">
+        <div class="modal-header">
+            <h2 class="modal-title">{{ _('bulk_success_title') }}</h2>
+            <button class="modal-close" onclick="closeModal('bulkConnSuccessModal')" aria-label="{{ _('close') }}">×</button>
+        </div>
+        <svg class="bulk-conn-success-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.5 2.5L16 9"/></svg>
+        <p class="bulk-conn-success-message" id="bulkConnSuccessMessage" aria-live="polite"></p>
+        <div class="modal-footer">
+            <button class="btn btn-primary" onclick="closeModal('bulkConnSuccessModal')">{{ _('close') }}</button>
         </div>
     </div>
 </div>
@@ -924,6 +1020,87 @@
         if (options) options.style.display = (proto === 'telemt') ? 'block' : 'none';
     }
 
+    function getBulkConnectionTargets() {
+        return [...document.querySelectorAll('#ucBulkServers input[data-bulk-protocol]:checked')]
+            .filter(input => !input.disabled)
+            .map(input => {
+                const serverId = parseInt(input.dataset.serverId, 10);
+                return {
+                    server_id: serverId,
+                    protocol: input.dataset.bulkProtocol,
+                    server_name: serversData[serverId]?.name || `Server ${serverId + 1}`,
+                    protocol_name: (protocolLabels[serverId] || {})[input.dataset.bulkProtocol] || input.dataset.bulkProtocol,
+                };
+            });
+    }
+
+    function updateBulkConnectionSummary() {
+        const targets = getBulkConnectionTargets();
+        const serverCount = new Set(targets.map(target => target.server_id)).size;
+        document.getElementById('ucBulkSummary').textContent = _('bulk_selected_summary')
+            .replace('{}', targets.length).replace('{}', serverCount);
+        if (document.getElementById('ucMode').value === 'bulk') {
+            const hasTelemt = targets.some(target => target.protocol === 'telemt');
+            document.getElementById('ucTelemtOptions').style.display = hasTelemt ? 'block' : 'none';
+        }
+    }
+
+    function renderBulkConnectionServers() {
+        const container = document.getElementById('ucBulkServers');
+        container.innerHTML = serversData.map((server, serverId) => {
+            const protocols = Object.entries(server.protocols || {})
+                .filter(([key, info]) => info.installed && key !== 'exit');
+            if (!protocols.length) return '';
+            const serverLabel = [server.name, server.host].filter(Boolean).join(' — ');
+            return `
+                <div class="bulk-conn-server">
+                    <label class="bulk-conn-server-toggle">
+                        <input type="checkbox" data-bulk-server="${serverId}">
+                        <span>${escapeHtml(serverLabel)}</span>
+                    </label>
+                    <div class="bulk-conn-protocols">
+                        ${protocols.map(([key]) => `
+                            <label class="bulk-conn-protocol">
+                                <input type="checkbox" data-bulk-protocol="${escapeHtml(key)}" data-server-id="${serverId}">
+                                <span>${escapeHtml((protocolLabels[serverId] || {})[key] || key)}</span>
+                            </label>
+                        `).join('')}
+                    </div>
+                </div>
+            `;
+        }).join('');
+        if (!container.querySelector('[data-bulk-server]')) {
+            container.innerHTML = `<div class="client-meta">${escapeHtml(_('bulk_no_servers'))}</div>`;
+        }
+        document.getElementById('ucBulkErrors').classList.add('hidden');
+        document.getElementById('ucBulkErrors').textContent = '';
+        updateBulkConnectionSummary();
+    }
+
+    document.getElementById('ucBulkServers').addEventListener('change', (event) => {
+        const input = event.target;
+        const container = document.getElementById('ucBulkServers');
+        if (input.matches('[data-bulk-server]')) {
+            const serverId = input.dataset.bulkServer;
+            container.querySelectorAll('input[data-bulk-protocol]').forEach(protocolInput => {
+                if (protocolInput.dataset.serverId === serverId && !protocolInput.disabled) {
+                    protocolInput.checked = input.checked;
+                }
+            });
+        } else if (input.matches('[data-bulk-protocol]')) {
+            const serverId = input.dataset.serverId;
+            const serverInput = [...container.querySelectorAll('input[data-bulk-server]')]
+                .find(item => item.dataset.bulkServer === serverId);
+            const protocolInputs = [...container.querySelectorAll('input[data-bulk-protocol]')]
+                .filter(item => item.dataset.serverId === serverId && !item.disabled);
+            if (serverInput) serverInput.checked = protocolInputs.some(item => item.checked);
+        }
+        const errors = document.getElementById('ucBulkErrors');
+        errors.classList.add('hidden');
+        errors.textContent = '';
+        updateBulkConnectionSummary();
+    });
+
     document.getElementById('ucServer').addEventListener('change', (e) => {
         updateProtocols(e.target.value, 'ucProtocol');
         if (document.getElementById('ucMode').value === 'existing') {
@@ -1072,22 +1249,30 @@
         updateProtocols(serverEl.value, 'ucProtocol');
         const protoEl = document.getElementById('ucProtocol');
         if (prefs && [...protoEl.options].some(o => o.value === prefs.protocol)) protoEl.value = prefs.protocol;
+        if (modeEl.value === 'bulk') renderBulkConnectionServers();
         toggleUCMode();
         openModal('addUserConnModal');
     }
 
     function toggleUCMode() {
         const mode = document.getElementById('ucMode').value;
-        const existingGroup = document.getElementById('ucExistingClientGroup');
-        const ucAddBtnText = document.getElementById('ucAddBtnText');
+        const isBulk = mode === 'bulk';
+        const isExisting = mode === 'existing';
+        document.getElementById('ucExistingClientGroup').style.display = isExisting ? 'block' : 'none';
+        document.getElementById('ucBulkGroup').style.display = isBulk ? 'block' : 'none';
+        document.getElementById('ucServerGroup').style.display = isBulk ? 'none' : '';
+        document.getElementById('ucProtoGroup').style.display = isBulk ? 'none' : '';
+        document.getElementById('ucAddBtnText').textContent = isBulk
+            ? _('bulk_create_btn') : (isExisting ? _('linking') : _('add'));
 
-        if (mode === 'existing') {
-            existingGroup.style.display = 'block';
-            ucAddBtnText.textContent = _('linking');
-            fetchExistingClients();
+        if (isBulk) {
+            if (!document.getElementById('ucBulkServers').children.length) {
+                renderBulkConnectionServers();
+            }
+            updateBulkConnectionSummary();
         } else {
-            existingGroup.style.display = 'none';
-            ucAddBtnText.textContent = _('add');
+            updateTelemtOptions('ucProtocol', 'ucTelemtOptions');
+            if (isExisting) fetchExistingClients();
         }
     }
 
@@ -1110,6 +1295,105 @@
         } catch (err) {
             select.innerHTML = `<option value="">${_('error')}: ${escapeHtml(err.message)}</option>`;
         }
+    }
+
+    function getBulkCreateOperationId(operationKey) {
+        let operationId = sessionStorage.getItem(operationKey);
+        if (operationId) return operationId;
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        bytes[6] = (bytes[6] & 15) | 64;
+        bytes[8] = (bytes[8] & 63) | 128;
+        const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+        operationId = `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+        sessionStorage.setItem(operationKey, operationId);
+        return operationId;
+    }
+
+    function markBulkTargetCreated(target) {
+        const container = document.getElementById('ucBulkServers');
+        const input = [...container.querySelectorAll('input[data-bulk-protocol]')]
+            .find(item => item.dataset.serverId === String(target.server_id)
+                && item.dataset.bulkProtocol === target.protocol);
+        if (input) {
+            input.checked = false;
+            input.disabled = true;
+        }
+        const serverInput = [...container.querySelectorAll('input[data-bulk-server]')]
+            .find(item => item.dataset.bulkServer === String(target.server_id));
+        if (serverInput) {
+            serverInput.checked = [...container.querySelectorAll('input[data-bulk-protocol]')]
+                .some(item => item.dataset.serverId === String(target.server_id)
+                    && !item.disabled && item.checked);
+        }
+    }
+
+    async function doBulkAddUserConnections(text) {
+        const targets = getBulkConnectionTargets();
+        if (!targets.length) throw new Error(_('bulk_select_target'));
+        const name = document.getElementById('ucName').value || 'VPN Connection';
+        const failures = [];
+        let created = 0;
+
+        for (let index = 0; index < targets.length; index++) {
+            const target = targets[index];
+            text.textContent = _('bulk_creating_progress')
+                .replace('{}', index + 1).replace('{}', targets.length);
+            const body = {
+                server_id: target.server_id,
+                protocol: target.protocol,
+                name,
+            };
+            if (target.protocol === 'telemt') {
+                body.telemt_quota = document.getElementById('ucTelemtQuota').value || null;
+                body.telemt_max_ips = parseInt(document.getElementById('ucTelemtMaxIps').value) || null;
+                body.telemt_expiry = document.getElementById('ucTelemtExpiry').value || null;
+                body.telemt_secret = document.getElementById('ucTelemtSecret').value || null;
+                body.telemt_ad_tag = document.getElementById('ucTelemtAdTag').value || null;
+                body.telemt_max_conns = parseInt(document.getElementById('ucTelemtMaxConns').value) || null;
+            }
+
+            // A separate stable identity per target makes retrying a timed-out
+            // bulk run safe without deduplicating different servers/protocols.
+            const operationKey = 'peer-create:' + JSON.stringify([
+                currentUserId, body.server_id, body.protocol, body.name]);
+            try {
+                body.operation_id = getBulkCreateOperationId(operationKey);
+            } catch (e) { /* Backend uses a stable request identity fallback. */ }
+
+            try {
+                await apiCall(`/api/users/${currentUserId}/connections/add`, 'POST', body);
+                try { sessionStorage.removeItem(operationKey); } catch (e) {}
+                created++;
+                markBulkTargetCreated(target);
+                updateBulkConnectionSummary();
+            } catch (error) {
+                failures.push({ ...target, message: error.message });
+            }
+        }
+
+        refreshUsersList();
+        const connsModal = document.getElementById('userConnsModal');
+        if (connsModal.classList.contains('active') && currentConnsUserId === currentUserId) {
+            viewUserConnections(currentConnsUserId, currentConnsUsername, true);
+        }
+
+        if (!failures.length) {
+            closeModal('addUserConnModal');
+            document.getElementById('bulkConnSuccessMessage').textContent =
+                _('bulk_success_message').replace('{}', created);
+            // Bulk results deliberately omit configs, keys and QR codes.
+            openModal('bulkConnSuccessModal');
+            return;
+        }
+
+        const summary = _('bulk_partial_message')
+            .replace('{}', created).replace('{}', failures.length);
+        const errors = document.getElementById('ucBulkErrors');
+        errors.innerHTML = `<div>${escapeHtml(summary)}</div>` + failures.map(failure => `
+            <div>${escapeHtml(`${failure.server_name} / ${failure.protocol_name}: ${failure.message}`)}</div>
+        `).join('');
+        errors.classList.remove('hidden');
+        showToast(summary, 'error');
     }
 
 
@@ -1136,6 +1420,11 @@
                     mode, server: document.getElementById('ucServer').value, protocol: body.protocol
                 }));
             } catch (e) {}
+
+            if (mode === 'bulk') {
+                await doBulkAddUserConnections(text);
+                return;
+            }
 
             if (mode === 'existing') {
                 const selected = [...document.getElementById('ucExistingClient').selectedOptions]
@@ -1213,7 +1502,8 @@
             showToast(`${_('error')}: ` + err.message, 'error');
         } finally {
             btn.disabled = false;
-            text.textContent = _('create');
+            text.textContent = mode === 'bulk'
+                ? _('bulk_create_btn') : (mode === 'existing' ? _('add') : _('create'));
             spinner.classList.add('hidden');
         }
     }
