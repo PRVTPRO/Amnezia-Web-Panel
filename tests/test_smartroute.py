@@ -72,6 +72,7 @@ class FakeSSH:
         self.hs_source_text = ''
         self.hs_source_rc = 1
         self.hs_installed = True
+        self.list_ready_text = '8000\n'
 
     def _host_status_reply(self, cmd):
         match = re.search(r'p="(@@SMARTR_[^"]+@@)"', cmd)
@@ -115,10 +116,10 @@ class FakeSSH:
             return self.forced_text, '', 0
         if f'cat {SMARTR_MERGED} ' in cmd:
             return self.merged_text, '', 0
-        if 'for f in /etc/smartroute/ru_v4.cidr' in cmd:
+        if 'for f in /etc/smartroute/ru_v4.cidr' in cmd and '[ -r "$f" ]' in cmd:
             return self.counts_text, '', 0
-        if f'wc -l < {SMARTR_V4}' in cmd:
-            return '8000\n', '', 0
+        if f'for f in {SMARTR_V4} {SMARTR_MERGED}' in cmd and 'best=0' in cmd:
+            return self.list_ready_text, '', 0
         if f'cat {SMARTR_STATUS} ' in cmd:
             return ('{"prefixes_v4": 8000, "prefixes_v6": 300, "source_v4": "ipdeny", '
                     '"updated_at": "2026-10-14T10:00:00", "error": null}'), '', 0
@@ -674,6 +675,8 @@ class UpdateScriptTests(unittest.TestCase):
         self.assertIn(f'SMARTR_SCRIPT_VERSION={SMARTR_SCRIPT_VERSION}', self.script)
         self.assertIn('--build-only', self.script)
         self.assertIn('--apply-only', self.script)
+        self.assertIn('fh.write("\\n")', self.script)
+        self.assertIn('write_status apply', self.script)
         proc = subprocess.run(['bash', '-n'], input=self.script, text=True,
                               capture_output=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -1097,21 +1100,52 @@ class ManagerFlowTests(unittest.TestCase):
         self.assertFalse(status['timer_armed'])
         self.assertEqual(status['next_run'], '')
 
-    def test_host_status_uses_base_readiness_not_merged_size(self):
+    def test_host_status_uses_active_merged_readiness_when_present(self):
         ssh = FakeSSH()
         ssh.counts_text = '999\n5000\n0\n100\n'
         status = SmartRouteManager(ssh).host_status()
+        self.assertTrue(status['base_ready'])
+        self.assertNotIn('base RU list is not ready', status['degraded_reasons'])
+
+        ssh = FakeSSH()
+        ssh.counts_text = '8000\n999\n0\n100\n'
+        status = SmartRouteManager(ssh).host_status()
         self.assertFalse(status['base_ready'])
         self.assertIn('base RU list is not ready', status['degraded_reasons'])
-        self.assertNotIn('merged RU list is not ready', status['degraded_reasons'])
+
+    def test_host_status_falls_back_to_base_when_merged_absent(self):
+        ssh = FakeSSH()
+        ssh.counts_text = '8000\nERROR\n0\nERROR\n'
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(status['base_prefixes_v4'], 8000)
+        self.assertIsNone(status['merged_v4'])
+        self.assertFalse(status['counts_error'])
+        self.assertTrue(status['base_ready'])
+        self.assertNotIn('prefix list counts are unavailable',
+                         status['degraded_reasons'])
+        self.assertNotIn('base RU list is not ready', status['degraded_reasons'])
 
     def test_host_status_unarmed_timer_is_stale(self):
         # "Active" but no next elapse: exactly the host-a case, the card must warn.
         ssh = FakeSSH()
-        ssh.counts_text = '1000\n1\n0\n100\n'
+        ssh.counts_text = '1000\n1000\n0\n100\n'
         status = SmartRouteManager(ssh).host_status()
         self.assertTrue(status['base_ready'])
         self.assertNotIn('base RU list is not ready', status['degraded_reasons'])
+
+    def test_list_ready_accepts_merged_list_without_legacy_base(self):
+        ssh = FakeSSH()
+        ssh.list_ready_text = '12084\n'
+        mgr = SmartRouteManager(ssh)
+        self.assertTrue(mgr.list_ready())
+        command = ssh.sudo_commands[-1]
+        self.assertIn(SMARTR_V4, command)
+        self.assertIn(SMARTR_MERGED, command)
+
+    def test_list_ready_rejects_small_list(self):
+        ssh = FakeSSH()
+        ssh.list_ready_text = '999\n'
+        self.assertFalse(SmartRouteManager(ssh).list_ready())
 
     def test_host_status_count_read_error_is_unknown_not_zero(self):
         ssh = FakeSSH()
@@ -1560,12 +1594,33 @@ class ApplyOnlyBehaviorTests(unittest.TestCase):
             script = self._render(build_update_script())
             proc = self._run(script, ['--apply-only'], root,
                              self._stubs(root, exec_rc=1))
-            status = json.loads((directory / 'status.json').read_text())
+            raw = (directory / 'status.json').read_bytes()
+            status = json.loads(raw.decode('utf-8'))
             calls = (root / 'docker.calls').read_text()
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(status.get('error'), 'apply-only failed')
+        self.assertTrue(raw.endswith(b'\n'))
         self.assertIn('cp ', calls)
         self.assertIn('exec ', calls)
+
+    def test_apply_success_writes_newline_and_clears_stale_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            directory = self._prepare(root)
+            (directory / 'status.json').write_text(
+                '{"error": "apply-only failed", "prefixes_v4": 0, '
+                '"updated_at": "2026-12-21T20:11:03"}', encoding='utf-8')
+            script = self._render(build_update_script())
+            proc = self._run(script, ['--apply-only'], root, self._stubs(root))
+            raw = (directory / 'status.json').read_bytes()
+            status = json.loads(raw.decode('utf-8'))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(raw.endswith(b'\n'))
+        self.assertIsNone(status.get('error'))
+        self.assertEqual(status.get('prefixes_v4'), 1)
+        self.assertEqual(status.get('merged_v4'), 1)
+        # apply-only не скачивает список, поэтому дату обновления списка не трогает
+        self.assertEqual(status.get('updated_at'), '2026-12-21T20:11:03')
 
 
 class AggregatorSyncBehaviorTests(unittest.TestCase):
