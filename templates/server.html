@@ -6436,8 +6436,8 @@
         return `<span class="badge badge-${tone}">${HEADER_BADGE_ICONS[icon] || ''} ${text}</span>`;
     }
 
-    async function checkServer(forcePlugins, boot) {
-        setInstalledAppsLoading(true);
+    async function checkServer(forcePlugins, boot, silent) {
+        if (!silent) setInstalledAppsLoading(true);
         // Every other probe is started by the queue after this request
         // answers: loadRknBlock/loadWarpStatus/loadAwgPluginStatus/
         // loadSmartRouteStatus used to start here, in parallel with /check,
@@ -6503,7 +6503,7 @@
                     ProbeQueue.background('connections', 10, () => loadConnections(), 25000);
                 }
             }
-            updateStatusCounts(data.protocols || {});
+            updateStatusCounts(data.protocols || {}, silent);
             if (!boot) {
                 // Базовая версия обновляла хостовые карточки при КАЖДОМ
                 // checkServer(). Стартовая проверка (boot) получает те же три
@@ -6522,35 +6522,39 @@
                 // проверка не состоялась бы (приоритет 95 — после карточек).
                 ProbeQueue.background('plugin', 95, () => loadAwgPluginStatus(true), 30000, true);
             }
-            if (data.cached) {
+            if (data.cached && !silent) {
                 // The grid is already painted from the panel snapshot: run the
                 // fresh check in the background. Its answer has no `cached`
                 // flag, so there is no second round.
                 // Принудительная проба плагинов уже поставлена ручной
                 // проверкой: свежий /check не должен ставить её второй раз.
-                ProbeQueue.background('check-fresh', 96, () => checkServer(false), 120000)
+                ProbeQueue.background('check-fresh', 96, () => checkServer(false, false, true), 120000)
                     .catch(error => console.warn('Fresh server check failed:', error));
-            } else {
+            } else if (!silent) {
                 showToast(_('server_check_complete'), 'success');
             }
         } catch (err) {
-            showToast(_('error') + ': ' + err.message, 'error');
-            const statusDiv = document.getElementById('serverStatus');
-            const badges = document.getElementById('statusBadges');
-            statusDiv.classList.remove('hidden');
-            badges.innerHTML = `<span class="badge badge-danger">${HEADER_BADGE_ICONS.error} ${_('server_connection_error')}</span>`;
+            if (silent) {
+                console.warn('Background server check failed:', err);
+            } else {
+                showToast(_('error') + ': ' + err.message, 'error');
+                const statusDiv = document.getElementById('serverStatus');
+                const badges = document.getElementById('statusBadges');
+                statusDiv.classList.remove('hidden');
+                badges.innerHTML = `<span class="badge badge-danger">${HEADER_BADGE_ICONS.error} ${_('server_connection_error')}</span>`;
+            }
         } finally {
             // Do not await the probe here: on the error path /check may have
             // thrown before the settle above, and a slow probe must not keep
             // the spinner and the retry button blocked.
-            setInstalledAppsLoading(false);
+            if (!silent) setInstalledAppsLoading(false);
             applyInstalledAppsVisibility();
         }
     }
 
-    function updateStatusCounts(protocols) {
+    function updateStatusCounts(protocols, silent) {
         currentProtocolStatus = protocols || {};
-        setInstalledAppsLoading(false);
+        if (!silent) setInstalledAppsLoading(false);
         installedProtocols = {};
         MARKETPLACE_APPS.forEach(app => {
             installedProtocols[app.proto] = isAppInstalled(currentProtocolStatus[app.proto]);
