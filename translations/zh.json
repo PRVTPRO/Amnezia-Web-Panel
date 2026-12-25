@@ -99,6 +99,8 @@
   "port_xray_hint": "推荐端口: 443。请确保未被其他 Web 服务器使用。",
   "xray_transport": "传输方式",
   "xray_transport_xhttp": "XHTTP + Reality（推荐）",
+  "xray_transport_xhttp_cdn": "XHTTP + TLS（CDN）",
+  "xray_cdn_hint": "需要域名，以及由此服务器上的 NGINX 模块签发的证书。将启用 packet-up、填充混淆和 VLESS Encryption。请将 CDN 配置为通过 HTTPS 连接源站，并确认其条款允许代理流量。",
   "xray_transport_tcp": "TCP + REALITY + Vision",
   "xray_transport_hint": "XHTTP 通过 HTTP/2 传输 VLESS，支持 REALITY 和连接池，但不保证无法被检测。TCP + REALITY + Vision 仍是完整支持的直连传输方案。",
   "xray_domain": "域名 (SNI)",

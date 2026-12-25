@@ -72,6 +72,42 @@ def _xhttp_extra():
     }
 
 
+def _xhttp_cdn_extra():
+    """Client/server XHTTP settings for a TLS-terminating CDN.
+
+    The CDN can inspect HTTP, so the default Referer/x_padding marker, UUID
+    session identifiers, and sequential path components are deliberately not
+    used. VLESS Encryption is enabled separately by the installer.
+    """
+    return {
+        "headers": {
+            "User-Agent": "firefox",
+            "Accept": "application/json, text/plain, */*",
+            "X-Requested-With": "XMLHttpRequest",
+        },
+        "xPaddingBytes": _random_range(100, 300, 500, 900),
+        "xPaddingObfsMode": True,
+        "xPaddingMethod": "tokenish",
+        "xPaddingPlacement": "header",
+        "xPaddingHeader": "X-Trace-Token",
+        "sessionIDPlacement": "cookie",
+        "sessionIDKey": "_session_id",
+        "sessionIDTable": "Base62",
+        "sessionIDLength": _random_range(24, 24, 8, 8),
+        "seqPlacement": "header",
+        "seqKey": "X-Request-Sequence",
+        # Stay below the 1 MiB request-body limit imposed by some CDNs.
+        "scMaxEachPostBytes": _random_range(128 * 1000, 256 * 1000, 64 * 1000, 128 * 1000),
+        # When any xmux knob is explicit, the core no longer fills in the
+        # others. Specify a complete, small connection pool.
+        "xmux": {
+            "maxConnections": "1-2",
+            "hMaxRequestTimes": _shifted_range(600, 900, 50, 100),
+            "hMaxReusableSecs": _shifted_range(1800, 3000, 150, 350),
+        },
+    }
+
+
 def _stream_transport(stream):
     """Return the canonical transport name for current and legacy configs.
 
@@ -282,6 +318,39 @@ class XrayManager:
 
     def _config_path(self):
         return f'{self._config_dir()}/server.json'
+
+    @staticmethod
+    def _cdn_certificate_files(domain):
+        """Container paths for the certificate issued by the NGINX module."""
+        base = f'/etc/letsencrypt/live/{domain}'
+        return f'{base}/fullchain.pem', f'{base}/privkey.pem'
+
+    def _require_cdn_certificate(self, domain):
+        """Fail before touching an existing installation if TLS is not ready."""
+        cert, key = self._cdn_certificate_files(domain)
+        host_cert = '/opt/amnezia/nginx/letsencrypt' + cert.removeprefix('/etc/letsencrypt')
+        host_key = '/opt/amnezia/nginx/letsencrypt' + key.removeprefix('/etc/letsencrypt')
+        _, err, code = self.ssh.run_sudo_command(
+            f'test -s {shlex.quote(host_cert)} && test -s {shlex.quote(host_key)}')
+        if code != 0:
+            raise RuntimeError(
+                f'XHTTP CDN requires an existing NGINX certificate for {domain}: '
+                f'{host_cert} and {host_key} must be readable')
+
+    def _uses_cdn_certificate(self):
+        """Whether recreation must retain the read-only certificate mount."""
+        config = self._get_server_json() or {}
+        try:
+            inbound = next(b for b in config.get('inbounds', [])
+                           if b.get('protocol') == 'vless')
+            stream = inbound.get('streamSettings', {}) or {}
+            certificates = (stream.get('tlsSettings', {}) or {}).get('certificates') or []
+            return stream.get('security') == 'tls' and any(
+                str(item.get('certificateFile', '')).startswith('/etc/letsencrypt/')
+                and str(item.get('keyFile', '')).startswith('/etc/letsencrypt/')
+                for item in certificates if isinstance(item, dict))
+        except (AttributeError, StopIteration):
+            return False
 
     def _list_xray_files(self):
         """List filenames in the on-disk Xray config directory."""
@@ -714,13 +783,16 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         port = validate_port(port)
         bind = f"{ingress_ip}:" if ingress_ip else ""
         mapping = f"{bind}{port}:{port}"
+        cert_mount = (
+            '-v /opt/amnezia/nginx/letsencrypt:/etc/letsencrypt:ro \\\n'
+            if self._uses_cdn_certificate() else '')
         return f"""docker run -d \\
 --restart always \\
 {PRIVILEGES} \\
 -p {shlex.quote(mapping + '/tcp')} \\
 -p {shlex.quote(mapping + '/udp')} \\
 -v {self._config_dir()}:{self._config_dir()} \\
---name {self.container_name} \\
+{cert_mount}--name {self.container_name} \\
 {self.image_name}"""
 
     def recreate_container(self, ingress_ip=None):
@@ -777,19 +849,22 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
                          ingress_ip=None, vless_encryption=None):
         """Full installation of Xray.
 
-        transport: 'tcp' keeps the legacy TCP+Vision preset, 'xhttp' moves
-        the traffic onto the XHTTP transport (plain HTTP/2 requests). New
-        XHTTP installs default to VLESS Encryption so Vision can be used from
-        the first issued link; callers can opt out for incompatible clients.
+        transport: 'tcp' keeps TCP+Reality+Vision, 'xhttp' selects direct
+        XHTTP+Reality, and 'xhttp-cdn' selects XHTTP+TLS behind a CDN.
         """
-        if transport not in ('tcp', 'xhttp'):
+        if transport not in ('tcp', 'xhttp', 'xhttp-cdn'):
             raise ValueError(f"Unsupported Xray transport: {transport}")
         if vless_encryption is None:
             vless_encryption = transport == 'xhttp'
-        if vless_encryption and transport != 'xhttp':
+        if vless_encryption and transport not in ('xhttp', 'xhttp-cdn'):
             raise ValueError("VLESS Encryption requires the XHTTP transport")
         from managers.port_validation import validate_port
         port = validate_port(port)
+        if transport == 'xhttp-cdn':
+            from managers.nginx_manager import NginxManager
+            site_name = NginxManager(self.ssh)._validate_domain(site_name)
+            # This preflight intentionally precedes removal of a working core.
+            self._require_cdn_certificate(site_name)
         # Resolve the architecture BEFORE touching the old container: an
         # unknown machine must fail while the working install is still there.
         _machine, arch = self._release_arch()
@@ -840,7 +915,7 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         short_id = out_sid.strip()
 
         vlessenc_pair = None
-        if vless_encryption:
+        if vless_encryption or transport == 'xhttp-cdn':
             # The container is not running yet: mint the pair in the image so
             # the very first server.json and every later link share it.
             out_enc, err_enc, code_enc = self.ssh.run_sudo_command(
@@ -859,7 +934,23 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         }
         # XHTTP presents the traffic as ordinary HTTP/2 requests instead of
         # a raw TCP stream; the path is randomized per install as well.
-        if transport == 'xhttp':
+        if transport == 'xhttp-cdn':
+            cert, key = self._cdn_certificate_files(site_name)
+            stream_settings = {
+                "network": "xhttp",
+                "security": "tls",
+                "xhttpSettings": {
+                    "path": '/' + uuid.uuid4().hex,
+                    "host": site_name,
+                    "mode": "packet-up",
+                    "extra": _xhttp_cdn_extra(),
+                },
+                "tlsSettings": {
+                    "alpn": ["h2", "http/1.1"],
+                    "certificates": [{"certificateFile": cert, "keyFile": key}],
+                },
+            }
+        elif transport == 'xhttp':
             stream_settings = {
                 "network": "xhttp",
                 "security": "reality",
@@ -938,6 +1029,10 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         # the key itself: root-only from the moment they land.
         self.ssh.upload_file_sudo(json.dumps(server_json, indent=2),
                                   f"{config_dir}/server.json", mode=CONFIG_MODE)
+        if vless_pair:
+            self.ssh.upload_file_sudo(
+                json.dumps({'decryption': vless_pair[0], 'encryption': vless_pair[1]}, indent=2),
+                f"{config_dir}/{VLESS_ENC_KEY_FILE}", mode=CONFIG_MODE)
         # Native layout — separate key files matching the official Amnezia client install.
         # Everything lands in THIS instance's config_dir: a second instance
         # (xray__2 -> /opt/amnezia/xray-2) must not share the base keys.
@@ -1432,10 +1527,15 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         try:
             ib = next(b for b in config.get('inbounds', []) if b.get('protocol') == 'vless')
             port = ib.get('port')
-            rs = ib.get('streamSettings', {}).get('realitySettings', {}) or {}
+            stream = ib.get('streamSettings', {}) or {}
+            rs = stream.get('realitySettings', {}) or {}
             names = rs.get('serverNames') or []
             if names:
                 site_name = names[0]
+            elif stream.get('security') == 'tls':
+                tls = stream.get('tlsSettings', {}) or {}
+                xhttp = stream.get('xhttpSettings', {}) or {}
+                site_name = tls.get('serverName') or xhttp.get('host')
         except StopIteration:
             pass
 
@@ -1761,13 +1861,20 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         config = self._get_server_json()
         sni = meta.get('site_name', 'yahoo.com')
         stream = {}
+        security = 'reality'
         settings_node = {}
         runtime_flow = ''
         if config:
             try:
                 inbound = config['inbounds'][0]
                 stream = inbound.get('streamSettings', {}) or {}
-                sni = stream['realitySettings']['serverNames'][0]
+                security = stream.get('security') or 'reality'
+                if security == 'tls':
+                    tls = stream.get('tlsSettings', {}) or {}
+                    xhttp = stream.get('xhttpSettings', {}) or {}
+                    sni = tls.get('serverName') or xhttp.get('host') or sni
+                else:
+                    sni = stream['realitySettings']['serverNames'][0]
                 settings_node = inbound.get('settings', {}) or {}
                 runtime_flow = next((c.get('flow', '') for c in settings_node.get('clients', [])
                                      if c.get('id') == client_id), '')
@@ -1783,14 +1890,21 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         # an unknown value (hand-edited data.json) falls back instead of
         # reaching the link.
         fp = fingerprint if fingerprint in XRAY_FINGERPRINTS else XRAY_DEFAULT_FINGERPRINT
-        params = [
-            "security=reality",
-            f"pbk={meta['public_key']}",
-            f"sni={urllib.parse.quote(sni, safe='')}",
-            f"fp={fp}",
-            f"sid={meta['short_id']}",
-            "spx=%2F",
-        ]
+        if security == 'tls':
+            params = [
+                "security=tls",
+                f"sni={urllib.parse.quote(sni, safe='')}",
+                f"fp={fp}",
+            ]
+        else:
+            params = [
+                "security=reality",
+                f"pbk={meta['public_key']}",
+                f"sni={urllib.parse.quote(sni, safe='')}",
+                f"fp={fp}",
+                f"sid={meta['short_id']}",
+                "spx=%2F",
+            ]
 
         if network == 'xhttp':
             settings = _xhttp_settings(stream)
@@ -1833,10 +1947,12 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         name = client.get('userData', {}).get('clientName', 'vpn')
         encoded_name = urllib.parse.quote(name)
 
+        # CDN clients connect to the public domain, not to the origin IP.
+        link_host = sni if security == 'tls' else server_host
         url = (
             # meta.json is synced from the live server.json, so it beats the
             # port the panel remembers; an explicit public port beats both.
-            f"vless://{client_id}@{server_host}:{public_port or meta.get('port', port)}"
+            f"vless://{client_id}@{link_host}:{public_port or meta.get('port', port)}"
             f"?{'&'.join(params)}#{encoded_name}"
         )
         return url
@@ -1889,22 +2005,21 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
 
     @staticmethod
     def _parse_vlessenc_output(out):
-        """Parse JSON and legacy text emitted by `xray vlessenc`."""
+        """Parse JSON and human-readable output from current/older cores."""
         try:
             data = json.loads(out)
-        except ValueError:
+        except (TypeError, ValueError):
             data = None
         if isinstance(data, dict) and data.get('decryption') and data.get('encryption'):
             return str(data['decryption']), str(data['encryption'])
-        decryption = re.search(r'decryption["\s:]+([^\s"]+)', out)
-        encryption = re.search(r'encryption["\s:]+([^\s"]+)', out)
+        decryption = re.search(r'decryption["\s:]+([^\s"]+)', out or '')
+        encryption = re.search(r'encryption["\s:]+([^\s"]+)', out or '')
         if decryption and encryption:
             return decryption.group(1), encryption.group(1)
         raise RuntimeError('could not parse the vlessenc output')
 
     def _generate_vlessenc_pair(self):
-        """Run `xray vlessenc` and return (decryption, encryption) - the
-        matched server/client strings it prints."""
+        """Run `xray vlessenc` and return (decryption, encryption)."""
         out, err, code = self.ssh.run_sudo_command(
             f"docker exec {self.container_name} /usr/bin/xray vlessenc")
         if code != 0 or not (out or '').strip():

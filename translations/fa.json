@@ -99,6 +99,8 @@
   "port_xray_hint": "پورت پیشنهادی: 443. مطمئن شوید توسط وب‌سرور دیگری اشغال نشده باشد.",
   "xray_transport": "ترنسپورت",
   "xray_transport_xhttp": "XHTTP + Reality (پیشنهادی)",
+  "xray_transport_xhttp_cdn": "XHTTP + TLS (CDN)",
+  "xray_cdn_hint": "به دامنه‌ای نیاز است که گواهی آن قبلاً توسط ماژول NGINX روی همین سرور صادر شده باشد. حالت packet-up، پنهان‌سازی padding و VLESS Encryption فعال می‌شوند. CDN را برای اتصال HTTPS به مبدأ پیکربندی کنید و مطمئن شوید قوانین آن ترافیک پروکسی را مجاز می‌داند.",
   "xray_transport_tcp": "TCP + REALITY + Vision",
   "xray_transport_hint": "XHTTP ترافیک VLESS را از طریق HTTP/2 منتقل می‌کند و از REALITY و مخزن اتصال‌ها پشتیبانی می‌کند، اما شناسایی‌ناپذیری را تضمین نمی‌کند. TCP + REALITY + Vision همچنان یک گزینه کامل و پشتیبانی‌شده برای اتصال مستقیم است.",
   "xray_domain": "دامنه (SNI)",

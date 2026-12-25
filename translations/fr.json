@@ -99,6 +99,8 @@
   "port_xray_hint": "Port recommandé : 443. Assurez-vous qu'il n'est pas utilisé par un serveur web.",
   "xray_transport": "Transport",
   "xray_transport_xhttp": "XHTTP + Reality (recommandé)",
+  "xray_transport_xhttp_cdn": "XHTTP + TLS (CDN)",
+  "xray_cdn_hint": "Nécessite un domaine dont le certificat a déjà été émis par le module NGINX sur ce serveur. Active packet-up, l'obfuscation du remplissage et VLESS Encryption. Configurez le CDN pour joindre l'origine en HTTPS et vérifiez que ses conditions autorisent le trafic proxy.",
   "xray_transport_tcp": "TCP + REALITY + Vision",
   "xray_transport_hint": "XHTTP transporte VLESS sur HTTP/2 et prend en charge REALITY et le multiplexage des connexions, sans garantir l'indétectabilité. TCP + REALITY + Vision reste une option de transport direct pleinement prise en charge.",
   "xray_domain": "Domaine (SNI)",

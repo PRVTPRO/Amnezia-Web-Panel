@@ -100,6 +100,8 @@
   "port_xray_hint": "Default port: 443 (recommended for Xray). Make sure it's not taken by another web server.",
   "xray_transport": "Transport",
   "xray_transport_xhttp": "XHTTP + Reality (recommended)",
+  "xray_transport_xhttp_cdn": "XHTTP + TLS (CDN)",
+  "xray_cdn_hint": "Requires a domain with a certificate already issued by the NGINX module on this server. Enables packet-up, padding obfuscation, and VLESS Encryption. Configure the CDN to connect to the origin over HTTPS and check that its terms allow proxy traffic.",
   "xray_transport_tcp": "TCP + REALITY + Vision",
   "xray_transport_hint": "XHTTP carries VLESS over HTTP/2 and supports REALITY and connection pooling, but does not guarantee undetectability. TCP + REALITY + Vision remains a fully supported direct-transport option.",
   "xray_domain": "Domain (SNI)",
