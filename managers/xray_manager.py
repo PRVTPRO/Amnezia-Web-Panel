@@ -399,6 +399,41 @@ class XrayManager:
                 % (machine or 'unknown', ', '.join(sorted(XRAY_ARCH_ZIPS))))
         return machine, arch
 
+    def _custom_container_networks(self):
+        """User-defined networks attached to the live container.
+
+        `docker run` always starts the replacement on the default bridge.
+        Additional attachments are not part of the image or the config volume,
+        so capture them before removing the old container. In particular,
+        self-steal Reality uses amnezia-selfsteal-net to resolve the NGINX
+        container name; losing it leaves the VPN connected but without data.
+        """
+        out, err, code = self.ssh.run_sudo_command(
+            f"docker inspect --format '{{{{json .NetworkSettings.Networks}}}}' "
+            f"{shlex.quote(self.container_name)}")
+        if code != 0:
+            raise RuntimeError(
+                f"Could not read the container networks: {_why(err, code)}")
+        try:
+            networks = json.loads((out or '').strip() or '{}')
+        except ValueError as exc:
+            raise RuntimeError('Could not parse the container networks') from exc
+        if not isinstance(networks, dict):
+            raise RuntimeError('Could not parse the container networks')
+        return sorted(name for name in networks
+                      if name not in ('bridge', 'host', 'none'))
+
+    def _restore_container_networks(self, networks):
+        """Reattach networks captured before a container recreation."""
+        for network in networks:
+            _, err, code = self.ssh.run_sudo_command(
+                f"docker network connect {shlex.quote(network)} "
+                f"{shlex.quote(self.container_name)}")
+            if code != 0:
+                raise RuntimeError(
+                    f"Could not reconnect Docker network {network}: "
+                    f"{_why(err, code)}")
+
     def _wait_for_core(self, target_version=None, timeout_sec=30):
         """One bounded remote poll for a freshly started core.
 
@@ -464,7 +499,9 @@ class XrayManager:
         """Rebuild the image with ``target_release`` and recreate the container.
 
         The config, keys and clientsTable live in the config_dir volume and
-        survive the recreation untouched. The previous image is kept under a
+        survive the recreation untouched. User-defined Docker networks are
+        captured before the swap and reattached to either the new container or
+        the rollback container. The previous image is kept under a
         ``:previous`` tag until the new container is seen running the target
         version; a failed start rolls the container back to it.
 
@@ -488,6 +525,7 @@ class XrayManager:
 
         machine, arch = self._release_arch()
         report('arch', f"node architecture: {machine} (asset: {arch})")
+        networks = self._custom_container_networks()
 
         # Keep the running image until the new one is proven working.
         self.ssh.run_sudo_command(
@@ -532,6 +570,7 @@ class XrayManager:
             _, err, code = self.ssh.run_sudo_command(run_cmd)
             if code != 0:
                 raise RuntimeError(f"Failed to run the new container: {err}")
+            self._restore_container_networks(networks)
 
             report('check', 'waiting for the core to start')
             ready, version_now, verdict = self._wait_for_core(
@@ -544,6 +583,7 @@ class XrayManager:
                 _, err, code = self.ssh.run_sudo_command(run_cmd)
                 if code != 0:
                     raise RuntimeError(f"rollback failed: {err}")
+                self._restore_container_networks(networks)
                 return {
                     'status': 'error',
                     'message': (f"Xray-core {target_release} did not start; "
