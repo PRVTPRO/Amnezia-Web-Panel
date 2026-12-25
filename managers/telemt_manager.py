@@ -425,8 +425,17 @@ docker compose version
                     users[full_name] = secret
         return users
 
+    @staticmethod
+    def _config_username(name):
+        """Turn a connection name into a bare TOML key for [access.*].
+
+        A dot in a bare key means a nested table: `a.b = "secret"` makes Telemt
+        read `access.users.a` as a map and refuse to start.
+        """
+        return re.sub(r'[^a-zA-Z0-9_-]', '', re.sub(r'[ .]', '_', name or ''))
+
     def add_client(self, protocol_type, name, host='', port='', **kwargs):
-        username = re.sub(r'[^a-zA-Z0-9_.-]', '', name.replace(' ', '_'))
+        username = self._config_username(name)
         if not username: username = "user_" + uuid.uuid4().hex[:8]
         
         config_text = self._get_server_config()
@@ -648,7 +657,7 @@ docker compose version
         (preserving the `#` disabled marker) and the runtime API user is
         re-created under the new name with the same secret. Proxy links are
         secret-based, so existing links keep working."""
-        new_username = re.sub(r'[^a-zA-Z0-9_.-]', '', (new_name or '').replace(' ', '_'))
+        new_username = self._config_username(new_name)
         if not new_username:
             raise RuntimeError('Invalid name')
         if new_username == client_id:
