@@ -153,7 +153,7 @@ class AddClientFingerprintTests(unittest.TestCase):
 
 
 class FingerprintWhitelistTests(unittest.TestCase):
-    def test_chrome_is_the_default(self):
+    def test_firefox_is_the_default(self):
         self.assertEqual(XRAY_DEFAULT_FINGERPRINT, 'firefox')
 
     def test_whitelist_covers_xtls_fingerprints(self):
