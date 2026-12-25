@@ -7590,6 +7590,17 @@
     // активный список. Либо клиенты выбранного инстанса, либо учётки прокси —
     // раньше оба висели одновременно, и прокси вёл себя не как обычный инстанс.
     let entityListKind = 'none';
+    // Протокол, чьи строки сейчас в #entityListInner (null — список пуст или
+    // очищен). Отдельный от connMonitorRenderedProto: тот описывает только
+    // блок статуса монитора и при обычном статусе всегда null.
+    let connRenderedProto = null;
+    // Протокол (или 'proxy'), к началу списка которого надо встать после
+    // завершения загрузки по клику пользователя. Без повторного пина браузер
+    // ужимает мгновенный скролл к концу короткого (очищенного) документа, и
+    // после загрузки список остаётся ниже края экрана на высоту спиннера.
+    let connScrollPinProto = null;
+    let connPinObserver = null;
+    let connPinTimer = null;
 
     // Шапка одна: меняются только заголовок, иконка, кнопка действия и
     // видимость селектора протокола (он нужен только клиентам инстанса).
@@ -7623,15 +7634,86 @@
         }
     }
 
-    function scrollToEntityList() {
+    function pinConnectionsListToTop() {
         const section = document.getElementById('entityListSection');
-        if (section) section.scrollIntoView({ behavior: 'smooth' });
+        if (!section) return;
+        // У верхнего края экрана должна встать шапка секции, а список идти
+        // сразу под ней: мгновенный скролл к началу секции (не к первой
+        // строке — шапка остаётся видимой). Без плавной анимации, которая на
+        // видимой вкладке едет ~секунду мимо целей. На узких окнах липкая
+        // шапка перекрывает верх — учитываем её.
+        const header = document.querySelector('.app-header');
+        const headerHeight = header && getComputedStyle(header).position === 'sticky'
+            ? header.getBoundingClientRect().height : 0;
+        const top = section.getBoundingClientRect().top + window.scrollY - headerHeight;
+        window.scrollTo({ top: Math.max(0, top), behavior: 'instant' });
+    }
+
+    function stopPinLock() {
+        connScrollPinProto = null;
+        if (connPinObserver) {
+            connPinObserver.disconnect();
+            connPinObserver = null;
+        }
+        if (connPinTimer) {
+            clearTimeout(connPinTimer);
+            connPinTimer = null;
+        }
+        // Deferred background probes may proceed again.
+        try { const queue = ProbeQueue; queue.pump(); } catch (e) { /* queue not ready yet */ }
+    }
+
+    function startPinLock() {
+        if (connPinTimer) clearTimeout(connPinTimer);
+        // Safety release: a wedged load must not freeze background probes.
+        connPinTimer = setTimeout(stopPinLock, 30000);
+        if (connPinObserver || typeof ResizeObserver === 'undefined') return;
+        connPinObserver = new ResizeObserver(() => {
+            if (connScrollPinProto !== null) pinConnectionsListToTop();
+        });
+        ['.srv-header', '#protocols-grid'].forEach(sel => {
+            const el = document.querySelector(sel);
+            if (el) connPinObserver.observe(el);
+        });
+    }
+
+    // User taking over the scroll ends the pin (and the probe hold) at once.
+    if (window.addEventListener) {
+        ['wheel', 'touchstart', 'keydown'].forEach(eventName => {
+            window.addEventListener(eventName, () => {
+                if (connScrollPinProto !== null) stopPinLock();
+            }, { passive: true });
+        });
+    }
+
+    function scrollToEntityList() {
+        const select = document.getElementById('connProtoSelect');
+        connScrollPinProto = entityListKind === 'proxy' ? 'proxy' : (select ? select.value : null);
+        startPinLock();
+        pinConnectionsListToTop();
     }
 
     function setActiveList(kind) {
         const next = (kind === 'vpn' || kind === 'proxy') ? kind : 'none';
         const section = document.getElementById('entityListSection');
+        const prevKind = entityListKind;
         entityListKind = next;
+        if (prevKind !== next) {
+            // Общий контейнер один на оба вида: при смене вида или скрытии
+            // секции прежние строки не должны оставаться кликабельными под
+            // новым заголовком, пока грузится новый список.
+            const listEl = document.getElementById('entityListInner');
+            if (listEl) listEl.innerHTML = '';
+            const emptyEl = document.getElementById('entityListEmpty');
+            if (emptyEl) emptyEl.classList.add('hidden');
+            window.connectionsStore = {};
+            connRenderedProto = null;
+            stopPinLock();
+            if (next === 'proxy') {
+                const loadingEl = document.getElementById('entityListLoading');
+                if (loadingEl) loadingEl.classList.remove('hidden');
+            }
+        }
         if (section) section.classList.toggle('hidden', next === 'none');
         if (next !== 'vpn') clearConnMonitorStatus();
         if (next === 'none') return;
@@ -8943,8 +9025,22 @@
         if (!status && smartRoutePending) {
             // First probe still in flight: keep the card in place with a
             // skeleton badge so nothing jumps when the answer arrives.
+            // The info block stays visible with placeholder rows mirroring
+            // the installed layout, so the card (and its grid row) keeps
+            // roughly its final height instead of growing on the answer.
             badgeEl.innerHTML = '<span class="badge is-skeleton" aria-hidden="true">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span>';
-            if (info) info.classList.add('hidden');
+            if (info) {
+                info.classList.remove('hidden');
+                const grid = document.getElementById('smartroute-info-grid');
+                if (grid && !grid.innerHTML) {
+                    grid.innerHTML = [
+                        `${_('smartroute_prefixes_v4')}: —`,
+                        `${_('smartroute_prefixes_v6')}: —`,
+                        `${_('smartroute_card_active_instances')}: —`,
+                        `${_('smartroute_updated')}: —`,
+                    ].map(r => `<div>${r}</div>`).join('');
+                }
+            }
             return;
         }
         if (!installed) {
@@ -9542,12 +9638,20 @@
         listEl.innerHTML = '';
         if (!accounts.length) {
             if (emptyEl) emptyEl.classList.remove('hidden');
+            if (connScrollPinProto === 'proxy') {
+                pinConnectionsListToTop();
+                stopPinLock();
+            }
             return;
         }
         if (emptyEl) emptyEl.classList.add('hidden');
         listEl.innerHTML = accounts.map(proxyAccountRow).join('');
         applyConnectionSort();
         applyEntitySearch();
+        if (connScrollPinProto === 'proxy') {
+            pinConnectionsListToTop();
+            stopPinLock();
+        }
     }
 
     // Поиск по общему списку: имя (data-sort-name) и логин/IP (data-sort-ip).
@@ -10615,12 +10719,19 @@
 
     async function loadConnections(isPoll, force) {
         const proto = document.getElementById('connProtoSelect').value;
+        const loading = document.getElementById('entityListLoading');
+        const emptyEl = document.getElementById('entityListEmpty');
+        const listEl = document.getElementById('entityListInner');
         if (!proto || entityListKind !== 'vpn'
                 || (connMonitorRenderedProto && connMonitorRenderedProto !== proto)) {
             clearConnMonitorStatus();
         }
         if (!proto) {
-            document.getElementById('entityListLoading').classList.add('hidden');
+            if (loading) loading.classList.add('hidden');
+            if (listEl) listEl.innerHTML = '';
+            if (emptyEl) emptyEl.classList.add('hidden');
+            window.connectionsStore = {};
+            connRenderedProto = null;
             return;
         }
         // Snapshot the mutation counter before the request: a mutation accepted
@@ -10641,13 +10752,23 @@
         if (entityListKind !== 'vpn') return;
         updateConnectionSortOptions(proto);
         markActiveProtocolCard();
-        const loading = document.getElementById('entityListLoading');
-        const emptyEl = document.getElementById('entityListEmpty');
-        const listEl = document.getElementById('entityListInner');
 
-        if (!proto) {
-            loading.classList.add('hidden');
-            return;
+        // Переключение инстанса: прежние строки убираем синхронно, до ответа
+        // сервера, иначе 1-2 секунды под новым заголовком видны и кликабельны
+        // пиры предыдущего инстанса. Поллинг того же инстанса не трогаем.
+        // Ручное переключение при открытом редакторе имени его уничтожает —
+        // это следствие смены списка, не поллинга (тот защищён guard ниже).
+        const switching = connRenderedProto !== proto;
+        if (!isPoll && switching) {
+            // Пока список пуст, документ короток и браузер ужимает скролл к
+            // его концу: шапку секции к верху экрана не дотянуть. Держим
+            // высоту контейнера на время загрузки, снимаем после рендера.
+            listEl.style.minHeight = window.innerHeight + 'px';
+            listEl.innerHTML = '';
+            emptyEl.classList.add('hidden');
+            window.connectionsStore = {};
+            connRenderedProto = null;
+            if (loading) loading.classList.remove('hidden');
         }
 
         // Skip poll re-renders while the rename editor is open — a full innerHTML
@@ -10671,7 +10792,13 @@
             return;
         }
         window.connLoading = true;
-        if (!isPoll) loading.classList.remove('hidden'); // silent refresh on polls
+        // Спиннер — только когда показывать нечего: первая загрузка или
+        // переключение (список уже очищен). Перезагрузка уже отрисованного
+        // того же инстанса (например, отложенная очередь стартовой проверки
+        // после ручного клика) идёт тихо, без повторного спиннера поверх строк.
+        if (!isPoll && (switching || !listEl.querySelector('.client-item'))) {
+            loading.classList.remove('hidden');
+        }
         emptyEl.classList.add('hidden');
         try {
             const data = await apiCall(`/api/servers/${SERVER_ID}/connections?protocol=${proto}`);
@@ -10688,7 +10815,10 @@
             // Status block is rendered before the empty-clients early return:
             // a degraded monitor is visible even when no peers are listed.
             renderConnMonitorStatus(data.conn_monitor, proto);
+            connRenderedProto = proto;
             if (!data.clients || data.clients.length === 0) {
+                window.connectionsStore = {};
+                listEl.style.minHeight = '';
                 listEl.innerHTML = '';
                 emptyEl.classList.remove('hidden');
                 if (window.TorrentPlugin
@@ -10702,6 +10832,7 @@
                 return;
             }
             window.connectionsStore = {};
+            listEl.style.minHeight = '';
             listEl.innerHTML = '';
             data.clients.forEach((client, idx) => {
                 const userData = client.userData || {};
@@ -10827,22 +10958,36 @@
                 }
             }
         } catch (err) {
-            loading.classList.add('hidden');
-            clearConnMonitorStatus();
-            showToast(_('connections_load_error') + ': ' + err.message, 'error');
+            if (loading) loading.classList.add('hidden');
+            // Запоздавший ответ брошенного переключением протокола не должен
+            // показывать тост чужой ошибки поверх уже выбранного инстанса.
+            const staleError = proto !== document.getElementById('connProtoSelect').value
+                || epoch !== (window.connMutationEpoch || 0);
+            if (!staleError) {
+                clearConnMonitorStatus();
+                showToast(_('connections_load_error') + ': ' + err.message, 'error');
+            }
         } finally {
             window.connLoading = false;
             PeerQueue.reapplyRowStates();
             applyConnectionSort();
-            highlightPeerFromQuery();
             applyEntitySearch();
             // A switch was requested mid-flight: load the currently selected
-            // protocol now (the stale response above was dropped).
+            // protocol now (the stale response above was dropped). Pending
+            // goes before the deep-link highlight, which could otherwise
+            // start a second load for the URL protocol over the user's pick.
             if (window.connPending) {
                 window.connPending = false;
                 loadConnections();
                 return;
             }
+            // Клик пользователя мог упереться в короткую высоту документа
+            // (список был пуст): после рендера встаём к началу списка ещё раз.
+            if (connScrollPinProto !== null && connScrollPinProto === proto) {
+                pinConnectionsListToTop();
+                stopPinLock();
+            }
+            highlightPeerFromQuery();
             // Live refresh while the peers list is on screen; the interval is
             // opt-in per server (0 = off, management modal).
             clearTimeout(window.connPollTimer);
@@ -11133,7 +11278,15 @@
         if (window.connectionsStore) delete window.connectionsStore[clientId];
         const list = document.getElementById('entityListInner');
         const emptyEl = document.getElementById('entityListEmpty');
-        if (list && emptyEl && !list.querySelector('.client-item')) emptyEl.classList.remove('hidden');
+        // Не показываем пустое состояние молчавшей мутации поверх уже
+        // переключённого/загружаемого списка другого инстанса.
+        const currentProto = document.getElementById('connProtoSelect')?.value;
+        const loadingEl = document.getElementById('entityListLoading');
+        const loadingVisible = !!loadingEl && !loadingEl.classList.contains('hidden');
+        if (list && emptyEl && !list.querySelector('.client-item')
+                && entityListKind === 'vpn' && proto === currentProto && !loadingVisible) {
+            emptyEl.classList.remove('hidden');
+        }
         if (typeof PeerQueue !== 'undefined') PeerQueue.reapplyRowStates();
         applyEntitySearch();
     }
@@ -13028,6 +13181,12 @@
 
         pump() {
             if (pageClosing || this.active >= BG_CONCURRENCY) return;
+            // While a user-initiated connections load holds the scroll pin,
+            // don't start other background probes: their above-section
+            // repaints would shift the pinned section mid-load. The
+            // connections probes themselves (poll/boot refresh) may proceed.
+            if (typeof connScrollPinProto !== 'undefined' && connScrollPinProto !== null && this.queue.length
+                    && this.queue[0].key !== 'connections') return;
             const entry = this.queue.shift();
             if (!entry) return;
             this.active += 1;
