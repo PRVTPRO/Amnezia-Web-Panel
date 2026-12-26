@@ -261,7 +261,7 @@ REGISTRY_SOURCES = (
 # Ночная сборка: 02:00 MSK == 23:00 UTC. Без RandomizedDelaySec, чтобы
 # владелец получал ровно 02:00, а не «около двух».
 SMARTR_NIGHTLY_CALENDAR = '*-*-* 23:00:00 UTC'
-SMARTR_AGG_VERSION = 3
+SMARTR_AGG_VERSION = 4
 
 _ASN_REGISTRY_PATH = (Path(__file__).resolve().parent.parent
                       / 'reports' / 'ru-hosting-150' / 'asns.json')
@@ -1927,6 +1927,33 @@ def fetch_all(root):
     return failures
 
 
+def reviewed_networks(root, refresh):
+    # Panel-verified leases; no host inventory or network calls on the node.
+    try:
+        with open(os.path.join(root, "reviewed-v1.json"), encoding="utf-8") as f:
+            rows = json.load(f)
+        if not isinstance(rows, dict) or len(rows) > 16:
+            raise ValueError("unexpected review list")
+        nets = []
+        now = time.time()
+        for prefix, verified in rows.items():
+            net = ipaddress.IPv4Network(prefix)
+            if (str(net) != prefix or net.prefixlen != 24
+                    or type(verified) is not int):
+                raise ValueError("unexpected review network")
+            if (not net.is_global or net.is_multicast
+                    or net.is_reserved):
+                continue
+            if 0 <= now - verified < 36 * 3600:
+                nets.append(net)
+        return nets
+    except FileNotFoundError:
+        return []
+    except Exception as exc:
+        log("review excluded: " + type(exc).__name__)
+        return []
+
+
 def build(root, write_status=True):
     warnings = []
     groups = []
@@ -1955,6 +1982,7 @@ def build(root, write_status=True):
     if missing_required:
         raise SystemExit("required sources without LKG: %s"
                          % ", ".join(sorted(set(missing_required))))
+    groups.append(reviewed_networks(root, False))
     direct_pre = validate_prefixes(union_cidrs(*groups, own), "union")
     if len(direct_pre) < MIN_PREFIXES:
         raise SystemExit("union is too small: %d prefixes (minimum %d)"
@@ -2195,6 +2223,7 @@ fi
 NEED=no
 grep -qxF 'SMARTR_AGG_VERSION=__AGG_VERSION__' "$WRAP" 2>/dev/null || NEED=yes
 test -f "$PY" || NEED=yes
+grep -qF 'reviewed-v1.json' "$PY" 2>/dev/null || NEED=yes
 grep -qxF 'OnCalendar=__NIGHTLY_CALENDAR__' "$AGG_TIMER" 2>/dev/null || NEED=yes
 grep -qxF 'Unit=smartroute-aggregate.service' "$AGG_TIMER" 2>/dev/null || NEED=yes
 grep -qxF 'ExecStart=__AGG_BIN__' "$AGG_SVC" 2>/dev/null || NEED=yes
@@ -2223,6 +2252,7 @@ python3 -m py_compile "$TMPD/aggregate.py" || { echo "smartroute-aggregator: fai
 backup() {
   if [ -f "$1" ]; then
     cp -a "$1" "$1.bak.$TS" || { echo "smartroute-aggregator: failed backup $1"; exit 1; }
+    cmp -s "$1" "$1.bak.$TS" || { echo "smartroute-aggregator: failed backup verification"; exit 1; }
     BAKS="${BAKS:+$BAKS,}$1.bak.$TS"
     ls -1t "$1".bak.* 2>/dev/null | tail -n +6 | while IFS= read -r old; do rm -f "$old"; done
   fi
@@ -2727,6 +2757,40 @@ def build_timer_migration_script():
             .replace('__AGG_SERVICE_UNIT__', build_aggregate_units()['service']))
 
 
+_review_folder = None
+
+
+def configure_review(folder):
+    global _review_folder
+    _review_folder = Path(folder)
+
+
+def _review_seed(path=None):
+    """Seed only a fresh installation; the next scheduled pass refreshes it."""
+    if path is None:
+        if _review_folder is None:
+            return ""
+        path = _review_folder / "verified.json"
+    try:
+        rows = json.loads(path.read_bytes())
+        if not isinstance(rows, dict) or len(rows) > 16:
+            return ''
+        safe = {}
+        for key, stamp in rows.items():
+            net = ipaddress.IPv4Network(key)
+            if (str(net) == key and net.is_global and net.prefixlen == 24
+                    and not net.is_multicast and not net.is_reserved
+                    and type(stamp) is int and 0 <= time.time() - stamp < 36 * 3600):
+                safe[key] = stamp
+        if not safe:
+            return ''
+        target = SMARTR_DIR + '/reviewed-v1.json'
+        return (f'if [ ! -e {target} ]; then (umask 077; set -C; '
+                f'printf "%s" {shlex.quote(json.dumps(safe))} > {target}); fi\n')
+    except (OSError, ValueError, TypeError):
+        return ''
+
+
 def _install_phase_body(phase):
     """One install phase. Every action echoes one line the panel logs."""
     if phase == 'prepare':
@@ -2749,6 +2813,7 @@ cat > {SMARTR_AGG_PY} <<'SMARTPY'
 {build_aggregate_py()}SMARTPY
 chmod 0644 {SMARTR_AGG_PY}
 python3 -m py_compile {SMARTR_AGG_PY}
+{_review_seed()}
 echo "smartroute: script: aggregator program written to {SMARTR_AGG_PY}"
 '''
     if phase == 'units':
@@ -2915,8 +2980,34 @@ def render_container_script(template, *, config_path, subnet_default,
             .replace('__EXIT_IF__', SMARTR_EXIT_IF))
 
 
+# Версии берутся только с хоста: маркер установленного updater'а и
+# AGG_VERSION установленного aggregate.py. Нет файла/строки — пустой вывод,
+# а не константа панели.
+_UPDATER_VERSION_SED = r's/^SMARTR_SCRIPT_VERSION=\([0-9][0-9]*\)$/\1/p'
+_AGG_VERSION_SED = (
+    r's/^AGG_VERSION[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)$/\1/p')
+
+
+def _section_version(sections, codes, name):
+    """Положительная целая версия из секции пробы; иначе None (unknown)."""
+    if name not in sections or codes.get(name) != 0:
+        return None
+    raw = (sections.get(name) or '').strip()
+    if not re.fullmatch(r'[0-9]{1,9}', raw):
+        return None
+    value = int(raw)
+    return value if value > 0 else None
+
+
+def _status_version(value):
+    """Положительная целая версия из status.json; bool/строки — не версия."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
 def build_host_status_script(marker):
-    """Одна compound-команда host_status: 7 проб, терминатор и rc на секцию.
+    """Одна compound-команда host_status: все пробы, терминатор и rc на секцию.
 
     Секция — вывод пробы до строки ``<marker>!ИМЯ rc``. Усечённый вывод не
     создаёт секцию: отсутствующая секция — unknown, а не пустой успех.
@@ -2944,7 +3035,11 @@ def build_host_status_script(marker):
         'done; echo "$p!COUNTS $?"; '
         f'cat {SMARTR_SOURCE_STATUS} 2>/dev/null; rc=$?; '
         'printf "\\n%s!SOURCE %s\\n" "$p" "$rc"; '
-        f'test -f {SMARTR_BIN} && echo yes; echo "$p!INSTALLED $?"')
+        f'test -f {SMARTR_BIN} && echo yes; echo "$p!INSTALLED $?"; '
+        f'v=$(sed -n {shlex.quote(_UPDATER_VERSION_SED)} {SMARTR_BIN} '
+        '2>/dev/null | head -n 1); echo "$v"; echo "$p!SCRIPT_VERSION 0"; '
+        f'a=$(sed -n {shlex.quote(_AGG_VERSION_SED)} {SMARTR_AGG_PY} '
+        '2>/dev/null | head -n 1); echo "$a"; echo "$p!AGG_VERSION 0"')
 
 
 def _parse_marked_sections(out, marker):
@@ -3134,7 +3229,7 @@ class SmartRouteManager:
     def host_status(self):
         """status.json + timer state + markers. All reads are best-effort.
 
-        Все семь проб идут ОДНИМ compound-вызовом через privilege dispatch
+        Все пробы идут ОДНИМ compound-вызовом через privilege dispatch
         (``run_sudo_command`` + ``bash -c``): ``_run_script`` здесь не годится
         (upload+run+delete = три SSH-действия). Секции отделены терминаторами
         с per-call nonce; отсутствующая секция — unknown + degraded-причина,
@@ -3173,6 +3268,16 @@ class SmartRouteManager:
         if (isinstance(aggregate_updated_at, str)
                 and aggregate_updated_at.strip()):
             status['updated_at'] = aggregate_updated_at.strip()
+        # Версии установленного плагина — только факты хоста. AGG_VERSION
+        # из aggregate.py важнее aggregator_version в status.json (файл
+        # мог отстать от установленного агрегатора); без обоих — None.
+        script_version = _section_version(sections, codes, 'SCRIPT_VERSION')
+        aggregator_version = _section_version(sections, codes, 'AGG_VERSION')
+        if aggregator_version is None:
+            aggregator_version = _status_version(
+                status.get('aggregator_version'))
+        status['script_version'] = script_version
+        status['aggregator_version'] = aggregator_version
         next_run = ''
         if 'NEXT' in sections and codes.get('NEXT') == 0 \
                 and sections['NEXT'].strip():

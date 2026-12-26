@@ -102,6 +102,7 @@ import telegram_bot as tg_bot
 
 from exit_link_service import ExitLinkError, ExitLinkService
 from smartroute_service import SmartRouteError, SmartRouteService, split_instances
+from managers.sr_review import scheduler as smartroute_review
 from warp_service import (
     INSTANCE_STATES,
     SKIP_SAVE,
@@ -878,6 +879,7 @@ DATA_FILE = os.path.abspath(os.path.expanduser(
     os.environ.get('DATA_FILE') or os.path.join(application_path, 'data.json')
 ))
 ssh_trust.configure(DATA_FILE)
+smartroute_review.configure(DATA_FILE)
 # Client configs read the bypass list from whatever DATA_FILE is at call time.
 split_tunnel.configure(lambda: DATA_FILE)
 CURRENT_VERSION = "v1.8.25"
@@ -5209,6 +5211,7 @@ async def startup():
     # container restart; the panel re-applies it instead of trusting the host
     # timer to catch up "within an hour" (or never, if that timer is stuck).
     asyncio.create_task(smartroute_reconcile_loop())
+    asyncio.create_task(smartroute_review.loop(smartroute_svc))
     # One-shot: the timer unit of every existing installation carries the old
     # monotonic schedule; rewrite it so the hourly re-apply stays armed.
     asyncio.create_task(smartroute_timer_migration())

@@ -309,6 +309,125 @@ class HostStatusBatchTests(unittest.TestCase):
         self.assertFalse(status['timer_stale'])
 
 
+class HostVersionProbeTests(unittest.TestCase):
+    """Версии плагина — только подтверждённые хостом, не константы панели."""
+
+    def test_missing_version_sections_are_unknown_not_panel_constants(self):
+        ssh = BatchSSH()
+        status = SmartRouteManager(ssh).host_status()
+        self.assertIsNone(status['script_version'])
+        self.assertIsNone(status['aggregator_version'])
+        self.assertIsNone(status['status']['script_version'])
+        self.assertIsNone(status['status']['aggregator_version'])
+        self.assertNotEqual(status['script_version'], srm.SMARTR_SCRIPT_VERSION)
+        self.assertNotEqual(status['aggregator_version'], srm.SMARTR_AGG_VERSION)
+        self.assertEqual(status['degraded_reasons'], [
+            '1 source(s) served from LKG', '1 source(s) have no data'])
+
+    def test_version_sections_expose_host_numbers(self):
+        ssh = BatchSSH()
+        ssh.sections['SCRIPT_VERSION'] = ('10', 0)
+        ssh.sections['AGG_VERSION'] = ('4', 0)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(status['script_version'], 10)
+        self.assertEqual(status['aggregator_version'], 4)
+        self.assertEqual(status['status']['script_version'], 10)
+        self.assertEqual(status['status']['aggregator_version'], 4)
+
+    def test_invalid_or_failed_version_sections_are_unknown(self):
+        for text, rc in (('', 0), ('0', 0), ('abc', 0), ('10 extra', 0),
+                         ('-3', 0), ('10', 1), ('007', 0)):
+            with self.subTest(text=text, rc=rc):
+                ssh = BatchSSH()
+                ssh.sections['SCRIPT_VERSION'] = (text, rc)
+                ssh.sections['AGG_VERSION'] = (text, rc)
+                status = SmartRouteManager(ssh).host_status()
+                if text == '007' and rc == 0:
+                    self.assertEqual(status['script_version'], 7)
+                    self.assertEqual(status['aggregator_version'], 7)
+                else:
+                    self.assertIsNone(status['script_version'])
+                    self.assertIsNone(status['aggregator_version'])
+
+    def test_aggregator_falls_back_to_status_json_aggregator_version(self):
+        ssh = BatchSSH()
+        ssh.sections['STATUS'] = (json.dumps(
+            {'prefixes_v4': 8000, 'aggregator_version': 3}), 0)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(status['aggregator_version'], 3)
+
+    def test_installed_aggregate_py_version_wins_over_stale_status_json(self):
+        ssh = BatchSSH()
+        ssh.sections['STATUS'] = (json.dumps(
+            {'prefixes_v4': 8000, 'aggregator_version': 3}), 0)
+        ssh.sections['AGG_VERSION'] = ('4', 0)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertEqual(status['aggregator_version'], 4)
+        self.assertEqual(status['status']['aggregator_version'], 4)
+
+    def test_status_json_non_integer_aggregator_version_is_unknown(self):
+        for value in (True, '4', 0, -1, None, 4.5):
+            with self.subTest(value=value):
+                ssh = BatchSSH()
+                ssh.sections['STATUS'] = (json.dumps(
+                    {'prefixes_v4': 8000, 'aggregator_version': value}), 0)
+                status = SmartRouteManager(ssh).host_status()
+                self.assertIsNone(status['aggregator_version'])
+
+    def test_generated_probe_reads_versions_from_host_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_path = root / 'smartroute-update.sh'
+            bin_path.write_text(
+                '#!/bin/bash\nSMARTR_SCRIPT_VERSION=71\n', encoding='utf-8',
+                newline='\n')
+            agg_path = root / 'aggregate.py'
+            agg_path.write_text(
+                '#!/usr/bin/env python3\nAGG_VERSION = 64\n', encoding='utf-8',
+                newline='\n')
+            status_path = root / 'status.json'
+            status_path.write_text(json.dumps(
+                {'prefixes_v4': 8000, 'aggregator_version': 3}),
+                encoding='utf-8', newline='')
+
+            class ExecSSH:
+                def run_sudo_command(self, cmd, timeout=60):
+                    parts = shlex.split(cmd)
+                    if parts[:2] != ['bash', '-c']:
+                        raise AssertionError(cmd)
+                    proc = subprocess.run(
+                        ['bash', '-c', parts[2]], capture_output=True, text=True,
+                        timeout=timeout, check=False)
+                    return proc.stdout, proc.stderr, proc.returncode
+
+            patchers = [
+                mock.patch.object(srm, 'SMARTR_STATUS', status_path.as_posix()),
+                mock.patch.object(srm, 'SMARTR_SOURCE_STATUS',
+                                  (root / 'sources' / 'source-status.json').as_posix()),
+                mock.patch.object(srm, 'SMARTR_INSTANCES',
+                                  (root / 'instances').as_posix()),
+                mock.patch.object(srm, 'SMARTR_V4', (root / 'ru_v4.cidr').as_posix()),
+                mock.patch.object(srm, 'SMARTR_MERGED',
+                                  (root / 'merged_v4.cidr').as_posix()),
+                mock.patch.object(srm, 'SMARTR_FORCED',
+                                  (root / 'forced_exit_v4.cidr').as_posix()),
+                mock.patch.object(srm, 'SMARTR_ASN', (root / 'asn_v4.cidr').as_posix()),
+                mock.patch.object(srm, 'SMARTR_BIN', bin_path.as_posix()),
+                mock.patch.object(srm, 'SMARTR_AGG_PY', agg_path.as_posix()),
+            ]
+            for patcher in patchers:
+                patcher.start()
+            try:
+                status = SmartRouteManager(ExecSSH()).host_status()
+            finally:
+                for patcher in patchers:
+                    patcher.stop()
+        self.assertEqual(status['script_version'], 71)
+        self.assertEqual(status['aggregator_version'], 64)
+        self.assertEqual(status['status']['script_version'], 71)
+        self.assertEqual(status['status']['aggregator_version'], 64)
+
+
 class NextRunRcTests(unittest.TestCase):
     """rc секции NEXT — это rc systemctl, а не awk из pipeline."""
 
@@ -463,6 +582,8 @@ class MarkedSectionNewlineTests(unittest.TestCase):
         self.assertFalse(status['timer_stale'])
         self.assertTrue(status['aggregator']['available'])
         self.assertEqual(status['degraded_reasons'], [])
+        self.assertIsNone(status['script_version'])
+        self.assertIsNone(status['aggregator_version'])
 
     def test_v3_counts_without_legacy_files_are_ready(self):
         ssh = BatchSSH()

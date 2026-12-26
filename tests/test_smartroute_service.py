@@ -135,7 +135,8 @@ class FakeSRM:
                 'prefixes_v6': 300, 'merged_v4': FakeSRM.merged_v4,
                 'forced_exit_v4': FakeSRM.forced_exit_v4,
                 'source_v4': 'ipdeny', 'updated_at': '2026-10-14T10:00:00',
-                'next_update': 'in 1h', 'error': None, 'instances': ['amnezia-awg2']}
+                'next_update': 'in 1h', 'error': None, 'instances': ['amnezia-awg2'],
+                'script_version': 10, 'aggregator_version': 4}
 
     def ensure_updater(self):
         FakeSRM.calls.append(('ensure_updater',))
@@ -430,6 +431,8 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
         out = await self.svc.status(0)
         self.assertTrue(out['installed'])
         self.assertEqual(out['host']['prefixes_v4'], 8000)
+        self.assertEqual(out['host']['script_version'], 10)
+        self.assertEqual(out['host']['aggregator_version'], 4)
         self.assertEqual(out['split_instances'], ['awg2'])
         self.assertFalse(out['dns_via_exit'])
 
