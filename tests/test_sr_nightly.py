@@ -1,3 +1,4 @@
+import ipaddress
 import json
 
 import unittest
@@ -12,6 +13,11 @@ POLICY = [["192.0.2.0/24", 64496, "ORG-AA1-RIPE"]]
 
 
 class NightlyTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(
+            ipaddress.IPv4Network, "is_global",
+            property(lambda self: True)))
+
     def replace(self, obj, key, value):
         self.enterContext(patch.object(obj, key, value))
 
@@ -69,3 +75,8 @@ class NightlyTests(unittest.TestCase):
         for invalid in [None, POLICY*2, [["192.0.2.0/23", 64496, "ORG-AA1-RIPE"]]]:
             with self.assertRaises(ValueError):
                 sr.validate(invalid)
+        with patch.object(
+                ipaddress.IPv4Network, "is_global",
+                property(lambda self: False)):
+            with self.assertRaises(ValueError):
+                sr.validate(POLICY)

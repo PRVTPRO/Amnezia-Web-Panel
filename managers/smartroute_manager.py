@@ -1938,9 +1938,12 @@ def reviewed_networks(root, refresh):
         now = time.time()
         for prefix, verified in rows.items():
             net = ipaddress.IPv4Network(prefix)
-            if (str(net) != prefix or net.prefixlen != 24 or not net.is_global
-                    or net.is_multicast or net.is_reserved or type(verified) is not int):
+            if (str(net) != prefix or net.prefixlen != 24
+                    or type(verified) is not int):
                 raise ValueError("unexpected review network")
+            if (not net.is_global or net.is_multicast
+                    or net.is_reserved):
+                continue
             if 0 <= now - verified < 36 * 3600:
                 nets.append(net)
         return nets

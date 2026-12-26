@@ -63,19 +63,55 @@ def run_job(service, folder, job, now):
     marker = folder / (job + ".json")
     signature = {"window": window}
     if job == "review":
-        ids = [str(server.get("uid") or index) for index, server in hosts]
+        ids = [
+            [
+                str(server.get("uid") or index),
+                server.get("host"),
+                server.get("ssh_port"),
+                server.get("username"),
+            ]
+            for index, server in hosts
+        ]
         signature["inventory"] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
         signature["policy"] = hashlib.sha256((folder / "policy.json").read_bytes()).hexdigest()
-    if marker.exists() and json.loads(marker.read_bytes()) == signature:
+    previous = json.loads(marker.read_bytes()) if marker.exists() else {}
+    if previous == signature:
         return
-    leases = refresh(folder) if job == "review" else None
+    completed = set()
+    if job == "review":
+        cache_path = folder / "review-leases.json"
+        cached = {}
+        if cache_path.exists():
+            try:
+                cached = json.loads(cache_path.read_bytes())
+            except (OSError, ValueError, TypeError):
+                cached = {}
+        if (isinstance(cached, dict)
+                and cached.get("window") == window
+                and cached.get("policy") == signature["policy"]
+                and isinstance(cached.get("leases"), dict)):
+            leases = cached["leases"]
+            if previous.get("pending") == signature:
+                completed.update(previous.get("completed", []))
+        else:
+            leases = refresh(folder)
+            nightly.save(cache_path, {
+                "window": window,
+                "policy": signature["policy"],
+                "leases": leases,
+            })
+    else:
+        leases = None
     snapshots = []
     failures = 0
     for index, server in hosts:
+        if index in completed:
+            continue
         try:
             ssh = service.get_ssh(server)
             if leases is not None:
                 node.publish(ssh, leases)
+                completed.add(index)
             else:
                 snapshots.append((index, node.snapshot(ssh)))
         except Exception as exc:
@@ -83,7 +119,10 @@ def run_job(service, folder, job, now):
             log.warning("Smart Route %s: node %d: %s", job, index, type(exc).__name__)
     if snapshots:
         scout.run(folder, snapshots)
-    if failures == len(hosts) or (leases is not None and failures):
+    if leases is not None and failures:
+        nightly.save(marker, {"pending": signature, "completed": sorted(completed)})
+        raise RuntimeError("incomplete Smart Route synchronization")
+    if failures == len(hosts):
         raise RuntimeError("incomplete Smart Route synchronization")
     nightly.save(marker, signature)
     log.info("Smart Route %s: completed on %d/%d nodes", job, len(hosts) - failures, len(hosts))

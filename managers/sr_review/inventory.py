@@ -2,9 +2,9 @@
 import ipaddress as ip
 import json
 import urllib.error
-import urllib.request
 
-from .nightly import save
+from .nightly import open_source, save
+from .sources import GEO_URL
 
 _END_MARKER = "__SR_INVENTORY_END__"
 _SNAPSHOT_COMMAND = (
@@ -68,15 +68,13 @@ def parse_geo(lines):
 
 
 def geo_feed(folder):
-    from managers.smartroute_manager import REGISTRY_SOURCES
-    url, = (u for e in REGISTRY_SOURCES if e["name"] == "geoip-sapics-ru"
-            for u in e["urls"] if "geolite2-country" in u)
     path = folder / "geo.json"
     old = json.loads(path.read_bytes()) if path.exists() else {}
     headers = {"If-None-Match": old["etag"]} if old.get("etag") else {}
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=headers),
-                                    timeout=45) as response:
+        with open_source(GEO_URL, 45, headers) as response:
+            if response.status != 200:
+                raise ValueError("incomplete country feed")
             rows = parse_geo(response)
             if not 30000000 <= sum(ip.IPv4Network(n).num_addresses for n in rows) <= 65000000:
                 raise ValueError("unexpected country feed size")

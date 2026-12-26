@@ -13,7 +13,10 @@ every 15 minutes. A missing review marker triggers the existing host
 aggregator migration, including backup and compilation checks. Foreign
 updaters are refused. A new installation receives the current validated
 supplement when available. Inventory and policy changes trigger another
-publication. The worker retries incomplete publication on the next pass.
+publication. If only some nodes fail, the next pass retries those nodes.
+The same approval list in the same daily window reuses its validation
+result. Changing an SSH address, port or login triggers a new publication
+even when the panel identifier stays the same.
 
 The panel checks approved assignments once per daily window starting at
 22:00 UTC. Host aggregation remains scheduled at 23:00 UTC. Publishing

@@ -4,19 +4,19 @@ from collections import Counter
 from functools import lru_cache
 import re
 import time
-import urllib.request
 
 from .discover import discover
 from .inventory import geo_feed, subnets
-from .nightly import download, save, signals
-from .sources import REST, STAT, source_url
+from .nightly import download, open_source, save, signals
+from .sources import REST, STAT, DELEGATED_URL
 from .revalidate import _ripe_attributes
 
 
 def registrations():
-    url = source_url("ripe-delegated")
     result = set()
-    with urllib.request.urlopen(url, timeout=40) as response:
+    with open_source(DELEGATED_URL, 40) as response:
+        if response.status != 200:
+            raise ValueError("incomplete registry response")
         for line in response:
             parts = line.decode().strip().split("|")
             if (parts[:3] == ["ripencc", "RU", "asn"] and
@@ -78,20 +78,23 @@ def run(folder, hosts):
                             cursor=old.get("cursor", 0))
     registered = registrations()
     fetch = lru_cache(maxsize=80)(lambda url: download(url, timeout=18))
-    counts, review = Counter(), []
+    counts, review, unavailable = Counter(), [], set()
     for prefix in rows:
         try:
             decision, row = inspect(prefix, registered, fetch, time.time())
         except Exception:
             decision, row = "unavailable", None
         counts[decision] += 1
+        if decision == "unavailable":
+            unavailable.add(prefix)
         if row:
             review.append(row)
     if rows and counts["unavailable"] == len(rows):
         raise RuntimeError("no usable responses")
     pending = old.get("pending", {})
     for prefix in rows:
-        pending.pop(prefix, None)
+        if prefix not in unavailable:
+            pending.pop(prefix, None)
     now = int(time.time())
     for row in review:
         pending[row[0]] = {"row": row, "checked": now}

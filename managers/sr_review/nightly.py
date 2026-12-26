@@ -9,7 +9,7 @@ import tempfile
 import time
 import urllib.request
 
-from .sources import STAT, ALLOWED
+from .sources import STAT, ALLOWED, FEEDS
 from .revalidate import check
 
 TTL = 36 * 3600
@@ -20,12 +20,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("unexpected redirect")
 
 
-def download(url, timeout=7):
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "SmartRoute/1.0", "Accept": "application/json"})
-    if req.type != "https" or req.host not in ALLOWED:
+def open_source(url, timeout, headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": "SmartRoute/1.0", **(headers or {})})
+    if req.type != "https" or (req.host not in ALLOWED and url not in FEEDS):
         raise ValueError("unexpected source")
-    with urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout) as r:
+    return urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout)
+
+
+def download(url, timeout=7):
+    with open_source(url, timeout, {"Accept": "application/json"}) as r:
         data = r.read(524289)
         if r.status != 200 or len(data) > 524288:
             raise ValueError("invalid response")
@@ -61,7 +64,8 @@ def validate(policy):
     seen = set()
     for prefix, asn, org in policy:
         net = ipaddress.IPv4Network(prefix)
-        if str(net) != prefix or net.prefixlen != 24 or prefix in seen:
+        if (str(net) != prefix or net.prefixlen != 24 or prefix in seen
+                or not net.is_global or net.is_multicast or net.is_reserved):
             raise ValueError("invalid prefix")
         if type(asn) is not int or not 0 < asn < 4200000000:
             raise ValueError("invalid ASN")

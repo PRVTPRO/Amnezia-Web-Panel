@@ -40,18 +40,18 @@ print("verified", len(json.loads(raw)))
 
 
 def publish(ssh, leases):
-    # Use the same idempotent migration as reconcile, including host locking
-    # and panel ownership checks. Avoid the shared temporary upload path.
-    probe = ("grep -qF 'Smart Route prefix updater (panel-managed' "
-             + shlex.quote(sr.SMARTR_BIN) + " || exit 3\n"
-             + "grep -qF 'reviewed-v1.json' " + shlex.quote(sr.SMARTR_AGG_PY)
-             + " 2>/dev/null || exit 4")
-    _, _, rc = ssh.run_sudo_command("bash -c " + shlex.quote(probe), timeout=30)
-    if rc == 4:
-        script = sr.build_aggregator_sync_script()
-        _, _, rc = ssh.run_sudo_command("bash -c " + shlex.quote(script), timeout=180)
+    # Guard the updater before the idempotent sync. The sync checks the
+    # wrapper, aggregate marker and units on every publish, so a partial
+    # earlier migration is repaired without overwriting a foreign updater.
+    guard = ("grep -qF 'Smart Route prefix updater (panel-managed' "
+             + shlex.quote(sr.SMARTR_BIN) + " || exit 3")
+    _, _, rc = ssh.run_sudo_command("bash -c " + shlex.quote(guard), timeout=30)
     if rc:
-        raise RuntimeError("unmanaged updater or aggregator migration failed")
+        raise RuntimeError("unmanaged updater")
+    script = sr.build_aggregator_sync_script()
+    _, _, rc = ssh.run_sudo_command("bash -c " + shlex.quote(script), timeout=180)
+    if rc:
+        raise RuntimeError("aggregator migration failed")
     cmd = "python3 -B -c " + shlex.quote(_PUBLISH) + " " + shlex.quote(sr.SMARTR_DIR)
     out, _, rc = ssh.run_sudo_command(
         cmd + " " + shlex.quote(json.dumps(leases, sort_keys=True)), timeout=35)
