@@ -71,6 +71,48 @@ from managers.awg_manager import (AWGManager, ICMP_ECHO_ALLOW_SCRIPT,
                                   ensure_start_script_executable,
                                   normalize_special_junk)
 from server_stats import collect_host_stats
+from diagnostics_service import (
+    DEFAULT_SPEEDTEST_BIN as DIAG_SPEEDTEST_BIN,
+    DEFAULT_TARGETS as DIAG_DEFAULT_TARGETS,
+    LOSS_INSTALL as DIAG_LOSS_INSTALL,
+    LOSS_VERIFY_COMMAND as DIAG_LOSS_VERIFY_COMMAND,
+    PROBE_COMMAND as DIAG_PROBE_COMMAND,
+    SPEEDTEST_EXISTING_MARKER as DIAG_SPEEDTEST_EXISTING_MARKER,
+    SPEEDTEST_JOB_DIR as DIAG_SPEEDTEST_JOB_DIR,
+    UNINSTALL_BACKUP_MARKER as DIAG_UNINSTALL_BACKUP_MARKER,
+    UNINSTALL_DEPENDENCY_MARKER as DIAG_UNINSTALL_DEPENDENCY_MARKER,
+    UNINSTALL_FOREIGN_MARKER as DIAG_UNINSTALL_FOREIGN_MARKER,
+    UNINSTALL_MISSING_MARKER as DIAG_UNINSTALL_MISSING_MARKER,
+    DiagnosticsStore,
+    add_target as diag_add_target,
+    error_tail as diag_error_tail,
+    error_text as diag_error_text,
+    loss_uninstall_command as diag_loss_uninstall_command,
+    mtr_command as diag_mtr_command,
+    new_install_temp_dir as diag_new_install_temp_dir,
+    normalize_target as diag_normalize_target,
+    parse_mtr as diag_parse_mtr,
+    parse_ping as diag_parse_ping,
+    parse_probe as diag_parse_probe,
+    parse_speedtest as diag_parse_speedtest,
+    parse_speedtest_progress as diag_parse_speedtest_progress,
+    ping_command as diag_ping_command,
+    ping_result_valid as diag_ping_valid,
+    remove_target as diag_remove_target,
+    speedtest_cleanup_command as diag_speedtest_cleanup_command,
+    speedtest_command as diag_speedtest_command,
+    speedtest_download_command as diag_speedtest_download_command,
+    speedtest_existing_command as diag_speedtest_existing_command,
+    speedtest_extract_command as diag_speedtest_extract_command,
+    speedtest_install_command as diag_speedtest_install_command,
+    speedtest_job_start as diag_speedtest_job_start,
+    speedtest_prepare_command as diag_speedtest_prepare_command,
+    speedtest_progress_command as diag_speedtest_progress_command,
+    speedtest_stop_command as diag_speedtest_stop_command,
+    speedtest_uninstall_command as diag_speedtest_uninstall_command,
+    speedtest_verify_command as diag_speedtest_verify_command,
+    state_view as diag_state_view,
+)
 from managers.awg_plugin_updater import (
     COMPONENTS as AWG_PLUGIN_COMPONENTS,
     TOTAL_STEPS as AWG_PLUGIN_TOTAL_STEPS,
@@ -6071,7 +6113,8 @@ async def server_detail(request: Request, server_id: int):
                copy_targets=_instance_copy_targets(data, server_id),
                warp_import_sources=_warp_import_sources(data, server_id),
                torrent_plugin=torrent_plugin.status(server),
-               worker_configured=bool(server.get('worker')))
+               worker_configured=bool(server.get('worker')),
+               diag_installed=_diag_any_installed(server, server_id))
 
 
 @app.get('/server/{server_id}/worker', response_class=HTMLResponse, tags=["Worker"])
@@ -10701,6 +10744,15 @@ XRAY_UPDATE_STAGES = {'start': 1, 'host': 2, 'version': 3, 'arch': 4,
                       'build': 5, 'verify': 6, 'swap': 7, 'check': 8, 'done': 9}
 XRAY_UPDATE_TOTAL = 9
 
+DIAG_SPEEDTEST_INSTALL_STAGES = {'start': 1, 'prepare': 2, 'download': 3,
+                                 'extract': 4, 'install': 5, 'verify': 6,
+                                 'done': 7}
+DIAG_SPEEDTEST_INSTALL_TOTAL = 7
+DIAG_LOSS_INSTALL_STAGES = {'start': 1, 'install': 2, 'verify': 3, 'done': 4}
+DIAG_LOSS_INSTALL_TOTAL = 4
+DIAG_INSTALL_FLOWS = {'speedtest': 'diag_speedtest', 'loss': 'diag_loss'}
+DIAG_INSTALL_FLOW_SET = set(DIAG_INSTALL_FLOWS.values())
+
 FLOW_STAGES = {
     'protocol': PROTOCOL_INSTALL_STAGES,
     'smartroute': SMARTROUTE_INSTALL_STAGES,
@@ -10708,6 +10760,8 @@ FLOW_STAGES = {
     'warp': WARP_INSTALL_STAGES,
     'warp_import': WARP_IMPORT_STAGES,
     'xray_update': XRAY_UPDATE_STAGES,
+    'diag_speedtest': DIAG_SPEEDTEST_INSTALL_STAGES,
+    'diag_loss': DIAG_LOSS_INSTALL_STAGES,
 }
 FLOW_TOTALS = {
     'protocol': PROTOCOL_INSTALL_TOTAL,
@@ -10716,10 +10770,13 @@ FLOW_TOTALS = {
     'warp': WARP_INSTALL_TOTAL,
     'warp_import': WARP_IMPORT_TOTAL,
     'xray_update': XRAY_UPDATE_TOTAL,
+    'diag_speedtest': DIAG_SPEEDTEST_INSTALL_TOTAL,
+    'diag_loss': DIAG_LOSS_INSTALL_TOTAL,
 }
 
 INSTALL_OP_TTL = 60 * 60
 INSTALL_OP_KEEP = 20
+INSTALL_OP_LINE_LIMIT = 500
 _INSTALL_OPS = {}
 _INSTALL_ACTIVE = {}
 _INSTALL_OPS_LOADED = {'done': False}
@@ -10755,6 +10812,31 @@ def _install_ops_save():
         logger.warning("Cannot persist install operations", exc_info=True)
 
 
+def _install_append_line(op, stage, text):
+    """Append one operation line; diagnostics flows keep a bounded ring."""
+    entry = {
+        'ts': datetime.now().isoformat(timespec='seconds'),
+        'stage': stage,
+        'text': text,
+    }
+    if op.get('flow') not in DIAG_INSTALL_FLOW_SET:
+        op.setdefault('lines', []).append(entry)
+        return entry
+    lines = op.setdefault('lines', [])
+    try:
+        total = int(op.get('lines_total')) if op.get('lines_total') is not None \
+            else len(lines)
+    except (TypeError, ValueError, OverflowError):
+        total = len(lines)
+    lines.append(entry)
+    total += 1
+    op['lines_total'] = total
+    limit = INSTALL_OP_LINE_LIMIT - 1
+    if len(lines) > limit:
+        del lines[:len(lines) - limit]
+    return entry
+
+
 def _install_ops_load():
     """Load the journal once, after the process that owned the SSH is gone.
 
@@ -10772,26 +10854,30 @@ def _install_ops_load():
         return
     if not isinstance(stored, list):
         return
+    changed = False
     for op in stored:
         if not isinstance(op, dict) or not op.get('id'):
             continue
+        if op.get('flow') in DIAG_INSTALL_FLOW_SET and op.get('lines_total') is None:
+            op['lines_total'] = len(op.get('lines') or [])
         if op.get('state') == 'running':
+            changed = True
             op['state'] = 'failed'
             op['error'] = {
                 'code': 'interrupted',
                 'message': 'the panel restarted during the installation; '
                            'check the server state',
             }
-            op.setdefault('lines', []).append({
-                'ts': datetime.now().isoformat(timespec='seconds'),
-                'stage': 'error',
-                'text': 'panel restarted before the installation finished',
-            })
+            _install_append_line(
+                op, 'error',
+                'panel restarted before the installation finished')
             op['stage'] = 'error'
             op['finished_at'] = datetime.now().isoformat(timespec='seconds')
             op['finished_ts'] = datetime.now().timestamp()
         _INSTALL_OPS[op['id']] = op
     _install_ops_prune()
+    if changed:
+        _install_ops_save()
 
 
 def _install_ops_prune():
@@ -10808,7 +10894,7 @@ def _install_ops_prune():
             _INSTALL_OPS.pop(op['id'], None)
 
 
-def op_create(server_id, flow, total=None):
+def op_create(server_id, flow, total=None, **extra):
     """Register a running install and persist it before any work starts."""
     _install_ops_load()
     _install_ops_prune()
@@ -10826,6 +10912,11 @@ def op_create(server_id, flow, total=None):
         'percent': 0,
         'started_at': datetime.now().isoformat(timespec='seconds'),
     }
+    if extra:
+        op.update(extra)
+    if flow in DIAG_INSTALL_FLOW_SET:
+        op.setdefault('started_ts', int(time.time()))
+        op.setdefault('lines_total', 0)
     _INSTALL_OPS[op['id']] = op
     _INSTALL_ACTIVE[(server_id, flow)] = op['id']
     _install_ops_save()
@@ -10835,11 +10926,14 @@ def op_create(server_id, flow, total=None):
 def op_log(op, stage, message):
     """Append a detail line, advance the stage and mirror it to the panel log."""
     text = str(message)[-2000:]
-    op.setdefault('lines', []).append({
-        'ts': datetime.now().isoformat(timespec='seconds'),
-        'stage': stage,
-        'text': text,
-    })
+    if op.get('flow') in DIAG_INSTALL_FLOW_SET:
+        _install_append_line(op, stage, text)
+    else:
+        op.setdefault('lines', []).append({
+            'ts': datetime.now().isoformat(timespec='seconds'),
+            'stage': stage,
+            'text': text,
+        })
     mapped = _install_stage_step(op.get('flow'), stage)
     if mapped:
         step, total = mapped
@@ -10923,10 +11017,21 @@ def _install_op_payload(op, offset=0):
 
 
 def _install_op_of_server(op_id, server_id):
-    """Operation by id, only when it belongs to this server."""
+    """Operation by id, only when it belongs to this server and uid."""
     op = _INSTALL_OPS.get(op_id)
     if not op or op.get('server_id') != server_id:
         return None
+    if op.get('server_uid') is not None:
+        try:
+            servers = load_data().get('servers') or []
+            if not (isinstance(server_id, int) and 0 <= server_id < len(servers)):
+                return None
+            server = servers[server_id]
+            current_uid = str(server.get('uid') or server.get('host') or server_id)
+            if str(op.get('server_uid')) != current_uid:
+                return None
+        except Exception:
+            return None
     return op
 
 
@@ -19614,6 +19719,1182 @@ def pathlib_read_data_bytes():
     with open(DATA_FILE, 'rb') as source:
         return source.read()
 
+
+# ===== Network diagnostics add-ons: Ookla Speedtest + packet loss =====
+#
+# Two marketplace add-ons measure the server's own channel, on demand only:
+#   speedtest - Ookla Speedtest CLI from Ookla's apt repository (license is
+#               accepted per run with --accept-license --accept-gdpr)
+#   loss      - iputils-ping for the measurement + mtr-tiny for per-hop loss
+# Nothing polls in the background: a run is one explicit admin request, and
+# results live in .diagnostics_state.json, never in a data.json snapshot.
+
+DIAG_STATE_PATH = DATA_FILE + '.diagnostics_state.json'
+diag_store = DiagnosticsStore(DIAG_STATE_PATH)
+_DIAG_ACTIVE = set()
+_DIAG_STARTED = {}
+_DIAG_ACTIVE_LOCK = threading.Lock()
+_DIAG_INSTALL_TASKS = set()
+
+
+def _diag_server(server_id):
+    servers = load_data().get('servers') or []
+    if not isinstance(server_id, int) or not 0 <= server_id < len(servers):
+        return None
+    return servers[server_id]
+
+
+def _diag_uid(server, server_id):
+    return str(server.get('uid') or server.get('host') or server_id)
+
+
+def _diag_any_installed(server, server_id):
+    """Stored add-on state only: no SSH probe when rendering the page."""
+    apps = diag_store.read(_diag_uid(server, server_id)).get('apps') or {}
+    return any(isinstance(apps.get(name), dict) and bool(apps[name].get('installed'))
+               for name in ('speedtest', 'loss'))
+
+
+def _diag_begin(server_uid, kind):
+    """One measurement per server and kind: two speedtests would halve both."""
+    key = (server_uid, kind)
+    with _DIAG_ACTIVE_LOCK:
+        if key in _DIAG_ACTIVE:
+            return None
+        _DIAG_ACTIVE.add(key)
+        return key
+
+
+def _diag_end(key):
+    with _DIAG_ACTIVE_LOCK:
+        _DIAG_ACTIVE.discard(key)
+        _DIAG_STARTED.pop(key, None)
+
+
+def _diag_ssh(server, command, timeout):
+    ssh = get_ssh(server)
+    ssh.connect()
+    try:
+        out, err, code = ssh.run_command(command, timeout=timeout)
+    finally:
+        ssh.disconnect()
+    return (out or ''), (err or ''), code
+
+
+def _diag_sudo_ssh(server, script, timeout, on_line=None):
+    """Run the entire script under sudo; SSH handles passwords via stdin."""
+    ssh = get_ssh(server)
+    ssh.connect()
+    try:
+        wrapped = 'sh -c ' + shlex.quote(script)
+        out, err, code = ssh.run_sudo_command(
+            wrapped, timeout=timeout, on_line=on_line)
+    finally:
+        ssh.disconnect()
+    return (out or ''), (err or ''), code
+
+
+async def _diag_body(request):
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = None
+    return payload if isinstance(payload, dict) else {}
+
+
+def _diag_failure(code, message, status):
+    return JSONResponse({'error': message, 'code': code}, status_code=status)
+
+
+@app.get('/api/servers/{server_id}/diagnostics/status', tags=["Servers"])
+def api_diag_status(request: Request, server_id: int):
+    """Stored add-on state: installed apps, targets and the last measurements."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    return diag_store.read(_diag_uid(server, server_id))
+
+
+@app.post('/api/servers/{server_id}/diagnostics/probe', tags=["Servers"])
+def api_diag_probe(request: Request, server_id: int):
+    """Ask the host whether speedtest/mtr/ping are actually present."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    key = _diag_begin(uid, 'probe')
+    if key is None:
+        return _diag_failure('busy', 'Diagnostics is already running', 409)
+    try:
+        try:
+            out, err, _ = _diag_ssh(server, DIAG_PROBE_COMMAND, 20)
+        except Exception as exc:
+            logger.exception('Diagnostics probe failed')
+            return _diag_failure('ssh_failed', str(exc) or 'SSH failed', 502)
+        apps = diag_parse_probe(out)
+        at = int(time.time())
+        for app in apps.values():
+            app['at'] = at
+
+        def apply(record):
+            record['apps'] = apps
+            return diag_state_view(record)
+
+        return diag_store.update(uid, apply)
+    finally:
+        _diag_end(key)
+
+
+DIAG_INSTALL_DEADLINE = 300
+DIAG_INSTALL_PROBE_TIMEOUT = 20
+
+
+def _diag_iso_unix(value):
+    if not value:
+        return None
+    try:
+        return int(datetime.fromisoformat(str(value)).timestamp())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _diag_install_started_unix(op):
+    try:
+        if op.get('started_ts') is not None:
+            return int(float(op['started_ts']))
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return _diag_iso_unix(op.get('started_at'))
+
+
+def _diag_install_finished_unix(op):
+    try:
+        if op.get('finished_ts') is not None:
+            return int(float(op['finished_ts']))
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return _diag_iso_unix(op.get('finished_at'))
+
+
+def _diag_install_payload(op, offset=0):
+    """Flat polling payload of one diagnostics install operation.
+
+    ``offset`` is an absolute, monotonic line cursor. The ring keeps the
+    latest lines; a cursor that fell behind them receives a notice plus the
+    retained tail, while an up-to-date cursor receives only new lines.
+    """
+    lines = op.get('lines') or []
+    try:
+        offset = max(0, int(offset or 0))
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        total = (int(op.get('lines_total'))
+                 if op.get('lines_total') is not None else len(lines))
+    except (TypeError, ValueError, OverflowError):
+        total = len(lines)
+    if total < len(lines):
+        total = len(lines)
+    first = max(0, total - len(lines))
+    if offset < first:
+        omitted = first - offset
+        tail = lines[-(INSTALL_OP_LINE_LIMIT - 1):]
+        notice_ts = (tail[0].get('ts') if tail and isinstance(tail[0], dict)
+                     and tail[0].get('ts')
+                     else datetime.now().isoformat(timespec='seconds'))
+        selected = [{
+            'ts': notice_ts,
+            'stage': 'notice',
+            'text': '%d earlier log lines omitted' % omitted,
+        }] + tail
+    else:
+        index = max(0, offset - first)
+        selected = lines[index:] if index < len(lines) else []
+    state = op.get('state')
+    return {
+        'operation_id': op.get('id'),
+        'app': op.get('app'),
+        'state': state,
+        'stage': op.get('stage'),
+        'step': op.get('step', 0),
+        'total': op.get('total', 0),
+        'percent': op.get('percent', 0),
+        'lines': selected,
+        'next_offset': total,
+        'error': op.get('error'),
+        'started_at': _diag_install_started_unix(op),
+        'finished_at': _diag_install_finished_unix(op),
+        'cancelling': bool(op.get('cancel_requested')) and state == 'running',
+    }
+
+
+def _diag_install_get(server_id, uid, operation_id):
+    op = _INSTALL_OPS.get(operation_id)
+    if not op or op.get('flow') not in DIAG_INSTALL_FLOW_SET:
+        return None
+    if op.get('server_id') != server_id or op.get('server_uid') != uid:
+        return None
+    return op
+
+
+def _diag_install_latest(server_id, uid):
+    for op in reversed(list(_INSTALL_OPS.values())):
+        if (op.get('flow') in DIAG_INSTALL_FLOW_SET
+                and op.get('server_id') == server_id
+                and op.get('server_uid') == uid):
+            return op
+    return None
+
+
+def _diag_install_running_uid(uid):
+    for op in _INSTALL_OPS.values():
+        if (op.get('flow') in DIAG_INSTALL_FLOW_SET
+                and op.get('server_uid') == uid
+                and op.get('state') == 'running'):
+            return True
+    return False
+
+
+def _diag_abort_install_start(op, message):
+    """Mark a newly registered install failed without touching other keys."""
+    op_log(op, 'error', message)
+    op_finish(op, 'failed', error={
+        'code': 'install_failed', 'message': message})
+
+
+def _diag_install_task_done(op_id, task):
+    """Release the server if the background task stopped without finishing."""
+    try:
+        error = task.exception()
+    except asyncio.CancelledError:
+        logger.warning('Diagnostics install task was cancelled')
+    else:
+        if error is not None:
+            logger.error('Diagnostics install task failed: %r', error)
+    op = _INSTALL_OPS.get(op_id)
+    if not op or op.get('state') != 'running':
+        return
+    _diag_abort_install_start(op, 'Installation task stopped unexpectedly')
+
+
+@app.post('/api/servers/{server_id}/diagnostics/install/start', tags=["Servers"])
+async def api_diag_install_start(request: Request, server_id: int):
+    """Start one add-on install; the page polls the operation by id."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    body = await _diag_body(request)
+    app_name = str(body.get('app') or '')
+    flow = DIAG_INSTALL_FLOWS.get(app_name)
+    if not flow:
+        return _diag_failure('invalid_app', 'Unknown add-on', 400)
+    uid = _diag_uid(server, server_id)
+    _install_ops_load()
+    busy_message = None
+    with _INSTALL_CLAIM_LOCK:
+        if _diag_install_running_uid(uid):
+            busy_message = 'An add-on install is already running'
+        else:
+            with _DIAG_ACTIVE_LOCK:
+                diag_active = (uid, 'install') in _DIAG_ACTIVE
+            if _install_running(server_id) or diag_active:
+                busy_message = 'The server is busy with another operation'
+        op = None
+        if busy_message is None:
+            total = (DIAG_SPEEDTEST_INSTALL_TOTAL if app_name == 'speedtest'
+                     else DIAG_LOSS_INSTALL_TOTAL)
+            op = op_create(server_id, flow, total, app=app_name,
+                           server_uid=uid, cancel_requested=False)
+    if op is None:
+        return _diag_failure('busy', busy_message, 409)
+    coro = _run_diag_install(op['id'], server_id, uid, app_name)
+    try:
+        task = asyncio.create_task(coro)
+    except Exception:
+        logger.exception('Failed to start diagnostics install task')
+        try:
+            coro.close()
+        except Exception:
+            pass
+        _diag_abort_install_start(op, 'Could not start installation')
+        return _diag_failure('install_failed',
+                             'Could not start installation', 500)
+    _DIAG_INSTALL_TASKS.add(task)
+    task.add_done_callback(_DIAG_INSTALL_TASKS.discard)
+    task.add_done_callback(
+        lambda done, op_id=op['id']: _diag_install_task_done(op_id, done))
+    return {'operation_id': op['id']}
+
+
+@app.get('/api/servers/{server_id}/diagnostics/install/current', tags=["Servers"])
+def api_diag_install_current(request: Request, server_id: int):
+    """Flat payload of the latest diagnostics install for this server/uid."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    _install_ops_load()
+    op = _diag_install_latest(server_id, uid)
+    if not op:
+        return {}
+    return _diag_install_payload(op, 0)
+
+
+@app.get('/api/servers/{server_id}/diagnostics/install/{operation_id}', tags=["Servers"])
+def api_diag_install_status(request: Request, server_id: int, operation_id: str):
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    _install_ops_load()
+    op = _diag_install_get(server_id, uid, operation_id)
+    if not op:
+        return _diag_failure('not_found', 'Operation not found', 404)
+    try:
+        offset = max(0, int(request.query_params.get('offset', 0)))
+    except (TypeError, ValueError):
+        offset = 0
+    return _diag_install_payload(op, offset)
+
+
+@app.post('/api/servers/{server_id}/diagnostics/install/{operation_id}/cancel', tags=["Servers"])
+def api_diag_install_cancel(request: Request, server_id: int, operation_id: str):
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    _install_ops_load()
+    op = _diag_install_get(server_id, uid, operation_id)
+    if not op:
+        return _diag_failure('not_found', 'Operation not found', 404)
+    if op.get('state') != 'running':
+        return _diag_failure('not_running', 'Operation is not running', 409)
+    op['cancel_requested'] = True
+    _install_ops_save()
+    return {'status': 'cancelling'}
+
+
+def _diag_install_stages(app_name, temp_dir):
+    if app_name == 'speedtest':
+        return (
+            ('prepare', diag_speedtest_prepare_command(temp_dir), 120),
+            ('download', diag_speedtest_download_command(temp_dir), 180),
+            ('extract', diag_speedtest_extract_command(temp_dir), 60),
+            ('install', diag_speedtest_install_command(temp_dir), 60),
+            ('verify', diag_speedtest_verify_command(), 30),
+        )
+    return (
+        ('install', DIAG_LOSS_INSTALL, 300),
+        ('verify', DIAG_LOSS_VERIFY_COMMAND, 20),
+    )
+
+
+def _diag_relay(server, temp_dir, timeout):
+    from diagnostics_transfer import relay_download
+    ssh = get_ssh(server)
+    ssh.connect()
+    try:
+        return relay_download(ssh, temp_dir, timeout)
+    finally:
+        ssh.disconnect()
+
+
+async def _diag_install_stage(op, server, stage, command, timeout, deadline, temp_dir=None):
+    if op.get('cancel_requested'):
+        return ('cancelled', {'code': 'cancelled',
+                              'message': 'Installation cancelled'}, None)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return ('failed', {'code': 'timeout',
+                           'message': 'Installation timed out'}, None)
+    op_log(op, stage, '%s started' % stage)
+    stream_lock = threading.Lock()
+    stream_state = {'closed': False, 'live': False}
+
+    def close_stream():
+        with stream_lock:
+            stream_state['closed'] = True
+
+    def on_line(raw):
+        text = diag_error_text(raw, '', 2000)
+        if not text:
+            return
+        with stream_lock:
+            if stream_state['closed'] or op.get('state') != 'running':
+                return
+            stream_state['live'] = True
+            _install_append_line(op, stage, text)
+
+    out = ''
+    err = ''
+    code = None
+    try:
+        try:
+            out, err, code = await asyncio.to_thread(
+                _diag_sudo_ssh, server, command,
+                max(1.0, min(float(timeout), remaining)), on_line=on_line)
+            if (stage == 'download' and temp_dir and code in (6, 7, 28)
+                    and not op.get('cancel_requested')
+                    and deadline - time.monotonic() > 45):
+                close_stream()
+                op_log(op, stage, 'Direct download failed (curl %s); trying verified panel transfer' % code)
+                with stream_lock:
+                    stream_state['live'] = False
+                out, err, code = await asyncio.to_thread(
+                    _diag_relay, server, temp_dir, 40)
+        finally:
+            close_stream()
+    except Exception as exc:
+        message = diag_error_tail(exc, 'Installation failed', 1500)
+        timed = (isinstance(exc, TimeoutError)
+                 or 'timed out' in message.lower()
+                 or 'timeout' in message.lower()
+                 or time.monotonic() > deadline)
+        return ('failed', {
+            'code': 'timeout' if timed else 'install_failed',
+            'message': message or ('Installation timed out' if timed
+                                   else 'Installation failed'),
+        }, None)
+    if not stream_state['live']:
+        for line in (out or '').splitlines():
+            line = diag_error_text(line, '', 2000)
+            if line:
+                op_log(op, stage, line)
+        for line in (err or '').splitlines():
+            line = diag_error_text(line, '', 2000)
+            if line:
+                op_log(op, stage, line)
+    if code != 0:
+        raw_combined = (out or '') + '\n' + (err or '')
+        combined = raw_combined.lower()
+        timed = ('timed out' in combined or 'timeout' in combined
+                 or code == 124 or time.monotonic() > deadline)
+        message = diag_error_tail(raw_combined, 'Installation failed', 1500)
+        if timed:
+            return ('failed', {'code': 'timeout',
+                               'message': message or 'Installation timed out'},
+                    None)
+        return ('failed', {'code': 'install_failed',
+                           'message': message or 'Installation failed'}, None)
+    if op.get('cancel_requested'):
+        return ('cancelled', {'code': 'cancelled',
+                              'message': 'Installation cancelled'}, None)
+    op_log(op, stage, '%s finished' % stage)
+    return ('ok', None, None)
+
+
+async def _diag_install_confirm(op, server, app_name, deadline):
+    """Re-probe the host after the last step and update the stored apps."""
+    if op.get('cancel_requested'):
+        return ('cancelled', {'code': 'cancelled',
+                              'message': 'Installation cancelled'}, None)
+    server_id = op.get('server_id')
+    current = _diag_server(server_id)
+    if current is None or _diag_uid(current, server_id) != op.get('server_uid'):
+        return ('failed', {
+            'code': 'server_changed',
+            'message': 'Server identity changed; refresh the inventory',
+        }, None)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return ('failed', {'code': 'timeout',
+                           'message': 'Installation timed out'}, None)
+    probe_exc = None
+    out = err = ''
+    code = None
+    try:
+        out, err, code = await asyncio.to_thread(
+            _diag_ssh, server, DIAG_PROBE_COMMAND,
+            max(1.0, min(float(DIAG_INSTALL_PROBE_TIMEOUT), remaining)))
+    except Exception as exc:
+        probe_exc = exc
+    if op.get('cancel_requested'):
+        return ('cancelled', {'code': 'cancelled',
+                              'message': 'Installation cancelled'}, None)
+    if time.monotonic() > deadline:
+        return ('failed', {'code': 'timeout',
+                           'message': 'Installation timed out'}, None)
+    if probe_exc is not None:
+        message = diag_error_tail(probe_exc, 'Probe failed', 1500)
+        timed = (isinstance(probe_exc, TimeoutError)
+                 or 'timed out' in message.lower()
+                 or 'timeout' in message.lower())
+        return ('failed', {
+            'code': 'timeout' if timed else 'install_failed',
+            'message': message or 'Probe failed',
+        }, None)
+    if code != 0:
+        message = diag_error_tail(
+            (out or '') + '\n' + (err or ''), 'Probe failed', 1500)
+        if (code == 124 or (code == -1
+                            and ('timed out' in message.lower()
+                                 or 'timeout' in message.lower()))):
+            return ('failed', {'code': 'timeout',
+                               'message': message or 'Installation timed out'},
+                    None)
+        return ('failed', {'code': 'install_failed',
+                           'message': message or 'Probe failed'}, None)
+    for line in (out or '').splitlines():
+        line = diag_error_text(line, '', 2000)
+        if line:
+            op_log(op, 'verify', line)
+    for line in (err or '').splitlines():
+        line = diag_error_text(line, '', 2000)
+        if line:
+            op_log(op, 'verify', line)
+    apps = diag_parse_probe(out)
+    app_state = apps.get(app_name) if isinstance(apps, dict) else None
+    if not isinstance(app_state, dict) or not app_state.get('installed'):
+        return ('failed', {
+            'code': 'install_failed',
+            'message': '%s is not installed after the install' % app_name,
+        }, None)
+    at = int(time.time())
+    for app in apps.values():
+        if isinstance(app, dict):
+            app['at'] = at
+    uid = op.get('server_uid')
+
+    def apply(record):
+        record.setdefault('apps', {}).update(apps)
+        return None
+
+    diag_store.update(uid, apply)
+    return ('ok', None, None)
+
+
+async def _diag_install_execute(op, server, app_name, temp_dir, deadline):
+    if op.get('cancel_requested'):
+        return ('cancelled', {'code': 'cancelled',
+                              'message': 'Installation cancelled'}, None)
+    if time.monotonic() > deadline:
+        return ('failed', {'code': 'timeout',
+                           'message': 'Installation timed out'}, None)
+    if app_name == 'speedtest':
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ('failed', {'code': 'timeout',
+                               'message': 'Installation timed out'}, None)
+        try:
+            check_out, check_err, check_code = await asyncio.to_thread(
+                _diag_sudo_ssh, server, diag_speedtest_existing_command(),
+                max(1.0, min(30.0, remaining)))
+        except Exception as exc:
+            message = diag_error_tail(exc, 'Installation failed', 1500)
+            timed = (isinstance(exc, TimeoutError)
+                     or 'timed out' in message.lower()
+                     or 'timeout' in message.lower()
+                     or time.monotonic() > deadline)
+            return ('failed', {
+                'code': 'timeout' if timed else 'install_failed',
+                'message': message or 'Installation failed',
+            }, None)
+        if check_code != 0:
+            message = diag_error_tail(
+                (check_out or '') + '\n' + (check_err or ''),
+                'Installation failed', 1500)
+            return ('failed', {'code': 'install_failed',
+                               'message': message or 'Installation failed'},
+                    None)
+        existing_path = ''
+        for line in (check_out or '').splitlines():
+            line = line.strip()
+            if line.startswith(DIAG_SPEEDTEST_EXISTING_MARKER):
+                existing_path = line[len(DIAG_SPEEDTEST_EXISTING_MARKER):].strip()
+                break
+        if existing_path:
+            op_log(op, 'prepare',
+                   'existing Ookla Speedtest binary found in PATH: %s'
+                   % existing_path)
+            state, error, result = await _diag_install_confirm(
+                op, server, app_name, deadline)
+            if state != 'ok':
+                return state, error, result
+            if op.get('cancel_requested'):
+                return ('cancelled', {'code': 'cancelled',
+                                      'message': 'Installation cancelled'}, None)
+            if time.monotonic() > deadline:
+                return ('failed', {'code': 'timeout',
+                                   'message': 'Installation timed out'}, None)
+            return 'success', None, {'status': 'success', 'app': app_name,
+                                     'existing': True}
+    for stage, command, timeout in _diag_install_stages(app_name, temp_dir):
+        state, error, result = await _diag_install_stage(
+            op, server, stage, command, timeout, deadline, temp_dir)
+        if state != 'ok':
+            return state, error, result
+    state, error, result = await _diag_install_confirm(
+        op, server, app_name, deadline)
+    if state != 'ok':
+        return state, error, result
+    if op.get('cancel_requested'):
+        return ('cancelled', {'code': 'cancelled',
+                              'message': 'Installation cancelled'}, None)
+    if time.monotonic() > deadline:
+        return ('failed', {'code': 'timeout',
+                           'message': 'Installation timed out'}, None)
+    return 'success', None, {'status': 'success', 'app': app_name}
+
+
+async def _run_diag_install(op_id, server_id, uid, app_name):
+    op = _INSTALL_OPS.get(op_id)
+    if not op:
+        return
+    key = _diag_begin(uid, 'install')
+    if key is None:
+        op_log(op, 'error', 'An add-on install is already running')
+        op_finish(op, 'failed', error={
+            'code': 'busy', 'message': 'An add-on install is already running'})
+        return
+    temp_dir = None
+    cleanup_server = None
+    outcome = ('failed', {'code': 'install_failed',
+                          'message': 'Installation failed'}, None)
+    try:
+        data = load_data()
+        servers = data.get('servers') or []
+        if not (isinstance(server_id, int) and 0 <= server_id < len(servers)):
+            outcome = ('failed', {'code': 'server_not_found',
+                                  'message': 'Server not found'}, None)
+        else:
+            server = dict(servers[server_id])
+            if _diag_uid(server, server_id) != uid:
+                outcome = ('failed', {
+                    'code': 'server_changed',
+                    'message': 'Server identity changed; refresh the inventory',
+                }, None)
+            else:
+                cleanup_server = server
+                label = ('Speedtest (Ookla) installation started'
+                         if app_name == 'speedtest'
+                         else 'Ping / MTR installation started')
+                op_log(op, 'start', label)
+                if app_name == 'speedtest':
+                    temp_dir = diag_new_install_temp_dir()
+                deadline = time.monotonic() + DIAG_INSTALL_DEADLINE
+                outcome = await _diag_install_execute(
+                    op, server, app_name, temp_dir, deadline)
+    except Exception as exc:
+        logger.exception('Diagnostics install failed')
+        outcome = ('failed', {
+            'code': 'install_failed',
+            'message': diag_error_tail(exc, 'Installation failed', 1500)
+                       or 'Installation failed',
+        }, None)
+    finally:
+        if temp_dir and cleanup_server:
+            try:
+                await asyncio.to_thread(
+                    _diag_sudo_ssh, cleanup_server,
+                    diag_speedtest_cleanup_command(temp_dir), 20)
+            except Exception:
+                logger.warning('Diagnostics install cleanup failed', exc_info=True)
+        state, error, result = outcome
+        try:
+            if state == 'success':
+                op_log(op, 'done', 'installation complete')
+            elif state == 'failed':
+                op_log(op, 'error',
+                       (error or {}).get('message') or 'Installation failed')
+            op_finish(op, state, result=result, error=error)
+        finally:
+            _diag_end(key)
+
+
+@app.post('/api/servers/{server_id}/diagnostics/speedtest', tags=["Servers"])
+async def api_diag_speedtest(request: Request, server_id: int):
+    """Run Ookla Speedtest once against the server's own uplink."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    key = _diag_begin(uid, 'speedtest')
+    if key is None:
+        return _diag_failure('busy', 'Speedtest is already running', 409)
+    try:
+        state = diag_store.read(uid)
+        speed_app = (state.get('apps') or {}).get('speedtest') or {}
+        if speed_app and not speed_app.get('installed'):
+            return _diag_failure(
+                'not_installed', 'Speedtest (Ookla) is not installed', 409)
+        command = diag_speedtest_command(speed_app.get('path'))
+        try:
+            out, err, code = await asyncio.to_thread(
+                _diag_ssh, server, command, 180)
+        except Exception as exc:
+            logger.exception('Speedtest run failed')
+            return _diag_failure('ssh_failed',
+                                 diag_error_text(exc, 'SSH failed', 300), 502)
+        if code != 0 and re.search(r'speedtest:\s*(command\s+)?not found',
+                                   err + '\n' + out):
+            return _diag_failure(
+                'not_installed', 'Speedtest is not installed', 409)
+        combined = (err or '') + '\n' + (out or '')
+        if 'ConfigurationError' in combined or \
+                'Could not retrieve or read configuration' in combined:
+            logger.warning('Speedtest config endpoint unreachable: %r',
+                           combined.strip()[-300:])
+            return _diag_failure(
+                'speedtest_unreachable',
+                'Speedtest cannot reach cli.speedtest.net / www.speedtest.net', 502)
+        if code != 0:
+            detail = (err or out).strip().splitlines()[-1:] or ['speedtest failed']
+            return _diag_failure('speedtest_failed',
+                                 diag_error_text(detail[0], 'speedtest failed', 300),
+                                 502)
+        if not (out or '').strip():
+            # A look-alike CLI (speedtest-cli) exits 0 with empty stdout on
+            # Ookla flags; that is "not installed", not an unreadable result.
+            return _diag_failure(
+                'not_installed', 'Speedtest (Ookla) is not installed', 409)
+        try:
+            result = diag_parse_speedtest(out)
+        except ValueError:
+            logger.warning('Unreadable speedtest output: %r', (out or '')[:300])
+            return _diag_failure('speedtest_failed', 'Unreadable speedtest output', 502)
+
+        def apply(record):
+            record['speedtest'] = result
+            return diag_state_view(record)
+
+        return diag_store.update(uid, apply)
+    finally:
+        _diag_end(key)
+
+
+@app.post('/api/servers/{server_id}/diagnostics/speedtest/start', tags=["Servers"])
+async def api_diag_speedtest_start(request: Request, server_id: int):
+    """Start Ookla detached on the host and let the page poll its JSONL tail."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    key = _diag_begin(uid, 'speedtest')
+    if key is None:
+        return _diag_failure('busy', 'Speedtest is already running', 409)
+    state = diag_store.read(uid)
+    speed_app = (state.get('apps') or {}).get('speedtest') or {}
+    if speed_app and not speed_app.get('installed'):
+        _diag_end(key)
+        return _diag_failure(
+            'not_installed', 'Speedtest (Ookla) is not installed', 409)
+    try:
+        out, err, code = await asyncio.to_thread(
+            _diag_ssh, server,
+            diag_speedtest_job_start(speed_app.get('path')), 30)
+    except Exception as exc:
+        _diag_end(key)
+        logger.exception('Speedtest start failed')
+        return _diag_failure('ssh_failed',
+                             diag_error_text(exc, 'SSH failed', 300), 502)
+    if code != 0:
+        _diag_end(key)
+        detail = (err or out).strip().splitlines()[-1:] or ['start failed']
+        return _diag_failure('speedtest_failed',
+                             diag_error_text(detail[0], 'start failed', 300),
+                             502)
+    with _DIAG_ACTIVE_LOCK:
+        _DIAG_STARTED[key] = time.time()
+    return {'status': 'started'}
+
+
+@app.get('/api/servers/{server_id}/diagnostics/speedtest/progress', tags=["Servers"])
+async def api_diag_speedtest_progress(request: Request, server_id: int):
+    """Poll the detached run: real download/upload numbers, then the result."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    key = (uid, 'speedtest')
+    if key not in _DIAG_ACTIVE:
+        return {'state': 'idle'}
+    try:
+        out, err, _ = await asyncio.to_thread(
+            _diag_ssh, server, diag_speedtest_progress_command(), 30)
+    except Exception as exc:
+        logger.exception('Speedtest progress failed')
+        try:
+            await asyncio.to_thread(
+                _diag_ssh, server, diag_speedtest_stop_command(), 20)
+        except Exception:
+            logger.warning('Speedtest progress: stop after SSH error failed',
+                           exc_info=True)
+        _diag_end(key)
+        return _diag_failure('ssh_failed',
+                             diag_error_text(exc, 'SSH failed', 300), 502)
+    state = diag_parse_speedtest_progress(out)
+    if state.get('state') == 'done' and state.get('result'):
+        result = state['result']
+
+        def apply(record):
+            record['speedtest'] = result
+            return diag_state_view(record)
+
+        diag_store.update(uid, apply)
+        _diag_end(key)
+        return {'state': 'done', 'result': result}
+    if state.get('state') == 'failed':
+        _diag_end(key)
+        detail = state.get('error') or err or 'speedtest failed'
+        return _diag_failure('speedtest_failed',
+                             diag_error_text(detail, 'speedtest failed', 300),
+                             502)
+    started = _DIAG_STARTED.get(key)
+    if started and time.time() - started > 240:
+        try:
+            await asyncio.to_thread(
+                _diag_ssh, server, diag_speedtest_stop_command(), 20)
+        except Exception:
+            logger.warning('Speedtest timeout: group stop failed', exc_info=True)
+        _diag_end(key)
+        return _diag_failure('speedtest_timeout', 'Speedtest timed out', 504)
+    return state
+
+
+@app.post('/api/servers/{server_id}/diagnostics/speedtest/cancel', tags=["Servers"])
+async def api_diag_speedtest_cancel(request: Request, server_id: int):
+    """Abort a running speedtest: closing the modal must not leave it running.
+
+    The process is killed by its group (start uses setsid), the busy slot is
+    released, and stale pid/rc files are removed so the next start is clean.
+    """
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    key = (uid, 'speedtest')
+    if key not in _DIAG_ACTIVE:
+        return {'state': 'idle'}
+    try:
+        await asyncio.to_thread(
+            _diag_ssh, server, diag_speedtest_stop_command(), 20)
+    except Exception:
+        logger.warning('Speedtest cancel: stop command failed', exc_info=True)
+    _diag_end(key)
+    return {'state': 'cancelled'}
+
+
+@app.post('/api/servers/{server_id}/diagnostics/loss', tags=["Servers"])
+async def api_diag_loss(request: Request, server_id: int):
+    """Ping every saved target once; results are merged into the store."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    uid = _diag_uid(server, server_id)
+    key = _diag_begin(uid, 'loss')
+    if key is None:
+        return _diag_failure('busy', 'A packet-loss check is already running', 409)
+    try:
+        targets = diag_store.read(uid)['targets']
+        if not targets:
+            return _diag_failure('no_targets', 'No ping targets configured', 409)
+
+        def measure():
+            results = {}
+            for target in targets:
+                at = int(time.time())
+                try:
+                    out, err, code = _diag_ssh(
+                        server, diag_ping_command(target), 45)
+                except Exception as exc:
+                    parsed = diag_parse_ping('')
+                    parsed['at'] = at
+                    parsed['error'] = diag_error_text(exc, 'ping_failed', 200)
+                    results[target] = parsed
+                    continue
+                parsed = diag_parse_ping(out)
+                parsed['at'] = at
+                if not diag_ping_valid(parsed):
+                    detail = ''
+                    if err:
+                        for line in reversed(err.splitlines()):
+                            if line.strip():
+                                detail = line.strip()
+                                break
+                    parsed['error'] = diag_error_text(
+                        detail, 'ping_failed', 200) if detail else 'ping_failed'
+                results[target] = parsed
+            return results
+
+        results = await asyncio.to_thread(measure)
+
+        def apply(record):
+            record.setdefault('loss', {}).update(results)
+            return diag_state_view(record)
+
+        return diag_store.update(uid, apply)
+    finally:
+        _diag_end(key)
+
+
+@app.post('/api/servers/{server_id}/diagnostics/mtr', tags=["Servers"])
+async def api_diag_mtr(request: Request, server_id: int):
+    """Bounded MTR JSON report for one saved target; nothing is stored."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    body = await _diag_body(request)
+    target = diag_normalize_target(body.get('target'))
+    if not target:
+        return _diag_failure('invalid_target', 'Invalid target', 400)
+    uid = _diag_uid(server, server_id)
+    state = diag_store.read(uid)
+    targets = state.get('targets') or []
+    if target not in targets:
+        return _diag_failure('target_not_found', 'Target not found', 400)
+    key = _diag_begin(uid, 'mtr')
+    if key is None:
+        return _diag_failure('busy', 'An MTR check is already running', 409)
+    try:
+        loss_app = (state.get('apps') or {}).get('loss') or {}
+        if loss_app and not loss_app.get('installed'):
+            return _diag_failure('mtr_unavailable', 'MTR is not installed', 409)
+        try:
+            out, err, code = await asyncio.to_thread(
+                _diag_ssh, server, diag_mtr_command(target), 35)
+        except Exception as exc:
+            logger.exception('MTR check failed')
+            return _diag_failure(
+                'mtr_failed', diag_error_text(exc, 'MTR failed', 200), 502)
+        combined = ((out or '') + '\n' + (err or ''))
+        lower = combined.lower()
+        unavailable = (code == 127 or '__awp_mtr_missing__' in lower
+                       or 'mtr: command not found' in lower
+                       or 'mtr: not found' in lower)
+        if unavailable:
+            return _diag_failure('mtr_unavailable', 'MTR is not installed', 409)
+        if code != 0:
+            detail = ''
+            for line in reversed(combined.splitlines()):
+                if line.strip():
+                    detail = line.strip()
+                    break
+            return _diag_failure(
+                'mtr_failed', diag_error_text(detail, 'MTR failed', 200), 502)
+        try:
+            hops = diag_parse_mtr(out)
+        except ValueError:
+            return _diag_failure('mtr_failed', 'Unreadable MTR output', 502)
+        return {'target': target, 'hops': hops}
+    finally:
+        _diag_end(key)
+
+
+def _diag_begin_uninstall(server_uid, app_name):
+    """Reserve install + app-measurement slots atomically for uninstall."""
+    keys = [(server_uid, 'install')]
+    if app_name == 'speedtest':
+        keys.append((server_uid, 'speedtest'))
+    else:
+        keys.extend([(server_uid, 'loss'), (server_uid, 'mtr')])
+    with _DIAG_ACTIVE_LOCK:
+        if any(key in _DIAG_ACTIVE for key in keys):
+            return None
+        if _diag_install_running_uid(server_uid):
+            return None
+        for key in keys:
+            _DIAG_ACTIVE.add(key)
+        return keys
+
+
+@app.post('/api/servers/{server_id}/diagnostics/uninstall', tags=["Servers"])
+async def api_diag_uninstall(request: Request, server_id: int):
+    """Remove only the recognized diagnostics add-on and re-probe the host."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    body = await _diag_body(request)
+    app_name = str(body.get('app') or '')
+    return await _diag_uninstall(server_id, server, app_name)
+
+
+async def _diag_uninstall(server_id, server, app_name, log=None):
+    if app_name not in ('speedtest', 'loss'):
+        return _diag_failure('invalid_app', 'Unknown add-on', 400)
+    uid = _diag_uid(server, server_id)
+    _install_ops_load()
+    state = diag_store.read(uid)
+    apps = state.get('apps') if isinstance(state.get('apps'), dict) else {}
+    record = apps.get(app_name) if isinstance(apps.get(app_name), dict) else {}
+    if record:
+        if app_name == 'speedtest':
+            rec_path = str(record.get('path') or '')
+            if rec_path and rec_path not in (
+                    DIAG_SPEEDTEST_BIN, '/usr/bin/speedtest', '/bin/speedtest'):
+                return _diag_failure('foreign_install',
+                                     'Existing installation is not recognized', 409)
+            if not record.get('installed'):
+                return _diag_failure('not_installed',
+                                     'Add-on is not installed', 409)
+        else:
+            if not record.get('installed') and not record.get('mtr'):
+                return _diag_failure('not_installed',
+                                     'Add-on is not installed', 409)
+    token = _aux_reserve(server_id, 'diag_uninstall')
+    if not token:
+        if _diag_install_running_uid(uid):
+            message = 'An add-on install is already running'
+        else:
+            message = 'The server is busy with another operation'
+        return _diag_failure('busy', message, 409)
+    keys = None
+    try:
+        keys = _diag_begin_uninstall(uid, app_name)
+        if keys is None:
+            return _diag_failure('busy', 'Diagnostics is already running', 409)
+        script = (diag_speedtest_uninstall_command()
+                  if app_name == 'speedtest'
+                  else diag_loss_uninstall_command())
+        timeout = 180 if app_name == 'speedtest' else 300
+        try:
+            out, err, code = await asyncio.to_thread(
+                _diag_sudo_ssh, server, script, timeout)
+        except Exception as exc:
+            logger.exception('Diagnostics uninstall failed')
+            return _diag_failure(
+                'ssh_failed', diag_error_text(exc, 'SSH failed', 300), 502)
+        combined = (out or '') + '\n' + (err or '')
+        if log is not None:
+            log.extend(diag_error_text(line, '', 2000) for line in combined.splitlines() if line.strip())
+        if (DIAG_UNINSTALL_MISSING_MARKER in combined) or code == 21:
+            return _diag_failure('not_installed',
+                                 'Add-on is not installed', 409)
+        if (DIAG_UNINSTALL_FOREIGN_MARKER in combined) or code == 22:
+            return _diag_failure('foreign_install',
+                                 'Existing installation is not recognized', 409)
+        if (DIAG_UNINSTALL_DEPENDENCY_MARKER in combined) or code == 25:
+            return _diag_failure(
+                'dependent_packages',
+                'Package removal would affect other packages', 409)
+        if (DIAG_UNINSTALL_BACKUP_MARKER in combined) or code == 23:
+            return _diag_failure(
+                'backup_failed',
+                'Verified backup failed; the add-on was not removed', 502)
+        if code != 0:
+            return _diag_failure(
+                'uninstall_failed',
+                diag_error_tail(combined, 'Uninstall failed', 1500), 502)
+        try:
+            probe_out, probe_err, probe_code = await asyncio.to_thread(
+                _diag_ssh, server, DIAG_PROBE_COMMAND, 20)
+        except Exception as exc:
+            logger.exception('Diagnostics uninstall post-probe failed')
+            return _diag_failure(
+                'ssh_failed', diag_error_text(exc, 'SSH failed', 300), 502)
+        if probe_code != 0:
+            return _diag_failure(
+                'uninstall_failed',
+                diag_error_tail((probe_out or '') + '\n' + (probe_err or ''),
+                                'Probe failed', 1500) or 'Probe failed', 502)
+        fresh_apps = diag_parse_probe(probe_out)
+        at = int(time.time())
+        for app in fresh_apps.values():
+            app['at'] = at
+
+        def apply(store_record):
+            store_record['apps'] = fresh_apps
+            return diag_state_view(store_record)
+
+        result = diag_store.update(uid, apply)
+        info = fresh_apps.get(app_name) or {}
+        if app_name == 'speedtest':
+            still_present = bool(info.get('installed'))
+        else:
+            still_present = bool(info.get('installed') or info.get('mtr'))
+        if still_present:
+            return _diag_failure(
+                'uninstall_failed',
+                'Add-on is still present after uninstall', 502)
+        return result
+    finally:
+        try:
+            if keys:
+                for key in reversed(keys):
+                    _diag_end(key)
+        finally:
+            _aux_release(server_id, token)
+
+
+@app.post('/api/servers/{server_id}/diagnostics/targets', tags=["Servers"])
+async def api_diag_targets(request: Request, server_id: int):
+    """Append a validated ping target: ``{"target": "example.com"}``."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    body = await _diag_body(request)
+    uid = _diag_uid(server, server_id)
+    raw = body.get('target')
+
+    # The read-add-write runs inside one mutate() so two parallel POSTs cannot
+    # drop each other's target.
+    def apply(record):
+        targets, error = diag_add_target(record.get('targets'), raw)
+        if error:
+            return error
+        record['targets'] = targets
+        return diag_state_view(record)
+
+    result = diag_store.update(uid, apply)
+    if isinstance(result, str):
+        return _diag_failure(result, result, 400)
+    return result
+
+
+@app.delete('/api/servers/{server_id}/diagnostics/targets', tags=["Servers"])
+async def api_diag_targets_delete(request: Request, server_id: int):
+    """Remove one ping target, or all of them: ``{"target": ...}`` / ``{"all": true}``."""
+    if not _check_admin(request):
+        return _diag_failure('forbidden', 'Forbidden', 403)
+    server = _diag_server(server_id)
+    if server is None:
+        return _diag_failure('server_not_found', 'Server not found', 404)
+    body = await _diag_body(request)
+    uid = _diag_uid(server, server_id)
+    raw = body.get('target')
+    clear_all = bool(body.get('all'))
+
+    def apply(record):
+        if clear_all:
+            record['targets'] = []
+            return diag_state_view(record)
+        targets, error = diag_remove_target(record.get('targets'), raw)
+        if error:
+            return error
+        record['targets'] = targets
+        return diag_state_view(record)
+
+    result = diag_store.update(uid, apply)
+    if isinstance(result, str):
+        return _diag_failure(result, result, 400)
+    return result
 
 if __name__ == '__main__':
     # PANEL_STORAGE=s3: restore the data directory from the bucket before anything

@@ -564,6 +564,7 @@
     }
     .srv-header .srv-action { min-height: 32px; padding: 6px 11px; font-size: .78rem; }
     .srv-header .srv-action .ui-icon { width: 15px; height: 15px; }
+    .srv-header #diagnosticsBtn[hidden] { display: none !important; }
 
     @media (max-width: 960px) {
         .srv-header__main { flex-direction: column; align-items: stretch; gap: 12px; }
@@ -2177,10 +2178,73 @@
         }
     };
 
-    let installOp = null; // {opId, flow, timer, offset, creep, creepRunning, display, cap, step, total}
+    let installOp = null; // {opId, flow, poller, creep, creepRunning, display, cap, step, total}
+
+    function installOperationUrl(flow, opId, offset) {
+        if (flow === 'warp' || flow === 'warp_import') {
+            return `/api/servers/${SERVER_ID}/install/progress?operation_id=${encodeURIComponent(opId)}&offset=${offset}`;
+        }
+        return `/api/servers/${SERVER_ID}/${flow}/install/${encodeURIComponent(opId)}?offset=${offset}`;
+    }
+
+    // Single polling engine for every install flow. A presentation supplies the
+    // URL and renders each response; this keeps timers, offsets, retries and
+    // stale-response protection identical for protocols, marketplace apps and
+    // diagnostics.
+    function createInstallOpPoller(options) {
+        let timer = null;
+        let stopped = true;
+        let offset = options.initialOffset || 0;
+        let failures = 0;
+        async function pollInstallOperation() {
+            if (stopped) return;
+            try {
+                const data = await apiCall(options.url(offset), 'GET');
+                if (stopped) return;
+                if (options.validate && !options.validate(data)) {
+                    throw new Error(options.invalidMessage || 'Invalid install response');
+                }
+                if (data.next_offset !== undefined && data.next_offset !== null) {
+                    offset = data.next_offset;
+                }
+                failures = 0;
+                await options.onData(data);
+                if (stopped) return;
+                if (data.state === 'running') {
+                    timer = setTimeout(pollInstallOperation, options.interval || 1000);
+                } else {
+                    stopped = true;
+                }
+            } catch (error) {
+                if (stopped) return;
+                failures += 1;
+                const retry = options.onError
+                    ? options.onError(error, failures)
+                    : (options.errorInterval || 3000);
+                if (retry === false || retry === null || retry === undefined) {
+                    stopped = true;
+                    return;
+                }
+                timer = setTimeout(pollInstallOperation, retry);
+            }
+        }
+        return {
+            start() {
+                if (!stopped) return;
+                stopped = false;
+                failures = 0;
+                pollInstallOperation();
+            },
+            stop() {
+                stopped = true;
+                clearTimeout(timer);
+            },
+        };
+    }
 
     function renderInstallOpProgress(opId, flow) {
-        installOp = {opId, flow, offset: 0, timer: null, creep: null, creepRunning: false, display: 0, cap: 0, step: 0, total: 0};
+        if (installOp?.poller) installOp.poller.stop();
+        installOp = {opId, flow, poller: null, creep: null, creepRunning: false, display: 0, cap: 0, step: 0, total: 0};
         document.getElementById('installForm').classList.add('hidden');
         document.getElementById('installDone').style.display = 'none';
         const warpCta = document.getElementById('installWarpCta');
@@ -2218,7 +2282,16 @@
             else titleEl.textContent = _('install_protocol');
         }
         openModal('installModal');
-        pollInstallOp();
+        installOp.poller = createInstallOpPoller({
+            url: offset => installOperationUrl(installOp.flow, installOp.opId, offset),
+            onData: processInstallOpData,
+            onError: error => {
+                const logEl = document.getElementById('installLog');
+                if (logEl) logEl.textContent += error.message + '\n';
+                return 3000;
+            },
+        });
+        installOp.poller.start();
     }
 
     function setInstallOpProgress(step, total, percent, running, stageKey) {
@@ -2273,27 +2346,16 @@
         logEl.scrollTop = logEl.scrollHeight;
     }
 
-    async function pollInstallOp() {
+    async function processInstallOpData(data) {
         if (!installOp) return;
         const logEl = document.getElementById('installLog');
-        try {
-            // Both the WARP app install and the profile import share the
-            // generic progress endpoint; the other flows have their own.
-            const url = (installOp.flow === 'warp' || installOp.flow === 'warp_import')
-                ? `/api/servers/${SERVER_ID}/install/progress?operation_id=${encodeURIComponent(installOp.opId)}&offset=${installOp.offset}`
-                : `/api/servers/${SERVER_ID}/${installOp.flow}/install/${encodeURIComponent(installOp.opId)}?offset=${installOp.offset}`;
-            const data = await apiCall(url, 'GET');
-            installOp.offset = data.next_offset || installOp.offset;
-            // The backend echoes the flow: trust it over the caller's guess,
-            // so a stage map can never be looked up under the wrong key.
-            if (data.flow) installOp.flow = data.flow;
-            setInstallOpProgress(data.step, data.total, data.percent, data.state === 'running', data.stage);
-            appendInstallOpLines(data.lines);
-            if (data.state === 'running') {
-                installOp.timer = setTimeout(pollInstallOp, 1000);
-                return;
-            }
-            // Terminal state
+        // The backend echoes the flow: trust it over the caller's guess,
+        // so a stage map can never be looked up under the wrong key.
+        if (data.flow) installOp.flow = data.flow;
+        setInstallOpProgress(data.step, data.total, data.percent, data.state === 'running', data.stage);
+        appendInstallOpLines(data.lines);
+        if (data.state === 'running') return;
+        // Terminal state
             const stageEl = document.getElementById('installStage');
             const fillEl = document.getElementById('installProgressFill');
             const flow = installOp.flow;
@@ -2377,10 +2439,6 @@
                 if (stageEl) stageEl.textContent = _('awg_plugin_cancelled');
             }
             installOp = null;
-        } catch (error) {
-            if (logEl) logEl.textContent += error.message + '\n';
-            installOp.timer = setTimeout(pollInstallOp, 3000);
-        }
     }
 
     // Статус плагина тоже дорогой (16 SSH-команд): грузим последним.
@@ -2464,6 +2522,9 @@
     <div id="serverStatus" class="srv-header__status">
         <div class="srv-header__badges" id="statusBadges"></div>
         <div class="srv-header__actions">
+            <button class="btn btn-secondary btn-sm srv-action" onclick="openDiagnostics()" id="diagnosticsBtn"{% if not diag_installed %} hidden{% endif %}>
+                {{ ui_icon('activity', 15) }} <span>{{ _('diag_title') }}</span>
+            </button>
             <button class="btn btn-primary btn-sm srv-action" onclick="openMarketplaceModal()" id="marketplaceBtn">
                 {{ ui_icon('store', 15) }} <span>{{ _('marketplace') }}</span>
             </button>
@@ -3381,6 +3442,7 @@
             </div>
             <button class="modal-close" onclick="closeModal('marketplaceModal')">×</button>
         </div>
+        <button class="btn btn-secondary btn-sm diag-resume" hidden onclick="diagShowSetup()"></button>
         <div id="marketplaceContent"></div>
         {% if current_user and current_user.role == 'admin' %}
         <div class="marketplace-category">
@@ -3400,6 +3462,141 @@
 {% if torrent_plugin and torrent_plugin.installed %}
 {% include '_torrent_plugin_modal.html' %}
 {% endif %}
+
+<!-- ===== Network diagnostics modal: Speedtest + packet loss add-ons ===== -->
+<div class="modal-backdrop" id="diagnosticsModal">
+    <div class="modal diag-modal">
+        <div class="modal-header">
+            <div>
+                <h2 class="modal-title">{{ ui_icon('activity', 16) }} {{ _('diag_title') }}</h2>
+                <div class="text-muted text-sm" id="diagSubtitle"></div>
+            </div>
+            <button class="modal-close" onclick="closeModal('diagnosticsModal'); diagOnClose()">×</button>
+        </div>
+        <button class="btn btn-secondary btn-sm diag-resume" hidden onclick="diagShowSetup()"></button>
+        <div class="diag-tabs" role="tablist">
+            <button class="diag-tab active" type="button" data-tab="speed" onclick="diagTab('speed')">{{ ui_icon('gauge', 14) }} {{ _('diag_speedtest_title') }}</button>
+            <button class="diag-tab" type="button" data-tab="loss" onclick="diagTab('loss')">{{ ui_icon('packet-loss', 14) }} {{ _('diag_loss_title') }}</button>
+        </div>
+
+        <div class="diag-body" id="diagTabSpeed">
+            <div class="diag-speed" id="diagSpeedLayout">
+                <div class="diag-gauge-wrap">
+                    <div class="diag-gauge" id="diagGauge">
+                        <svg viewBox="0 0 286 286" aria-hidden="true">
+                            <defs>
+                                <linearGradient id="diagArcGrad" x1="0" y1="0" x2="1" y2="1">
+                                    <stop offset="0" stop-color="var(--accent)"/>
+                                    <stop offset="1" stop-color="var(--success)"/>
+                                </linearGradient>
+                                <linearGradient id="diagNeedleGrad" x1="0" y1="1" x2="0" y2="0">
+                                    <stop offset="0" stop-color="var(--diag-needle-lo)"/>
+                                    <stop offset="0.58" stop-color="var(--diag-needle-mid)"/>
+                                    <stop offset="1" stop-color="var(--diag-needle-hi)"/>
+                                </linearGradient>
+                            </defs>
+                            <path class="diag-track" d="M 51.08 234.92 A 130 130 0 1 1 234.92 234.92"
+                                  fill="none" stroke-width="23"/>
+                            <path class="diag-arc" id="diagArc" d="M 51.08 234.92 A 130 130 0 1 1 234.92 234.92"
+                                  fill="none" stroke-width="23" stroke-linecap="butt"
+                                  stroke-dasharray="612.6" stroke-dashoffset="612.6"/>
+                            <path class="diag-needle" id="diagNeedle"
+                                  d="M 133,143 L 153,143 L 148,58 L 138,58 Z"
+                                  transform="rotate(225 143 143)"/>
+                            <g class="diag-scale" id="diagScale"></g>
+                        </svg>
+                        <div class="diag-readout">
+                            <div class="diag-gauge-val" id="diagGaugeVal">—</div>
+                            <div class="diag-gauge-lbl" id="diagGaugeLabel">{{ _('diag_download') }} · {{ _('diag_mbps') }}</div>
+                        </div>
+                    </div>
+                </div>
+                <div class="diag-side">
+                    <div class="diag-kpi"><span>{{ ui_icon('arrow-down', 13) }} {{ _('diag_download') }}</span><b id="diagDownloadKpi">—</b></div>
+                    <div class="diag-kpi"><span>{{ ui_icon('arrow-up', 13) }} {{ _('diag_upload') }}</span><b id="diagUpload">—</b></div>
+                    <div class="diag-kpi"><span>{{ ui_icon('ping', 13) }} {{ _('diag_ping') }}</span><b id="diagPing">—</b></div>
+                    <div class="diag-kpi"><span>{{ ui_icon('activity', 13) }} {{ _('diag_jitter') }}</span><b id="diagJitter">—</b></div>
+                    <div class="diag-provider" id="diagProvider"></div>
+                    <div class="diag-actions">
+                        <button class="btn btn-primary btn-sm" type="button" id="diagRunSpeed" onclick="diagRunSpeed()">{{ ui_icon('gauge', 14) }} {{ _('diag_run_test') }}</button>
+                        <span class="text-muted text-sm" id="diagSpeedAt"></span>
+                    </div>
+                </div>
+            </div>
+            <div class="diag-install-state" id="diagInstallState" hidden>
+                <span>{{ _('diag_install_missing') }}</span>
+                <button class="btn btn-primary btn-sm" type="button" data-diag-install="speedtest" onclick="diagInstall('speedtest')">{{ _('install') }}</button>
+            </div>
+            <div class="diag-hint">{{ _('diag_license_hint') }}</div>
+        </div>
+
+        <div class="diag-body" id="diagTabLoss" hidden>
+            <div class="diag-install-state" id="diagLossInstall" hidden>
+                <span>Ping / MTR</span>
+                <button class="btn btn-primary btn-sm" type="button" data-diag-install="loss" onclick="diagInstall('loss')">{{ _('install') }}</button>
+            </div>
+            <div class="diag-loss-head">
+                <span>{{ _('diag_target') }}</span>
+                <span>{{ _('diag_loss_pct') }}</span>
+                <span>{{ _('diag_rtt') }}</span>
+                <span class="diag-last">{{ _('diag_when') }}</span>
+            </div>
+            <div id="diagLossRows"></div>
+            <section id="diagTrace" hidden aria-live="polite">
+                <strong id="diagTraceTitle"></strong>
+                <div id="diagTraceResult"></div>
+                <div class="diag-hint">{{ _('diag_mtr_hint') }}</div>
+            </section>
+            <div class="diag-loss-empty" id="diagLossEmpty" hidden>{{ _('diag_no_targets') }}</div>
+            <div class="diag-add-row">
+                <button class="diag-add" type="button" onclick="diagShowAdd()">{{ ui_icon('plus', 14) }} {{ _('diag_add_target') }}</button>
+                <button class="diag-add diag-clear" type="button" id="diagClearTargets" onclick="diagClearTargets()">{{ ui_icon('trash', 14) }} {{ _('diag_clear_targets') }}</button>
+            </div>
+            <div class="diag-add-form" id="diagAddForm" hidden>
+                <input class="form-input" id="diagTarget" placeholder="{{ _('diag_target_placeholder') }}" autocomplete="off">
+                <button class="btn btn-secondary btn-sm" type="button" onclick="diagShowAdd()">{{ _('cancel') }}</button>
+                <button class="btn btn-primary btn-sm" type="button" onclick="diagAddTarget()">{{ _('add') }}</button>
+            </div>
+            <div class="diag-actions diag-actions--loss">
+                <button class="btn btn-primary btn-sm" type="button" id="diagRunLoss" onclick="diagRunLoss()">{{ ui_icon('activity', 14) }} {{ _('diag_run_all') }}</button>
+                <span class="text-muted text-sm" id="diagLossAt"></span>
+            </div>
+            <div class="diag-hint">{{ _('diag_loss_hint') }}</div>
+        </div>
+
+        <div class="modal-footer diag-foot">
+            <span class="text-muted text-sm">{{ _('diag_footnote') }}</span>
+            <div class="flex gap-sm">
+                <button class="btn btn-secondary btn-sm" type="button" onclick="loadDiagnosticsStatus(true); diagResumeSetup()">{{ _('diag_refresh') }}</button>
+                <button class="btn btn-secondary btn-sm" type="button" onclick="closeModal('diagnosticsModal'); diagOnClose()">{{ _('close') }}</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="modal-backdrop" id="diagSetupModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="diagSetupTitle">
+        <div class="modal-header">
+            <h2 class="modal-title" id="diagSetupTitle"></h2>
+            <button type="button" class="modal-close" aria-label="{{ _('close') }}" onclick="closeModal('diagSetupModal')">×</button>
+        </div>
+        <div class="diag-setup-stage" role="status" id="diagSetupStage"></div>
+        <div class="diag-setup-track" id="diagSetupBar" role="progressbar"
+             aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="diagSetupStage">
+            <div class="diag-setup-fill" id="diagSetupFill"></div>
+        </div>
+        <div class="diag-setup-time" id="diagSetupTime"></div>
+        <details class="diag-setup-details" id="diagSetupDetails">
+            <summary>{{ _('diag_setup_log') }}</summary>
+            <pre class="diag-setup-log" id="diagSetupLog" dir="ltr" aria-live="polite"></pre>
+        </details>
+        <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" id="diagSetupCancel" onclick="diagCancelSetup()">{{ _('cancel') }}</button>
+            <button type="button" class="btn btn-primary" id="diagSetupRetry" hidden onclick="diagInstall(diagSetup.app)">{{ _('diag_retry') }}</button>
+            <button type="button" class="btn btn-secondary" id="diagSetupClose" onclick="closeModal('diagSetupModal')">{{ _('close') }}</button>
+        </div>
+    </div>
+</div>
 
 <!-- ===== Install Protocol Modal ===== -->
 <div class="modal-backdrop" id="installModal">
@@ -4845,10 +5042,13 @@
         { kind: 'plugin', id: 'torrent_guard', category: 'services', icon: 'shield', titleKey: 'tp_name', descKey: 'tp_desc', badge: 'NEW' },
         { proto: 'nginx', category: 'web_servers', icon: '🌐', title: 'NGINX', descKey: 'nginx_desc' },
         { proto: 'haproxy', category: 'web_servers', icon: '⚖️', title: 'HAProxy', descKey: 'haproxy_desc' },
+        { proto: 'speedtest', category: 'diagnostics', icon: '🚀', title: 'Speedtest (Ookla)', descKey: 'diag_speedtest_desc', badge: 'NEW' },
+        { proto: 'loss', category: 'diagnostics', icon: '📉', title: 'Ping / MTR', descKey: 'diag_loss_desc' },
     ];
     const MARKETPLACE_CATEGORIES = [
         { id: 'protocols', icon: '🔐', titleKey: 'protocols' },
         { id: 'services', icon: '🛠', titleKey: 'services' },
+        { id: 'diagnostics', icon: '🩺', titleKey: 'diag_title' },
         { id: 'web_servers', icon: '🌐', titleKey: 'web_servers' },
     ];
     let currentInstallProto = 'awg';
@@ -5345,32 +5545,47 @@
                             if (app.kind === 'plugin') {
                                 return renderMarketplacePluginCard(app);
                             }
+                            const isDiag = app.category === 'diagnostics';
                             const isSmart = app.proto === 'smartroute';
                             const isRkn = app.proto === 'rknblock';
                             const isWarp = app.proto === 'warp';
                             const rknUnknown = isRkn && (!rknBlockStatus || rknBlockStatus.available === false);
                             const isHostApp = isSmart || isRkn || isWarp;
-                            const installed = isSmart ? !!(smartRouteStatus && smartRouteStatus.installed)
+                            const diagInstalled = !!app.addonInstalled;
+                            const installed = isDiag ? diagInstalled
+                                : isSmart ? !!(smartRouteStatus && smartRouteStatus.installed)
                                 : (isRkn ? !!(rknBlockStatus && rknBlockStatus.installed)
                                     : (isWarp ? warpIsInstalled()
                                         : baseInstalled(app.proto)));
-                            const canInstallAnother = installed && isMultiInstanceBase(app.proto);
+                            const canInstallAnother = !isDiag && installed && isMultiInstanceBase(app.proto);
                             // WARP is not a host-level binary: wgcf and
                             // warp0.conf live inside an AmneziaWG container, so
                             // an exit-only host has nothing to install into.
                             const warpNoTarget = isWarp && !installed && !warpHasTargetInstance();
+                            const actionLabel = isDiag
+                                ? (app.installing ? _('diag_installing') : installed ? _('installed') : _('install'))
+                                : (isSmart ? (installed ? _('installed') : _('smartroute_open'))
+                                    : (warpNoTarget ? _('srv_warp_no_awg')
+                                        : (canInstallAnother ? _('install_another')
+                                            : (installed ? _('installed') : _('install')))));
                             // Установленное приложение не открывается из
                             // магазина: у него есть своя плитка, а клик по
                             // «Открыть» закрывал модалку и прокручивал страницу
                             // наверх. Кнопка просто «Установлен».
-                            const action = isSmart
+                            const action = isDiag
+                                ? (installed || app.installBlocked ? 'disabled' : `onclick="diagInstall('${app.proto}')"`)
+                                : isSmart
                                 ? (installed ? 'disabled' : `onclick="openSmartRouteModal()"`)
                                 : (isWarp
                                     ? (installed || warpNoTarget ? 'disabled' : `onclick="closeModal('marketplaceModal'); installWarp()"`)
                                     : (isRkn
                                         ? (installed || rknUnknown ? 'disabled' : `onclick="closeModal('marketplaceModal'); installRknBlock()"`)
                                         : (installed && !canInstallAnother ? 'disabled' : `onclick="installFromMarketplace('${app.proto}', ${canInstallAnother ? 'true' : 'false'})"`)));
-                            const statusBadge = isWarp
+                            const statusBadge = isDiag
+                                ? (app.installing ? `<span class="badge badge-info">${_('diag_installing')}</span>` : installed
+                                    ? `<span class="badge badge-success"><span class="badge-dot"></span> ${_('installed')}</span>`
+                                    : `<span class="badge badge-warn"><span class="badge-dot"></span> ${_('not_installed')}</span>`)
+                                : isWarp
                                 ? (warpNoTarget
                                     ? `<span class="badge badge-warn"><span class="badge-dot"></span> ${escapeHtml(_('srv_warp_no_awg'))}</span>`
                                     : warpAggregateBadge())
@@ -5392,8 +5607,12 @@
                                     </div>
                                     <div class="marketplace-app-desc">${_(app.descKey)}</div>
                                     <button class="btn ${installed && !canInstallAnother ? 'btn-secondary' : 'btn-primary'} btn-sm" ${action}>
-                                        ${isSmart ? (installed ? _('installed') : _('smartroute_open')) : (warpNoTarget ? _('srv_warp_no_awg') : (canInstallAnother ? _('install_another') : (installed ? _('installed') : _('install'))))}
+                                        ${actionLabel}
                                     </button>
+                                    ${isDiag && app.removable ? `<button type="button" class="btn btn-danger btn-sm"
+                                        onclick="diagUninstall('${app.proto}')" ${app.installBlocked ? 'disabled' : ''}>
+                                        ${app.removing ? _('diag_removing') : _('uninstall')} · ${app.proto === 'loss' ? 'MTR' : 'Ookla Speedtest'}
+                                    </button>` : ''}
                                 </div>
                             `;
                         }).join('')}
@@ -5406,6 +5625,8 @@
     function openMarketplaceModal() {
         renderMarketplace();
         openModal('marketplaceModal');
+        diagResumeSetup();
+        loadDiagnosticsStatus(false, false).then(renderMarketplace);
     }
 
     function installFromMarketplace(proto, installAnother = false) {
@@ -13590,5 +13811,976 @@ function openCheburcheckModal() {
     loadCheburcheck();
 }
 
+</script>
+<script>
+    // ===== Network diagnostics: Speedtest + packet loss add-ons =====
+    // Measurements are started explicitly. Installation can resume on reopen.
+    const DIAG_API = `/api/servers/${SERVER_ID}/diagnostics`;
+    let diagStatus = null;
+    // Measurements shown in this modal belong to the current open session:
+    // every open starts from a clean slate, stored results are never replayed.
+    let diagView = {speedtest: null, loss: {}};
+    let diagTabName = 'speed';
+    let diagBusy = false;
+    let diagBusyKind = null;
+    let diagSetup = {};
+    let diagSetupPoller = null;
+    let diagSetupEpoch = 0;
+    const diagEl = id => document.getElementById(id);
+    let diagRunToken = 0;      // bumps on cancel so the poll loop exits
+    let diagOpen = false;
+
+    function diagTime(ts) {
+        if (!ts) return _('diag_never');
+        const d = new Date(ts * 1000);
+        return d.toLocaleDateString() + ' ' + d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+    }
+
+    function diagNum(value) {
+        return value === null || value === undefined ? '—' : String(value);
+    }
+
+    const DIAG_DIAL = { center: 143, radius: 130, labels: 97, start: 135, step: 33.75 };
+    const DIAG_DIAL_LENGTH = 612.6;
+    // Speedtest's dial is non-linear: nine equally spaced labels from 0 to
+    // 1000; above a gigabit the same shape is used with labels x10.
+    const DIAG_SCALES = [
+        [0, 5, 10, 50, 100, 250, 500, 750, 1000],
+        [0, 50, 100, 500, 1000, 2500, 5000, 7500, 10000],
+    ];
+    let diagScaleSet = null;
+    let diagScaleEls = [];
+
+    function diagScaleValues(value) {
+        return value > 1000 ? DIAG_SCALES[1] : DIAG_SCALES[0];
+    }
+
+    function diagAngleFor(value, labels) {
+        const top = labels[labels.length - 1];
+        const v = Math.max(0, Math.min(top, value));
+        let i = 0;
+        while (i < labels.length - 2 && v > labels[i + 1]) i += 1;
+        const span = labels[i + 1] - labels[i];
+        const frac = span > 0 ? (v - labels[i]) / span : 0;
+        return DIAG_DIAL.start + (i + frac) * DIAG_DIAL.step;
+    }
+
+    function diagBuildScale(labels) {
+        const group = document.getElementById('diagScale');
+        if (!group) return;
+        if (diagScaleSet === labels && diagScaleEls.length) return;
+        group.textContent = '';
+        diagScaleEls = labels.map((label, i) => {
+            const angle = (DIAG_DIAL.start + i * DIAG_DIAL.step) * Math.PI / 180;
+            const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+            text.setAttribute('x', (DIAG_DIAL.center + Math.cos(angle) * DIAG_DIAL.labels).toFixed(1));
+            text.setAttribute('y', (DIAG_DIAL.center + Math.sin(angle) * DIAG_DIAL.labels).toFixed(1));
+            text.textContent = String(label);
+            group.appendChild(text);
+            return text;
+        });
+        diagScaleSet = labels;
+    }
+
+    function diagNeedleSet(angle) {
+        const needle = document.getElementById('diagNeedle');
+        if (needle) {
+            needle.setAttribute('transform',
+                `rotate(${((angle + 90) % 360).toFixed(2)} 143 143)`);
+        }
+    }
+
+    let diagAnimAngle = DIAG_DIAL.start;
+
+    function diagGaugeShow(value, phase, approx, dt) {
+        const labels = diagScaleValues(value);
+        diagBuildScale(labels);
+        const target = diagAngleFor(value, labels);
+        // Damped follow so noisy samples do not make the needle twitch.
+        const k = 1 - Math.exp(-Math.max(0.001, dt || 0.016) / 0.22);
+        diagAnimAngle += (target - diagAnimAngle) * k;
+        const angle = diagAnimAngle;
+        const ratio = Math.max(0, Math.min(1, (angle - DIAG_DIAL.start) / 270));
+        const box = document.getElementById('diagGaugeVal');
+        box.textContent = Math.max(0, value).toFixed(2);
+        box.style.fontSize = value >= 1000 ? '25px' : '30px';
+        box.classList.toggle('is-approx', approx);
+        document.getElementById('diagGaugeLabel').textContent =
+            `${_(phase === 'upload' ? 'diag_upload' : 'diag_download')} · ${_('diag_mbps')}`;
+        document.getElementById('diagArc').setAttribute('stroke-dashoffset',
+            (DIAG_DIAL_LENGTH * (1 - ratio)).toFixed(1));
+        diagNeedleSet(angle);
+        diagScaleEls.forEach((el, i) => el.classList.toggle('on', labels[i] <= value));
+    }
+
+    function diagGaugeSet(value, phase = 'download', approx = true) {
+        const labels = diagScaleValues(value);
+        diagBuildScale(labels);
+        const angle = diagAngleFor(value, labels);
+        diagAnimAngle = angle;
+        const ratio = (angle - DIAG_DIAL.start) / 270;
+        const box = document.getElementById('diagGaugeVal');
+        box.textContent = Math.max(0, value).toFixed(2);
+        box.style.fontSize = value >= 1000 ? '25px' : '30px';
+        box.classList.toggle('is-approx', approx);
+        document.getElementById('diagGaugeLabel').textContent =
+            `${_(phase === 'upload' ? 'diag_upload' : 'diag_download')} · ${_('diag_mbps')}`;
+        document.getElementById('diagArc').setAttribute('stroke-dashoffset',
+            (DIAG_DIAL_LENGTH * (1 - ratio)).toFixed(1));
+        diagNeedleSet(angle);
+        diagScaleEls.forEach((el, i) => el.classList.toggle('on', labels[i] <= value));
+    }
+
+    function diagGaugeReset() {
+        const labels = DIAG_SCALES[0];
+        diagBuildScale(labels);
+        const box = document.getElementById('diagGaugeVal');
+        box.textContent = '—';
+        box.style.fontSize = '30px';
+        box.classList.remove('is-approx');
+        document.getElementById('diagGaugeLabel').textContent =
+            `${_('diag_download')} · ${_('diag_mbps')}`;
+        document.getElementById('diagArc').setAttribute('stroke-dashoffset', String(DIAG_DIAL_LENGTH));
+        diagAnimAngle = DIAG_DIAL.start;
+        diagNeedleSet(DIAG_DIAL.start);
+        diagScaleEls.forEach(el => el.classList.remove('on'));
+    }
+
+    function diagKpiSet(id, value, unitKey, digits) {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = `${value.toFixed(digits)} <small>${_(unitKey)}</small>`;
+    }
+
+    function diagKpiReset(id) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = '—';
+    }
+
+    // The host streams JSONL progress; the page polls it and feeds the gauge
+    // real download/upload numbers, so the needle never invents values.
+    let diagLive = null;
+    let diagLastState = null;
+
+    function diagLiveStart() {
+        diagLiveStop();
+        diagBuildScale(DIAG_SCALES[0]);
+        diagGaugeReset();
+        const wrap = document.querySelector('.diag-gauge-wrap');
+        if (wrap) wrap.classList.add('is-running');
+        diagKpiReset('diagDownloadKpi');
+        diagKpiReset('diagUpload');
+        diagKpiReset('diagPing');
+        diagKpiReset('diagJitter');
+        diagAnimAngle = DIAG_DIAL.start;
+        diagLive = {raf: 0, target: 0, phase: 'ping', download: 0, upload: 0,
+                    ping: 0, jitter: 0};
+        let prev = performance.now();
+        const frame = now => {
+            if (!diagLive) return;
+            const dt = Math.min(0.2, Math.max(0.008, (now - prev) / 1000));
+            prev = now;
+            diagGaugeShow(diagLive.target, diagLive.phase, false, dt);
+            diagLive.raf = requestAnimationFrame(frame);
+        };
+        diagLive.raf = requestAnimationFrame(frame);
+    }
+
+    function diagLiveApply(state) {
+        if (!diagLive) diagLiveStart();
+        diagLastState = state;
+        const phase = state.phase === 'upload' ? 'upload'
+            : (state.phase === 'ping' ? 'ping' : 'download');
+        diagLive.phase = phase;
+        if (state.download_mbps !== undefined && state.download_mbps !== null) {
+            diagLive.download = state.download_mbps;
+            if (phase !== 'upload') diagLive.target = state.download_mbps;
+        }
+        if (state.upload_mbps !== undefined && state.upload_mbps !== null) {
+            diagLive.upload = state.upload_mbps;
+            if (phase === 'upload') diagLive.target = state.upload_mbps;
+        }
+        if (state.ping_ms !== undefined && state.ping_ms !== null) {
+            diagLive.ping = state.ping_ms;
+            diagKpiSet('diagPing', state.ping_ms, 'diag_ms', 1);
+        }
+        if (state.jitter_ms !== undefined && state.jitter_ms !== null) {
+            diagLive.jitter = state.jitter_ms;
+            diagKpiSet('diagJitter', state.jitter_ms, 'diag_ms', 1);
+        }
+        if (state.download_mbps != null) {
+            diagKpiSet('diagDownloadKpi', diagLive.download, 'diag_mbps', 1);
+        }
+        if (phase === 'upload' && state.upload_mbps != null) {
+            diagKpiSet('diagUpload', diagLive.upload, 'diag_mbps', 1);
+        }
+        document.getElementById('diagProvider').textContent =
+            (phase === 'ping' ? _('diag_ping')
+                : (phase === 'download' ? _('diag_download') : _('diag_upload'))) + '…';
+    }
+
+    function diagLiveStop() {
+        if (diagLive) {
+            cancelAnimationFrame(diagLive.raf);
+            diagLive = null;
+        }
+        const wrap = document.querySelector('.diag-gauge-wrap');
+        if (wrap) wrap.classList.remove('is-running');
+    }
+
+    async function diagCancelSpeedtest() {
+        diagRunToken += 1;
+        diagLiveStop();
+        try {
+            await apiCall(DIAG_API + '/speedtest/cancel', 'POST', {});
+        } catch (e) {
+            // Cancel is best effort: the server also times the run out.
+        }
+    }
+
+    function diagOnClose() {
+        diagOpen = false;
+        if (!diagBusy) return;
+        if (diagBusyKind === 'speedtest') {
+            diagCancelSpeedtest();
+        }
+    }
+
+    // Any close path (×, "Закрыть", backdrop click, Escape) lands here.
+    const diagModalEl = document.getElementById('diagnosticsModal');
+    if (diagModalEl && window.MutationObserver) {
+        new MutationObserver(() => {
+            const open = diagModalEl.classList.contains('active');
+            if (!open && diagOpen) diagOnClose();
+        }).observe(diagModalEl, {attributes: true, attributeFilter: ['class']});
+    }
+
+    function diagSettle(speed) {
+        const live = diagLive;
+        diagLiveStop();
+        if (!speed) {
+            renderDiagnostics();
+            return;
+        }
+        const fromDl = live && live.download ? live.download : 0;
+        const fromUl = live && live.upload ? live.upload : 0;
+        const fromPing = live && live.ping ? live.ping : 0;
+        const fromJitter = live && live.jitter ? live.jitter : 0;
+        const started = performance.now();
+        const duration = 700;
+        const step = now => {
+            if (!diagOpen || diagView.speedtest !== speed) return;
+            const k = Math.min(1, (now - started) / duration);
+            const ease = 1 - Math.pow(1 - k, 3);
+            diagGaugeSet(fromDl + (speed.download_mbps - fromDl) * ease, 'download', false);
+            diagKpiSet('diagDownloadKpi', fromDl + (speed.download_mbps - fromDl) * ease,
+                'diag_mbps', 1);
+            diagKpiSet('diagUpload', fromUl + (speed.upload_mbps - fromUl) * ease,
+                'diag_mbps', 1);
+            if (speed.ping_ms != null) diagKpiSet('diagPing', fromPing + (speed.ping_ms - fromPing) * ease, 'diag_ms', 1);
+            if (speed.jitter_ms != null) diagKpiSet('diagJitter', fromJitter + (speed.jitter_ms - fromJitter) * ease,
+                'diag_ms', 1);
+            if (k < 1) requestAnimationFrame(step); else renderDiagnostics();
+        };
+        requestAnimationFrame(step);
+    }
+
+    function diagAppInstalled(name) {
+        return !!(diagStatus && (diagStatus.apps || {})[name]
+            && diagStatus.apps[name].installed);
+    }
+
+    function diagTab(name) {
+        diagTabName = name;
+        document.querySelectorAll('.diag-tab').forEach(tab => {
+            tab.classList.toggle('active', tab.dataset.tab === name);
+        });
+        document.getElementById('diagTabSpeed').hidden = name !== 'speed';
+        document.getElementById('diagTabLoss').hidden = name !== 'loss';
+    }
+
+    function openDiagnostics() {
+        diagOpen = true;
+        if (!diagBusy) {
+            diagView = {speedtest: null, loss: {}};
+            diagEl('diagTrace').hidden = true;
+        }
+        diagTabName = 'speed';
+        diagBuildScale(DIAG_SCALES[0]);
+        document.getElementById('diagSubtitle').textContent =
+            [{{ server.name | tojson }}, {{ server.host | tojson }}].filter(Boolean).join(' · ');
+        diagTab(diagTabName);
+        renderDiagnostics();
+        openModal('diagnosticsModal');
+        if (diagBusyKind === 'speedtest') {
+            diagLiveStart();
+            if (diagLastState) diagLiveApply(diagLastState);
+        }
+        diagResumeSetup();
+        loadDiagnosticsStatus();
+    }
+
+    function diagSyncEntryButton() {
+        const btn = document.getElementById('diagnosticsBtn');
+        if (btn) btn.hidden = !['speedtest', 'loss'].some(name => diagAppInstalled(name));
+    }
+
+    function applyDiagStatus(view) {
+        diagStatus = view || {};
+        // The marketplace renders from the app list; keep its install flags in
+        // sync without a second global the marketplace code would depend on.
+        MARKETPLACE_APPS.forEach(app => {
+            if (app.category === 'diagnostics') {
+                app.addonInstalled = !!(view && (view.apps || {})[app.proto]
+                    && view.apps[app.proto].installed);
+            }
+        });
+        diagSyncEntryButton();
+    }
+
+    async function loadDiagnosticsStatus(probe = false, autoProbe = true) {
+        try {
+            applyDiagStatus(await apiCall(DIAG_API + (probe ? '/probe' : '/status'),
+                probe ? 'POST' : 'GET', probe ? {} : null));
+        } catch (e) {
+            showToast(e.message, 'error');
+            return;
+        }
+        // First open of the diagnostics modal: ask the host once what is
+        // present. The marketplace only reads the store, never SSH.
+        if (!probe && autoProbe && diagStatus && !Object.keys(diagStatus.apps || {}).length) {
+            return loadDiagnosticsStatus(true);
+        }
+        renderDiagnostics();
+        return diagStatus;
+    }
+
+    function renderDiagnostics() {
+        const state = diagStatus || {};
+        const speed = diagView.speedtest;
+        const missing = !!(state.apps && state.apps.speedtest) && !diagAppInstalled('speedtest');
+        document.getElementById('diagSpeedLayout').hidden = missing;
+        document.getElementById('diagInstallState').hidden = !missing;
+        diagEl('diagLossInstall').hidden = !state.apps?.loss || diagAppInstalled('loss');
+
+        const download = speed ? speed.download_mbps : null;
+        if (download === null || download === undefined) {
+            diagGaugeReset();
+        } else {
+            diagGaugeSet(download, 'download', false);
+        }
+        document.getElementById('diagDownloadKpi').innerHTML = speed
+            ? `${diagNum(speed.download_mbps)} <small>${_('diag_mbps')}</small>` : '—';
+        document.getElementById('diagUpload').innerHTML = speed
+            ? `${diagNum(speed.upload_mbps)} <small>${_('diag_mbps')}</small>` : '—';
+        document.getElementById('diagPing').innerHTML = speed?.ping_ms != null
+            ? `${diagNum(speed.ping_ms)} <small>${_('diag_ms')}</small>` : '—';
+        document.getElementById('diagJitter').innerHTML = speed?.jitter_ms != null
+            ? `${diagNum(speed.jitter_ms)} <small>${_('diag_ms')}</small>` : '—';
+        document.getElementById('diagProvider').textContent = speed
+            ? [speed.isp, speed.server].filter(Boolean).join(' · ')
+            : _('diag_not_measured');
+        document.getElementById('diagSpeedAt').textContent = speed
+            ? _('diag_last_check') + ': ' + diagTime(speed.at) : '';
+
+        const rows = document.getElementById('diagLossRows');
+        rows.textContent = '';
+        const loss = diagView.loss || {};
+        (state.targets || []).forEach(target => {
+            const item = loss[target] || {};
+            const value = item.loss_pct;
+            const cls = value === null || value === undefined ? ''
+                : (value <= 0 ? 'ok' : (value < 5 ? 'warn' : 'dan'));
+            const row = document.createElement('div');
+            row.className = 'diag-loss-row';
+            const name = document.createElement('span');
+            name.className = 'mono';
+            name.textContent = target;
+            const trace = document.createElement('button');
+            trace.className = 'btn btn-secondary btn-sm';
+            trace.type = 'button';
+            trace.textContent = 'MTR';
+            trace.setAttribute('aria-label', 'MTR: ' + target);
+            trace.addEventListener('click', () => diagRunTrace(target, trace));
+            name.append(' ', trace);
+            const pct = document.createElement('span');
+            pct.className = 'diag-pct ' + cls;
+            pct.textContent = value === null || value === undefined ? '—' : `${value}%`;
+            const rtt = document.createElement('span');
+            rtt.className = 'diag-rtt mono';
+            rtt.textContent = item.rtt_avg === null || item.rtt_avg === undefined
+                ? '—' : `${item.rtt_min} / ${item.rtt_avg} / ${item.rtt_max} ${_('diag_ms')}`;
+            const when = document.createElement('span');
+            when.className = 'diag-last mono';
+            when.textContent = item.at ? diagTime(item.at) : '—';
+            const drop = document.createElement('button');
+            drop.type = 'button';
+            drop.className = 'diag-target-del';
+            drop.title = _('diag_remove_target');
+            drop.setAttribute('aria-label', _('diag_remove_target'));
+            drop.innerHTML = '✕';
+            drop.addEventListener('click', () => diagRemoveTarget(target));
+            row.append(name, pct, rtt, when, drop);
+            if (item.error) {
+                const reason = document.createElement('span');
+                reason.className = 'diag-failure';
+                reason.textContent = _('error') + ': ' + item.error;
+                row.append(reason);
+            }
+            rows.appendChild(row);
+        });
+        const targets = state.targets || [];
+        document.getElementById('diagLossEmpty').hidden = targets.length > 0;
+        document.getElementById('diagClearTargets').hidden = targets.length === 0;
+        if (!targets.includes(diagEl('diagTrace').dataset.target)) diagEl('diagTrace').hidden = true;
+        diagSyncButtons();
+        const last = Object.values(loss).reduce((max, item) => Math.max(max, item.at || 0), 0);
+        document.getElementById('diagLossAt').textContent = last
+            ? _('diag_last_check') + ': ' + diagTime(last) : '';
+    }
+
+    function diagSetBusy(button, busy) {
+        diagBusy = busy;
+        diagSyncButtons();
+        if (!button) return;
+        if (!button.matches('#diagRunSpeed, #diagRunLoss')) button.disabled = busy;
+        if (busy) {
+            button.dataset.label = button.innerHTML;
+            button.innerHTML = '⟳ ' + _('diag_measuring');
+        } else if (button.dataset.label) {
+            button.innerHTML = button.dataset.label;
+        }
+    }
+
+    async function diagRunSpeed() {
+        if (diagBusy || diagSetup.running) return;
+        const button = document.getElementById('diagRunSpeed');
+        diagSetBusy(button, true);
+        diagBusyKind = 'speedtest';
+        const token = ++diagRunToken;
+        diagView.speedtest = null;
+        diagLiveStart();
+        try {
+            await apiCall(DIAG_API + '/speedtest/start', 'POST', {});
+            const deadline = Date.now() + 245000;
+            while (Date.now() < deadline) {
+                await new Promise(resolve => setTimeout(resolve, 600));
+                if (token !== diagRunToken) return;   // modal closed / canceled
+                const state = await apiCall(DIAG_API + '/speedtest/progress', 'GET', null);
+                if (token !== diagRunToken) return;
+                if (state.state === 'running') {
+                    diagLiveApply(state);
+                    continue;
+                }
+                if (state.state === 'done' && state.result) {
+                    diagView.speedtest = state.result;
+                    diagSettle(state.result);
+                    showToast(_('diag_done'), 'success');
+                    return;
+                }
+                throw new Error(_('diag_speedtest_failed'));
+            }
+            if (token === diagRunToken) await apiCall(DIAG_API + '/speedtest/cancel', 'POST', {});
+            throw new Error(_('diag_speedtest_failed'));
+        } catch (e) {
+            if (token !== diagRunToken) return;       // canceled, stay quiet
+            diagLiveStop();
+            renderDiagnostics();
+            const code = e.payload && e.payload.code;
+            if (code === 'not_installed') {
+                await loadDiagnosticsStatus(true);
+            }
+            showToast(code === 'speedtest_unreachable'
+                ? _('diag_speedtest_unreachable')
+                : (code === 'speedtest_failed' ? _('diag_speedtest_failed') : escapeHtml(e.message)),
+                'error');
+        } finally {
+            if (diagBusyKind === 'speedtest') diagBusyKind = null;
+            diagSetBusy(button, false);
+        }
+    }
+
+    async function diagRunLoss() {
+        if (diagBusy || diagSetup.running) return;
+        const button = document.getElementById('diagRunLoss');
+        diagSetBusy(button, true);
+        diagBusyKind = 'loss';
+        try {
+            applyDiagStatus(await apiCall(DIAG_API + '/loss', 'POST', {}));
+            diagView.loss = {...(diagStatus.loss || {})};
+            renderDiagnostics();
+            const targets = diagStatus.targets || [];
+            const failed = targets.filter(t => diagView.loss[t]?.error || diagView.loss[t]?.loss_pct == null).length;
+            if (failed) showToast(`${_('error')}: ${failed} / ${targets.length}`, failed === targets.length ? 'error' : 'warning');
+            else showToast(_('diag_done'), 'success');
+        } catch (e) {
+            showToast(e.message, 'error');
+        } finally {
+            if (diagBusyKind === 'loss') diagBusyKind = null;
+            diagSetBusy(button, false);
+        }
+    }
+
+    function diagSyncButtons() {
+        const busy = diagBusy || diagSetup.running;
+        diagEl('diagRunSpeed').disabled = !!busy;
+        diagEl('diagRunLoss').disabled = busy || !diagStatus?.targets?.length;
+        document.querySelectorAll('#diagLossRows button, #diagTabLoss .diag-add, #diagAddForm button')
+            .forEach(btn => btn.disabled = !!busy);
+        document.querySelectorAll('[data-diag-install]').forEach(btn => {
+            btn.disabled = !!busy;
+            btn.textContent = diagSetup.running && diagSetup.app === btn.dataset.diagInstall
+                ? _('diag_installing') : _('install');
+        });
+        const removable = key => diagAppInstalled(key) || (key === 'loss' && !!diagStatus?.apps?.loss?.mtr);
+        for (const app of MARKETPLACE_APPS) {
+            if (app.category !== 'diagnostics') continue;
+            app.removable = removable(app.proto);
+            app.removing = diagBusyKind === 'remove-' + app.proto;
+            app.installing = diagSetup.running && app.proto === diagSetup.app;
+            app.installBlocked = !!busy;
+        }
+    }
+
+    async function diagUninstall(app) {
+        if (diagBusy || diagSetup.running) return;
+        if (!confirm(app === 'loss' ? _('diag_remove_mtr') : _('diag_remove_ookla'))) return;
+        diagBusyKind = 'remove-' + app;
+        diagBusy = true;
+        diagSyncButtons();
+        renderMarketplace();
+        try {
+            const view = await apiCall(DIAG_API + '/uninstall', 'POST', {app});
+            applyDiagStatus(view);
+            if (app === 'loss') {
+                diagEl('diagTrace').hidden = true;
+            } else {
+                diagView.speedtest = null;
+            }
+            showToast(_('tp_uninstall_done'), 'success');
+        } catch (e) {
+            showToast(escapeHtml(e.message), 'error');
+            await loadDiagnosticsStatus(true);
+        } finally {
+            diagBusyKind = null;
+            diagBusy = false;
+            renderDiagnostics();
+            renderMarketplace();
+        }
+    }
+
+    async function diagRunTrace(target, button) {
+        if (diagBusy || diagSetup.running) return;
+        const panel = diagEl('diagTrace');
+        const result = diagEl('diagTraceResult');
+        panel.dataset.target = target;
+        panel.hidden = false;
+        diagEl('diagTraceTitle').textContent = 'MTR · ' + target;
+        result.textContent = _('diag_measuring');
+        diagSetBusy(button, true);
+        diagBusyKind = 'mtr';
+        try {
+            const data = await apiCall(DIAG_API + '/mtr', 'POST', {target});
+            const table = document.createElement('table');
+            const header = table.createTHead().insertRow();
+            for (const label of ['#', _('diag_target'), _('diag_sent'), _('diag_loss_pct'), _('diag_rtt')]) {
+                const th = document.createElement('th');
+                th.textContent = label;
+                header.append(th);
+            }
+            const body = table.createTBody();
+            for (const hop of data.hops) {
+                const row = body.insertRow();
+                const rtt = [hop.rtt_min, hop.rtt_avg, hop.rtt_max].map(diagNum);
+                for (const value of [hop.hop, hop.host, hop.sent, hop.loss_pct == null ? '—' : `${hop.loss_pct}%`,
+                    hop.rtt_avg == null ? '—' : `${rtt.join(' / ')} ${_('diag_ms')}`]) {
+                    row.insertCell().textContent = value ?? '—';
+                }
+            }
+            result.replaceChildren(table);
+        } catch (e) {
+            result.textContent = e.payload?.code === 'mtr_unavailable' ? _('diag_mtr_missing') : _('diag_mtr_failed');
+        } finally {
+            diagBusyKind = null;
+            diagSetBusy(button, false);
+        }
+    }
+
+    function diagSetupLabel(op) {
+        if (op.state === 'success') return _('installed');
+        if (op.state === 'cancelled') return _('diag_cancelled');
+        if (op.state === 'failed') return op.error?.code === 'interrupted'
+            ? _('diag_interrupted') : _('diag_setup_failed');
+        if (op.cancelling) return _('diag_cancelling');
+        return ({
+            prepare: _('diag_prepare'), download: _('diag_fetch'), extract: _('diag_extract'),
+            install: _('diag_installing'), verify: _('diag_verify'), done: _('installed')
+        })[op.stage] || _('diag_installing');
+    }
+
+    function diagSetupRender(op) {
+        const label = diagSetupLabel(op);
+        const app = op.app === 'loss' ? 'Ping / MTR' : 'Ookla Speedtest';
+        diagEl('diagSetupTitle').textContent = `${_('install')} · ${app}`;
+        diagEl('diagSetupStage').textContent = label;
+        const pct = op.percent || 0;
+        diagEl('diagSetupFill').style.width = `${pct}%`;
+        diagEl('diagSetupBar').setAttribute('aria-valuenow', pct);
+        const now = Date.now() / 1000;
+        const sec = Math.max(0, Math.floor((op.finished_at || now) - (op.started_at || now)));
+        const elapsed = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+        diagEl('diagSetupTime').textContent = `${pct}% · ${elapsed}`;
+        diagEl('diagSetupCancel').hidden = !op.running;
+        diagEl('diagSetupCancel').disabled = !!op.cancelling || !op.operation_id;
+        diagEl('diagSetupRetry').hidden = !['failed', 'cancelled'].includes(op.state);
+        const log = diagEl('diagSetupLog');
+        log.textContent = op.log.join('\n');
+        if (op.state === 'failed') {
+            diagEl('diagSetupDetails').open = true;
+            if (op.error?.message && !log.textContent.endsWith(op.error.message))
+                log.textContent += '\n' + op.error.message;
+        }
+        log.scrollTop = log.scrollHeight;
+        const resumable = !!op.operation_id && (op.running || op.state === 'failed');
+        document.querySelectorAll('.diag-resume').forEach(btn => {
+            btn.hidden = !resumable;
+            btn.textContent = `${app} · ${label} · ${_('diag_setup_log')}`;
+        });
+    }
+
+    function diagAcceptSetup(data, reset = false) {
+        const running = data.state === 'running';
+        const changed = reset || running !== diagSetup.running;
+        const log = reset || data.lines?.[0]?.stage === 'notice' ? [] : diagSetup.log;
+        for (const line of data.lines || []) log.push(line.text);
+        diagSetup = {...data, running, log: log.slice(-500)};
+        diagSetupRender(diagSetup);
+        if (changed) {
+            diagSyncButtons();
+            renderMarketplace();
+        }
+    }
+
+    function diagShowSetup() {
+        if (!diagSetup.log) return;
+        closeModal('marketplaceModal');
+        openModal('diagSetupModal');
+        diagSetupRender(diagSetup);
+        if (diagSetup.running && diagSetup.operation_id) diagStartPolling();
+    }
+
+    async function diagResumeSetup() {
+        if (diagSetup.starting) return;
+        const epoch = ++diagSetupEpoch;
+        try {
+            const op = await apiCall(DIAG_API + '/install/current');
+            if (epoch !== diagSetupEpoch) return;
+            if (op?.operation_id) {
+                diagAcceptSetup(op, true);
+                if (diagSetup.running) diagShowSetup();
+            } else {
+                diagSetup = {};
+                document.querySelectorAll('.diag-resume').forEach(btn => btn.hidden = true);
+                diagSyncButtons();
+                renderMarketplace();
+            }
+        } catch (e) {
+            if (epoch === diagSetupEpoch) showToast(_('diag_poll_failed'), 'error');
+        }
+    }
+
+    async function diagInstall(app) {
+        if (diagBusy || diagSetup.running) return;
+        const epoch = ++diagSetupEpoch;
+        diagEl('diagSetupDetails').open = false;
+        diagAcceptSetup({app, starting: true, state: 'running'}, true);
+        diagShowSetup();
+        try {
+            const data = await apiCall(DIAG_API + '/install/start', 'POST', {app});
+            diagSetup.starting = false;
+            diagSetup.operation_id = data.operation_id;
+            diagSetupRender(diagSetup);
+            if (epoch === diagSetupEpoch) diagStartPolling();
+            else if (diagModalEl.classList.contains('active')) diagSyncButtons();
+        } catch (e) {
+            diagAcceptSetup({app, state: 'failed', error: {message: e.message}});
+            if (e.payload?.code === 'busy') diagResumeSetup();
+        }
+    }
+
+    async function diagCancelSetup() {
+        const id = diagSetup.operation_id;
+        diagEl('diagSetupCancel').disabled = true;
+        try {
+            await apiCall(`${DIAG_API}/install/${encodeURIComponent(id)}/cancel`, 'POST', {});
+            if (diagSetup.operation_id === id && diagSetup.running) {
+                diagSetup.cancelling = true;
+                diagSetupRender(diagSetup);
+            }
+        } catch (e) {
+            showToast(_('diag_poll_failed'), 'error');
+            diagSetupRender(diagSetup);
+        }
+    }
+
+    function diagStopPolling() {
+        if (diagSetupPoller) {
+            diagSetupPoller.stop();
+            diagSetupPoller = null;
+        }
+        ++diagSetupEpoch;
+    }
+
+    const diagSetupModal = diagEl('diagSetupModal');
+    new MutationObserver(() => {
+        if (!diagSetupModal.classList.contains('active')) {
+            diagStopPolling();
+            if (diagModalEl.classList.contains('active')) document.body.style.overflow = 'hidden';
+        }
+    }).observe(diagSetupModal, {attributes: true, attributeFilter: ['class']});
+    window.addEventListener('pagehide', diagStopPolling);
+    window.addEventListener('pageshow', event => {
+        if (event.persisted && diagSetupModal.classList.contains('active')) diagResumeSetup();
+    });
+
+    function diagStartPolling() {
+        if (diagSetupPoller) {
+            diagSetupPoller.stop();
+            diagSetupPoller = null;
+        }
+        if (!diagSetup.running || !diagSetup.operation_id ||
+            !diagSetupModal.classList.contains('active')) return;
+        const expectedId = diagSetup.operation_id;
+        const poller = createInstallOpPoller({
+            initialOffset: diagSetup.next_offset || 0,
+            interval: 1000,
+            url: offset => `${DIAG_API}/install/${encodeURIComponent(expectedId)}?offset=${offset}`,
+            validate: data => data.operation_id === expectedId &&
+                ['running', 'cancelled', 'failed', 'success'].includes(data.state),
+            invalidMessage: _('diag_poll_failed'),
+            onData: async data => {
+                if (diagSetupPoller !== poller) return;
+                diagAcceptSetup(data);
+                if (!diagSetup.running) {
+                    if (data.state === 'success') {
+                        await loadDiagnosticsStatus(false, false);
+                        if (diagSetupPoller !== poller) return;
+                        renderMarketplace();
+                        showToast(_('installed'), 'success');
+                    } else if (data.state === 'failed') {
+                        showToast(diagSetupLabel(data), 'error');
+                    }
+                }
+            },
+            onError: (error, failures) => {
+                if (diagSetupPoller !== poller) return false;
+                if (failures >= 10) {
+                    diagEl('diagSetupStage').textContent = _('diag_poll_failed');
+                    showToast(_('diag_poll_failed'), 'error');
+                    return false;
+                }
+                return 1000;
+            },
+        });
+        diagSetupPoller = poller;
+        poller.start();
+    }
+
+    function diagShowAdd() {
+        const form = document.getElementById('diagAddForm');
+        form.hidden = !form.hidden;
+        if (!form.hidden) document.getElementById('diagTarget').focus();
+    }
+
+    async function diagRemoveTarget(target) {
+        try {
+            diagStatus = await apiCall(DIAG_API + '/targets', 'DELETE', {target});
+            if (diagView.loss) delete diagView.loss[target];
+            renderDiagnostics();
+            renderMarketplace();
+        } catch (e) {
+            const code = e.payload && e.payload.code;
+            showToast(code === 'target_not_found' ? _('diag_target_not_found') : e.message,
+                'error');
+        }
+    }
+
+    async function diagClearTargets() {
+        try {
+            diagStatus = await apiCall(DIAG_API + '/targets', 'DELETE', {all: true});
+            diagView.loss = {};
+            renderDiagnostics();
+            renderMarketplace();
+        } catch (e) {
+            showToast(e.message, 'error');
+        }
+    }
+
+    async function diagAddTarget() {
+        const input = document.getElementById('diagTarget');
+        const target = (input.value || '').trim();
+        if (!target) return;
+        try {
+            diagStatus = await apiCall(DIAG_API + '/targets', 'POST', {target});
+            input.value = '';
+            document.getElementById('diagAddForm').hidden = true;
+            renderDiagnostics();
+        } catch (e) {
+            const code = e.payload && e.payload.code;
+            const messages = {
+                invalid_target: 'diag_invalid_target',
+                duplicate_target: 'diag_duplicate_target',
+                too_many_targets: 'diag_too_many_targets',
+            };
+            showToast(messages[code] ? _(messages[code]) : e.message, 'error');
+        }
+    }
+
+    function setInstalledAppsLoading(isLoading) {
+        installedAppsLoading = !!isLoading;
+        const loading = document.getElementById('installedAppsLoading');
+        const empty = document.getElementById('installedAppsEmpty');
+        const grid = document.getElementById('protocols-grid');
+        if (loading) loading.classList.toggle('hidden', !installedAppsLoading);
+        if (empty && installedAppsLoading) empty.classList.add('hidden');
+        if (grid) grid.classList.toggle('apps-pending', installedAppsLoading);
+    }
+
+    function applyInstalledAppsVisibility() {
+        let installedCount = 0;
+        const grid = document.getElementById('protocols-grid');
+        const order = new Map(MARKETPLACE_APPS.map((app, idx) => [app.proto, idx]));
+
+        Object.entries(currentProtocolStatus || {}).forEach(([proto, info]) => {
+            if (isAppInstalled(info)) installedCount++;
+        });
+
+        // Hide every static card first. This prevents stale service cards
+        // (SOCKS5/DNS/AdGuard/etc.) from staying visible when they are not
+        // reported as installed by the backend.
+        document.querySelectorAll('.protocol-card[id^="proto-"]').forEach(card => {
+            card.classList.add('installed-app-hidden');
+            card.classList.remove('installed-app-visible');
+        });
+
+        MARKETPLACE_APPS.forEach(app => {
+            const card = document.getElementById(`proto-${protoDomKey(app.proto)}`);
+            // Show the base card only when the BASE instance itself is
+            // installed. Family visibility (any awg2__N installed) used to
+            // keep a deleted base card on screen as "not installed / install"
+            // — a phantom instance right after uninstall. Extra instances
+            // render their own dynamic cards (ensureProtocolCard) below.
+            // Smart Route is host-level (no container status): its card is
+            // driven by smartRouteStatus further below.
+            if (app.proto === 'smartroute') return;
+            // RKN Block is host-level (no container status): its card is
+            // driven by rknBlockStatus further below.
+            if (app.proto === 'rknblock') return;
+            // Cloudflare WARP is host-level too: its card is driven by
+            // warpIsInstalled() further below, not by container status.
+            if (app.proto === 'warp') return;
+            const installed = isAppInstalled((currentProtocolStatus || {})[app.proto]);
+            if (card) {
+                card.classList.toggle('installed-app-hidden', !installed);
+                card.classList.toggle('installed-app-visible', installed);
+            }
+        });
+
+        // Smart Route card: host-level app, installed-state comes from the
+        // smartroute status endpoint rather than the protocol check.
+        const srPending = SMARTROUTE_RECORDED && smartRoutePending && !smartRouteStatus;
+        const srInstalled = !!(smartRouteStatus && smartRouteStatus.installed);
+        const srCard = document.getElementById('proto-smartroute');
+        if (srCard) {
+            srCard.classList.toggle('installed-app-hidden', !srInstalled && !srPending);
+            srCard.classList.toggle('installed-app-visible', srInstalled || srPending);
+        }
+        if (srInstalled) installedCount++;
+        renderSmartRouteCard();
+
+        // RKN Block card: host-level app, installed-state comes from the
+        // rkn_scans endpoint (server['rknblock']) rather than protocol check.
+        const rknInstalled = !!(rknBlockStatus && rknBlockStatus.installed);
+        const rknCard = document.getElementById('proto-rknblock');
+        if (rknCard) {
+            rknCard.classList.toggle('installed-app-hidden', !rknInstalled);
+            rknCard.classList.toggle('installed-app-visible', rknInstalled);
+        }
+        if (rknInstalled) installedCount++;
+        renderRknBlockCard();
+
+        // Cloudflare WARP card: host-level app. It is shown only once WARP is
+        // installed; before that the marketplace is the entry point.
+        const warpInstalled = warpIsInstalled();
+        const warpCard = document.getElementById('proto-warp');
+        if (warpCard) {
+            warpCard.classList.toggle('installed-app-hidden', !warpInstalled);
+            warpCard.classList.toggle('installed-app-visible', warpInstalled);
+        }
+        if (warpInstalled) installedCount++;
+        if (typeof renderWarpCard === 'function') renderWarpCard();
+
+        orderedProtocolEntries(currentProtocolStatus || {}).forEach(([proto, info]) => {
+            if (protoInstance(proto) > 1) {
+                ensureProtocolCard(proto);
+                const card = document.getElementById(`proto-${protoDomKey(proto)}`);
+                const installed = isAppInstalled(info);
+                if (card) {
+                    card.classList.toggle('installed-app-hidden', !installed);
+                    card.classList.toggle('installed-app-visible', installed);
+                }
+            }
+        });
+
+        // Keep all installed cards in one compact ordered grid. Without this,
+        // services that were originally in another section (NGINX/SOCKS5/DNS/
+        // AdGuard) appear with a visual offset below VPN protocols.
+        if (grid) {
+            Array.from(document.querySelectorAll('.protocol-card.installed-app-visible[id^="proto-"]'))
+                .sort((a, b) => {
+                    const ap = (a.id || '').replace(/^proto-/, '').replace(/-/g, '_');
+                    const bp = (b.id || '').replace(/^proto-/, '').replace(/-/g, '_');
+                    const ao = order.has(protoBase(ap)) ? order.get(protoBase(ap)) : 999;
+                    const bo = order.has(protoBase(bp)) ? order.get(protoBase(bp)) : 999;
+                    if (ao !== bo) return ao - bo;
+                    return protoInstance(ap) - protoInstance(bp);
+                })
+                .forEach(card => grid.appendChild(card));
+        }
+        // Плитка плагина — всегда последняя (вторая копия функции в прод-дереве).
+        if (grid) {
+            const pluginCard = document.getElementById('torrent-plugin-card');
+            if (pluginCard) grid.appendChild(pluginCard);
+        }
+
+        const empty = document.getElementById('installedAppsEmpty');
+        if (empty) empty.classList.toggle('hidden', installedAppsLoading || installedCount > 0);
+        const loading = document.getElementById('installedAppsLoading');
+        if (loading) loading.classList.toggle('hidden', !installedAppsLoading);
+        if (grid) grid.classList.toggle('apps-pending', installedAppsLoading);
+        applyCustomTitles();
+    }
+
+    function getProtoTitle(proto) {
+        if (CUSTOM_PROTO_NAMES[proto]) return CUSTOM_PROTO_NAMES[proto];
+        const base = protoBase(proto);
+        const idx = protoInstance(proto);
+        if (PROTOCOL_LABELS[proto]) return PROTOCOL_LABELS[proto];
+        const title = DEFAULT_PROTOCOL_LABELS[base] || base;
+        return idx > 1 ? `${title} #${idx}` : title;
+    }
+
+    // Apply custom instance names to the visible card titles (static cards
+    // keep hardcoded names in HTML, so they need an explicit override).
+    function applyCustomTitles() {
+        Object.entries(CUSTOM_PROTO_NAMES).forEach(([proto, name]) => {
+            const card = document.getElementById(`proto-${protoDomKey(proto)}`);
+            const nameEl = card && card.querySelector('.protocol-name');
+            if (nameEl) {
+                const pencil = nameEl.querySelector('.proto-rename');
+                nameEl.textContent = name;
+                if (pencil) nameEl.appendChild(pencil);
+            }
+        });
+    }
 </script>
 {% endblock %}
