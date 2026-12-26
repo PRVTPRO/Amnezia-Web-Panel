@@ -261,7 +261,7 @@ REGISTRY_SOURCES = (
 # Ночная сборка: 02:00 MSK == 23:00 UTC. Без RandomizedDelaySec, чтобы
 # владелец получал ровно 02:00, а не «около двух».
 SMARTR_NIGHTLY_CALENDAR = '*-*-* 23:00:00 UTC'
-SMARTR_AGG_VERSION = 3
+SMARTR_AGG_VERSION = 4
 
 _ASN_REGISTRY_PATH = (Path(__file__).resolve().parent.parent
                       / 'reports' / 'ru-hosting-150' / 'asns.json')
@@ -2980,8 +2980,34 @@ def render_container_script(template, *, config_path, subnet_default,
             .replace('__EXIT_IF__', SMARTR_EXIT_IF))
 
 
+# Версии берутся только с хоста: маркер установленного updater'а и
+# AGG_VERSION установленного aggregate.py. Нет файла/строки — пустой вывод,
+# а не константа панели.
+_UPDATER_VERSION_SED = r's/^SMARTR_SCRIPT_VERSION=\([0-9][0-9]*\)$/\1/p'
+_AGG_VERSION_SED = (
+    r's/^AGG_VERSION[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)$/\1/p')
+
+
+def _section_version(sections, codes, name):
+    """Положительная целая версия из секции пробы; иначе None (unknown)."""
+    if name not in sections or codes.get(name) != 0:
+        return None
+    raw = (sections.get(name) or '').strip()
+    if not re.fullmatch(r'[0-9]{1,9}', raw):
+        return None
+    value = int(raw)
+    return value if value > 0 else None
+
+
+def _status_version(value):
+    """Положительная целая версия из status.json; bool/строки — не версия."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
 def build_host_status_script(marker):
-    """Одна compound-команда host_status: 7 проб, терминатор и rc на секцию.
+    """Одна compound-команда host_status: все пробы, терминатор и rc на секцию.
 
     Секция — вывод пробы до строки ``<marker>!ИМЯ rc``. Усечённый вывод не
     создаёт секцию: отсутствующая секция — unknown, а не пустой успех.
@@ -3009,7 +3035,11 @@ def build_host_status_script(marker):
         'done; echo "$p!COUNTS $?"; '
         f'cat {SMARTR_SOURCE_STATUS} 2>/dev/null; rc=$?; '
         'printf "\\n%s!SOURCE %s\\n" "$p" "$rc"; '
-        f'test -f {SMARTR_BIN} && echo yes; echo "$p!INSTALLED $?"')
+        f'test -f {SMARTR_BIN} && echo yes; echo "$p!INSTALLED $?"; '
+        f'v=$(sed -n {shlex.quote(_UPDATER_VERSION_SED)} {SMARTR_BIN} '
+        '2>/dev/null | head -n 1); echo "$v"; echo "$p!SCRIPT_VERSION 0"; '
+        f'a=$(sed -n {shlex.quote(_AGG_VERSION_SED)} {SMARTR_AGG_PY} '
+        '2>/dev/null | head -n 1); echo "$a"; echo "$p!AGG_VERSION 0"')
 
 
 def _parse_marked_sections(out, marker):
@@ -3199,7 +3229,7 @@ class SmartRouteManager:
     def host_status(self):
         """status.json + timer state + markers. All reads are best-effort.
 
-        Все семь проб идут ОДНИМ compound-вызовом через privilege dispatch
+        Все пробы идут ОДНИМ compound-вызовом через privilege dispatch
         (``run_sudo_command`` + ``bash -c``): ``_run_script`` здесь не годится
         (upload+run+delete = три SSH-действия). Секции отделены терминаторами
         с per-call nonce; отсутствующая секция — unknown + degraded-причина,
@@ -3238,6 +3268,16 @@ class SmartRouteManager:
         if (isinstance(aggregate_updated_at, str)
                 and aggregate_updated_at.strip()):
             status['updated_at'] = aggregate_updated_at.strip()
+        # Версии установленного плагина — только факты хоста. AGG_VERSION
+        # из aggregate.py важнее aggregator_version в status.json (файл
+        # мог отстать от установленного агрегатора); без обоих — None.
+        script_version = _section_version(sections, codes, 'SCRIPT_VERSION')
+        aggregator_version = _section_version(sections, codes, 'AGG_VERSION')
+        if aggregator_version is None:
+            aggregator_version = _status_version(
+                status.get('aggregator_version'))
+        status['script_version'] = script_version
+        status['aggregator_version'] = aggregator_version
         next_run = ''
         if 'NEXT' in sections and codes.get('NEXT') == 0 \
                 and sections['NEXT'].strip():

@@ -9,8 +9,9 @@ Disabled and uninstalled plugins are skipped.
 ## Installation and upgrades
 
 After startup the first check runs after 90 seconds. Subsequent checks run
-every 15 minutes. A missing review marker triggers the existing host
-aggregator migration, including backup and compilation checks. Foreign
+every 15 minutes. Aggregator version 4 replaces version 3 even when the
+old renderer already contains the review marker. A missing marker also
+triggers migration. Both paths use backup and compilation checks. Foreign
 updaters are refused. A new installation receives the current validated
 supplement when available. Inventory and policy changes trigger another
 publication. If only some nodes fail, the next pass retries those nodes.

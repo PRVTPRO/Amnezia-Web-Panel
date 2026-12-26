@@ -9096,6 +9096,7 @@
                         `${_('smartroute_prefixes_v6')}: —`,
                         `${_('smartroute_card_active_instances')}: —`,
                         `${_('smartroute_updated')}: —`,
+                        `${_('smartroute_card_version')}: —`,
                     ].map(r => `<div>${r}</div>`).join('');
                 }
             }
@@ -9129,6 +9130,15 @@
             `${_('smartroute_card_active_instances')}:<br>${splits.length ? splits.map(getProtoTitle).join(', ') : _('smartroute_split_none')}`,
         ];
         if (host.updated_at) rows.push(`${_('smartroute_updated')}: <br>${escapeHtml(formatSmartRouteTime(host.updated_at))}`);
+        // Installed host versions only: never substitute the panel's expected
+        // constants for what the host could not confirm. Missing part -> dash.
+        const knownVersion = value => Number.isInteger(value) && value > 0;
+        const updaterVersion = knownVersion(host.script_version) ? String(host.script_version) : '—';
+        const aggregatorVersion = knownVersion(host.aggregator_version) ? String(host.aggregator_version) : '—';
+        const versionKnown = updaterVersion !== '—' || aggregatorVersion !== '—';
+        rows.push(versionKnown
+            ? `${_('smartroute_card_version')}: ${_('smartroute_card_version_updater')} ${updaterVersion} · ${_('smartroute_card_version_aggregator')} ${aggregatorVersion}`
+            : `${_('smartroute_card_version')}: ${_('smartroute_version_unknown')}`);
         if (host.timer_stale) {
             const why = host.timer_armed === false ? _('smartroute_timer_warn') : _('smartroute_timer_stale');
             rows.push(`<span style="color:var(--warning, #fbbf24)">⚠ ${escapeHtml(why)}</span>`);

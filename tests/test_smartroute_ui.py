@@ -144,6 +144,26 @@ class SmartRouteDnsTranslationTests(unittest.TestCase):
                 self.assertTrue(translations['smartroute_dns_conflict'].strip())
 
 
+class SmartRouteVersionTranslationTests(unittest.TestCase):
+    def test_version_keys_exist_in_every_locale(self):
+        keys = ('smartroute_card_version', 'smartroute_card_version_updater',
+                'smartroute_card_version_aggregator', 'smartroute_version_unknown')
+        english = None
+        for locale in ('en', 'ru', 'fa', 'fr', 'zh'):
+            with self.subTest(locale=locale):
+                path = ROOT / 'translations' / f'{locale}.json'
+                data = json.loads(path.read_text(encoding='utf-8'))
+                for key in keys:
+                    self.assertIsInstance(data.get(key), str, key)
+                    self.assertTrue(data[key].strip(), key)
+                if english is None:
+                    english = data['smartroute_card_version']
+                elif locale != 'en':
+                    self.assertNotEqual(
+                        data['smartroute_card_version'], english,
+                        f'{locale} must localize the version label')
+
+
 @unittest.skipUnless(shutil.which('node'), 'Node.js required')
 class SmartRouteRuntimeTests(unittest.TestCase):
     def test_error_mapping_preserves_backend_cidr_details(self):
@@ -612,6 +632,54 @@ console.log(JSON.stringify({current, legacy: {
         for field in ('merged_v4', 'asn_prefixes_v4', 'forced_exit_v4'):
             self.assertNotIn(field, result['legacy']['info'])
         self.assertEqual(result['legacy']['error'], 'old error; timer stale')
+
+    def test_render_card_shows_installed_host_versions_without_panel_fallbacks(self):
+        script = '''
+const elements = {
+  'smartroute-status': {innerHTML: ''},
+  'smartroute-info': {removed: false, classList: {remove(name) { this.removed = name; }}},
+  'smartroute-info-grid': {innerHTML: ''},
+};
+const document = {getElementById: id => elements[id] || null};
+const _ = key => key;
+const escapeHtml = String;
+const formatSmartRouteTime = String;
+const getProtoTitle = String;
+let smartRoutePending = false;
+let smartRouteStatus = null;
+''' + js_function('renderSmartRouteCard') + '''
+const render = host => {
+  smartRouteStatus = {installed: true, enabled: true, host, split_instances: []};
+  renderSmartRouteCard();
+  return elements['smartroute-info-grid'].innerHTML;
+};
+const both = render({prefixes_v4: 10, prefixes_v6: 2, script_version: 10, aggregator_version: 4});
+const partial = render({prefixes_v4: 10, script_version: 7});
+const legacy = render({prefixes_v4: 10});
+const bogus = render({prefixes_v4: 10, script_version: '10', aggregator_version: 0});
+smartRouteStatus = null;
+smartRoutePending = true;
+elements['smartroute-info-grid'].innerHTML = '';
+renderSmartRouteCard();
+const skeleton = elements['smartroute-info-grid'].innerHTML;
+console.log(JSON.stringify({both, partial, legacy, bogus, skeleton}));
+'''
+        result = run_node(script)
+        # ASCII fragments only: node stdout is decoded with the host locale.
+        self.assertIn(
+            'smartroute_card_version: smartroute_card_version_updater 10',
+            result['both'])
+        self.assertIn('smartroute_card_version_aggregator 4', result['both'])
+        self.assertIn('smartroute_card_version_updater 7', result['partial'])
+        self.assertIn('smartroute_card_version_aggregator ', result['partial'])
+        self.assertNotIn('smartroute_version_unknown', result['partial'])
+        self.assertIn('smartroute_card_version: smartroute_version_unknown',
+                      result['legacy'])
+        self.assertNotIn('smartroute_card_version_updater', result['legacy'])
+        self.assertIn('smartroute_card_version: smartroute_version_unknown',
+                      result['bogus'])
+        self.assertNotIn('smartroute_card_version_updater', result['bogus'])
+        self.assertIn('smartroute_card_version', result['skeleton'])
 
 
 if __name__ == '__main__':
