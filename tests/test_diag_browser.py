@@ -1,5 +1,7 @@
 """Exercise the rendered server page with isolated HTTP responses."""
+import copy
 import json
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 from threading import Event
@@ -9,6 +11,121 @@ from playwright.sync_api import sync_playwright
 
 import app
 from diagnostics_service import DiagnosticsStore
+
+SERVER_HOST = '192.0.2.1'
+
+
+def _panel_data():
+    return {
+        'servers': [{'name': 'test', 'uid': 'test', 'host': SERVER_HOST,
+                     'protocols': {}}],
+        'users': [{'id': 'admin-id', 'username': 'admin', 'role': 'admin',
+                   'password_hash': app.hash_password('admin'), 'enabled': True}],
+        'user_connections': [], 'settings': {}, 'api_tokens': [],
+    }
+
+
+def _isolate_panel(tmp_path, monkeypatch, apps=None):
+    data = tmp_path / 'data.json'
+    data.write_text(json.dumps(_panel_data()), encoding='utf-8')
+    monkeypatch.setattr(app, 'DATA_FILE', str(data))
+    for key, value in (('_INSTALL_OPS', {}), ('_INSTALL_ACTIVE', {}),
+                       ('_INSTALL_OPS_LOADED', {'done': False}), ('_DIAG_ACTIVE', set()),
+                       ('_DIAG_STARTED', {})):
+        monkeypatch.setattr(app, key, value)
+    store = DiagnosticsStore(str(tmp_path / 'diag.json'))
+    monkeypatch.setattr(app, 'diag_store', store)
+    if apps is not None:
+        seeded = copy.deepcopy(apps)
+        store.update('test', lambda rec: rec.update(targets=['example.com'], apps=seeded))
+    return store
+
+
+def _route_panel(client):
+    def handle(route):
+        req = route.request
+        url = urlsplit(req.url)
+        if (url.path == '/server/0' or url.path.startswith('/static/')
+                or url.path.startswith('/api/servers/0/diagnostics/')):
+            resp = client.request(req.method, url.path + '?' + url.query,
+                                  content=req.post_data,
+                                  headers={'content-type': 'application/json'})
+            return route.fulfill(status=resp.status_code, body=resp.content,
+                                 content_type=resp.headers.get('content-type', 'text/plain'))
+        return route.fulfill(json={})
+    return handle
+
+
+def _diagnostics_button_state(page):
+    return page.evaluate("""() => {
+        const btn = document.getElementById('diagnosticsBtn');
+        const actions = document.querySelector('.srv-header__actions');
+        const market = document.getElementById('marketplaceBtn');
+        const rect = btn.getBoundingClientRect();
+        const actionRect = actions ? actions.getBoundingClientRect() : null;
+        const marketRect = market ? market.getBoundingClientRect() : null;
+        return {
+            hidden: btn.hidden,
+            display: getComputedStyle(btn).display,
+            width: rect.width,
+            height: rect.height,
+            leadingGap: actionRect && marketRect ? marketRect.left - actionRect.left : null,
+        };
+    }""")
+
+
+def _assert_button_state(page, visible):
+    state = _diagnostics_button_state(page)
+    if visible:
+        assert not state['hidden'], state
+        assert state['display'] != 'none', state
+        assert state['width'] > 0 and state['height'] > 0, state
+    else:
+        assert state['hidden'], state
+        assert state['display'] == 'none', state
+        assert state['width'] == 0 and state['height'] == 0, state
+        assert abs(state['leadingGap']) < 1, state
+
+
+def _fake_diag_ssh(present):
+    def ssh(server, command, timeout, on_line=None):
+        if command == app.DIAG_PROBE_COMMAND:
+            speedtest = ('SPEEDTEST=/usr/local/bin/speedtest\n'
+                         'SPEEDTEST_VERSION=Speedtest by Ookla 1.2.0.84 Linux\n'
+                         if 'speedtest' in present else
+                         'SPEEDTEST=none\nSPEEDTEST_VERSION=\n')
+            mtr = '/usr/bin/mtr' if 'loss' in present else 'none'
+            return speedtest + 'MTR=%s\nPING=/usr/bin/ping\n' % mtr, '', 0
+        if 'UNINSTALLED=speedtest' in command:
+            present.discard('speedtest')
+            return 'UNINSTALLED=speedtest\n', '', 0
+        if 'UNINSTALLED=loss' in command:
+            present.discard('loss')
+            return 'UNINSTALLED=loss\n', '', 0
+        if 'AWP_SPEEDTEST_EXISTS=' in command:
+            return '', '', 0
+        if 'mtr -j' in command:
+            return json.dumps({'report': {'hubs': [
+                {'count': 1, 'host': '192.0.2.1', 'Loss%': 0, 'Snt': 5,
+                 'Avg': 5, 'Best': 4, 'Wrst': 6}]}}), '', 0
+        if 'ping -n' in command:
+            return '20 packets transmitted, 0 received, 100% packet loss', '', 1
+        if 'install -m 0755' in command and '/usr/local/bin/speedtest' in command:
+            present.add('speedtest')
+            return 'installed', '', 0
+        if 'apt-get' in command and ' install ' in command:
+            present.add('loss')
+            return 'packages installed', '', 0
+        if ('mkdir -m 700' in command or 'curl -fsSL' in command
+                or 'tar xzf' in command or 'apt-get' in command
+                or 'command -v ping' in command):
+            return 'ok', '', 0
+        if 'speedtest --version' in command:
+            return 'Speedtest by Ookla 1.2.0', '', 0
+        if 'rmdir --' in command or 'find ' in command:
+            return '', '', 0
+        raise AssertionError('unexpected command: ' + command)
+    return ssh
 
 
 def assert_diag_setup_restored_design(page, percent=40,
@@ -104,6 +221,7 @@ def exercise_page(page, tmp_path, monkeypatch):
         'user_connections': [], 'settings': {}, 'api_tokens': [],
     }), encoding='utf-8')
     monkeypatch.setattr(app, 'DATA_FILE', str(data))
+    monkeypatch.setattr(app, 'diag_store', DiagnosticsStore(str(tmp_path / 'diag.json')))
     with TestClient(app.app) as client:
         assert client.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'}).is_success
         response = client.get('/server/0')
@@ -179,7 +297,8 @@ def exercise_page(page, tmp_path, monkeypatch):
     assert page.text_content('#diagSetupLog') == '<b>test</b>'
     assert not page.locator('#diagSetupLog b').count()
     page.click('#diagSetupModal .modal-close')
-    page.click('#diagnosticsBtn')
+    assert page.is_hidden('#diagnosticsBtn')
+    page.evaluate('openDiagnostics()')
     page.wait_for_selector('#diagSetupModal.active')
     assert page.is_disabled('[data-diag-install="speedtest"]')
     op.update(state='failed', error={'message': 'test'})
@@ -238,9 +357,7 @@ def exercise_page(page, tmp_path, monkeypatch):
     page.click('#marketplaceContent [onclick*="diagUninstall"][onclick*="loss"]')
     page.wait_for_selector('#marketplaceContent [onclick*="diagInstall"][onclick*="loss"]')
     assert removed == ['loss']
-    page.click('#marketplaceContent [onclick*="diagUninstall"][onclick*="speedtest"]')
-    page.wait_for_selector('#marketplaceContent [onclick*="diagInstall"][onclick*="speedtest"]')
-    assert removed == ['loss', 'speedtest']
+    assert page.is_visible('#diagnosticsBtn')
     page.click('#marketplaceModal .modal-close')
     page.click('#diagnosticsBtn')
     page.click('.diag-tab[data-tab="loss"]')
@@ -248,8 +365,14 @@ def exercise_page(page, tmp_path, monkeypatch):
     assert page.is_hidden('#diagTrace')
     assert page.inner_text('#diagLossRows').find('example.com') >= 0
     page.click('#diagnosticsModal .modal-close')
+    page.click('#marketplaceBtn')
+    page.click('#marketplaceContent [onclick*="diagUninstall"][onclick*="speedtest"]')
+    page.wait_for_selector('#marketplaceContent [onclick*="diagInstall"][onclick*="speedtest"]')
+    assert removed == ['loss', 'speedtest']
+    assert page.is_hidden('#diagnosticsBtn')
+    page.click('#marketplaceModal .modal-close')
     op.update(state='failed', error={'code': 'interrupted', 'message': 'test'})
-    page.click('#diagnosticsBtn')
+    page.evaluate('openDiagnostics()')
     page.wait_for_function("diagSetup.error?.code === 'interrupted'")
     page.click('#diagnosticsModal .diag-resume')
     assert page.inner_text('#diagSetupStage') == page.evaluate("_('diag_interrupted')")
@@ -263,7 +386,7 @@ def exercise_page(page, tmp_path, monkeypatch):
             timer(fn, String(fn).includes('pollInstallOperation') ? 10 : ms, ...args);
     }""")
     outage = True
-    page.click('#diagnosticsBtn')
+    page.evaluate('openDiagnostics()')
     page.wait_for_function("document.querySelector('#diagSetupStage').textContent === _('diag_poll_failed')")
     assert len(polls) == 10
     assert not errors, errors
@@ -285,8 +408,11 @@ def test_diagnostics_browser_with_panel(tmp_path, monkeypatch):
         monkeypatch.setattr(app, key, value)
     store = DiagnosticsStore(str(tmp_path / 'diag.json'))
     monkeypatch.setattr(app, 'diag_store', store)
-    store.update('test', lambda rec: rec.update(targets=['example.com'],
-                                               apps={'loss': {'installed': False}}))
+    store.update('test', lambda rec: rec.update(
+        targets=['example.com'],
+        apps={'speedtest': {'installed': True, 'version': '1.2.0',
+                            'path': '/usr/local/bin/speedtest'},
+              'loss': {'installed': False, 'mtr': ''}}))
     installed = Event()
     release = Event()
 
@@ -381,3 +507,129 @@ def test_install_poller_is_shared_with_diagnostics_static():
     progress_end = source.index('function setInstallOpProgress(', progress_start)
     progress_body = source[progress_start:progress_end]
     assert 'createInstallOpPoller(' in progress_body
+
+
+BUTTON_STATES = [
+    (None, False),
+    ({'speedtest': {'installed': False}, 'loss': {'installed': False, 'mtr': ''}}, False),
+    ({'loss': {'installed': False, 'mtr': '', 'ping': '/usr/bin/ping'}}, False),
+    ({'speedtest': {'installed': True, 'version': '1.2.0'}, 'loss': {'installed': False}}, True),
+    ({'speedtest': {'installed': False}, 'loss': {'installed': True, 'mtr': '/usr/bin/mtr'}}, True),
+    ({'speedtest': {'installed': True, 'version': '1.2.0'},
+      'loss': {'installed': True, 'mtr': '/usr/bin/mtr'}}, True),
+]
+
+
+def test_diagnostics_button_visibility_from_stored_state(tmp_path, monkeypatch):
+    store = _isolate_panel(tmp_path, monkeypatch)
+    with TestClient(app.app) as client, sync_playwright() as pw:
+        assert client.post('/api/auth/login',
+                           json={'username': 'admin', 'password': 'admin'}).is_success
+        browser = pw.chromium.launch()
+        try:
+            page = browser.new_page(service_workers='block')
+            errors = []
+            page.on('pageerror', lambda exc: errors.append(str(exc)))
+            page.on('console', lambda msg: errors.append(msg.text) if msg.type == 'error' else None)
+            page.route('**/*', _route_panel(client))
+            for apps, visible in BUTTON_STATES:
+                if apps is not None:
+                    store.update('test', lambda rec: rec.update(apps=copy.deepcopy(apps)))
+                html = client.get('/server/0').text
+                tag = re.search(r'<button[^>]*id="diagnosticsBtn"[^>]*>', html).group(0)
+                assert (' hidden' in tag) == (not visible), (apps, tag)
+                page.goto('https://example.com/server/0')
+                _assert_button_state(page, visible)
+                assert not errors, errors
+        finally:
+            browser.close()
+
+
+def test_diagnostics_button_appears_after_first_marketplace_install(tmp_path, monkeypatch):
+    store = _isolate_panel(tmp_path, monkeypatch)
+    present = set()
+    ssh = _fake_diag_ssh(present)
+    monkeypatch.setattr(app, '_diag_ssh', ssh)
+    monkeypatch.setattr(app, '_diag_sudo_ssh', ssh)
+    with TestClient(app.app) as client, sync_playwright() as pw:
+        assert client.post('/api/auth/login',
+                           json={'username': 'admin', 'password': 'admin'}).is_success
+        html = client.get('/server/0').text
+        tag = re.search(r'<button[^>]*id="diagnosticsBtn"[^>]*>', html).group(0)
+        assert ' hidden' in tag, tag
+        assert store.read('test')['apps'] == {}
+        browser = pw.chromium.launch()
+        try:
+            page = browser.new_page(service_workers='block')
+            errors = []
+            page.on('pageerror', lambda exc: errors.append(str(exc)))
+            page.on('console', lambda msg: errors.append(msg.text) if msg.type == 'error' else None)
+            page.route('**/*', _route_panel(client))
+            page.set_default_timeout(8000)
+            page.goto('https://example.com/server/0')
+            _assert_button_state(page, False)
+            page.click('#marketplaceBtn')
+            page.wait_for_selector('#marketplaceModal.active')
+            page.click('button[onclick*="diagInstall"][onclick*="speedtest"]:visible')
+            page.wait_for_selector('#diagSetupModal.active')
+            page.wait_for_function("diagSetup.state === 'success'")
+            page.wait_for_selector('#diagnosticsBtn', state='visible')
+            _assert_button_state(page, True)
+            assert store.read('test')['apps']['speedtest']['installed'] is True
+            page.click('#diagSetupModal .modal-close')
+            page.click('#diagnosticsBtn')
+            page.wait_for_selector('#diagnosticsModal.active')
+            assert not errors, errors
+        finally:
+            browser.close()
+
+
+def test_diagnostics_button_hides_after_last_addon_uninstall(tmp_path, monkeypatch):
+    store = _isolate_panel(tmp_path, monkeypatch, {
+        'speedtest': {'installed': True, 'version': '1.2.0',
+                      'path': '/usr/local/bin/speedtest'},
+        'loss': {'installed': True, 'mtr': '/usr/bin/mtr'},
+    })
+    present = {'speedtest', 'loss'}
+    ssh = _fake_diag_ssh(present)
+    monkeypatch.setattr(app, '_diag_ssh', ssh)
+    monkeypatch.setattr(app, '_diag_sudo_ssh', ssh)
+    with TestClient(app.app) as client, sync_playwright() as pw:
+        assert client.post('/api/auth/login',
+                           json={'username': 'admin', 'password': 'admin'}).is_success
+        html = client.get('/server/0').text
+        tag = re.search(r'<button[^>]*id="diagnosticsBtn"[^>]*>', html).group(0)
+        assert ' hidden' not in tag, tag
+        browser = pw.chromium.launch()
+        try:
+            page = browser.new_page(service_workers='block')
+            errors = []
+            page.on('pageerror', lambda exc: errors.append(str(exc)))
+            page.on('console', lambda msg: errors.append(msg.text) if msg.type == 'error' else None)
+            page.route('**/*', _route_panel(client))
+            page.on('dialog', lambda d: d.accept())
+            page.set_default_timeout(8000)
+            page.goto('https://example.com/server/0')
+            _assert_button_state(page, True)
+            page.click('#marketplaceBtn')
+            page.wait_for_selector('#marketplaceModal.active')
+            page.click('#marketplaceContent [onclick*="diagUninstall"][onclick*="loss"]')
+            page.wait_for_selector('#marketplaceContent [onclick*="diagInstall"][onclick*="loss"]')
+            assert present == {'speedtest'}
+            _assert_button_state(page, True)
+            page.click('#marketplaceContent [onclick*="diagUninstall"][onclick*="speedtest"]')
+            page.wait_for_selector('#marketplaceContent [onclick*="diagInstall"][onclick*="speedtest"]')
+            assert present == set()
+            assert page.is_visible(
+                '#marketplaceContent [onclick*="diagInstall"][onclick*="speedtest"]')
+            assert page.is_enabled(
+                '#marketplaceContent [onclick*="diagInstall"][onclick*="speedtest"]')
+            stored = store.read('test')['apps']
+            assert not stored.get('speedtest', {}).get('installed')
+            assert not stored.get('loss', {}).get('installed')
+            assert not stored.get('loss', {}).get('mtr')
+            page.click('#marketplaceModal .modal-close')
+            _assert_button_state(page, False)
+            assert not errors, errors
+        finally:
+            browser.close()

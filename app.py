@@ -6113,7 +6113,8 @@ async def server_detail(request: Request, server_id: int):
                copy_targets=_instance_copy_targets(data, server_id),
                warp_import_sources=_warp_import_sources(data, server_id),
                torrent_plugin=torrent_plugin.status(server),
-               worker_configured=bool(server.get('worker')))
+               worker_configured=bool(server.get('worker')),
+               diag_installed=_diag_any_installed(server, server_id))
 
 
 @app.get('/server/{server_id}/worker', response_class=HTMLResponse, tags=["Worker"])
@@ -19745,6 +19746,13 @@ def _diag_server(server_id):
 
 def _diag_uid(server, server_id):
     return str(server.get('uid') or server.get('host') or server_id)
+
+
+def _diag_any_installed(server, server_id):
+    """Stored add-on state only: no SSH probe when rendering the page."""
+    apps = diag_store.read(_diag_uid(server, server_id)).get('apps') or {}
+    return any(isinstance(apps.get(name), dict) and bool(apps[name].get('installed'))
+               for name in ('speedtest', 'loss'))
 
 
 def _diag_begin(server_uid, kind):

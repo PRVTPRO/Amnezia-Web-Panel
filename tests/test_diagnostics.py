@@ -513,6 +513,37 @@ class DiagnosticsApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()['targets'], list(DEFAULT_TARGETS))
 
+    def test_server_page_diagnostics_button_uses_stored_state_without_ssh(self):
+        no_ssh = mock.Mock(side_effect=AssertionError('SSH must not run for the page'))
+
+        def button_tag():
+            response = self.client.get('/server/0')
+            self.assertEqual(response.status_code, 200)
+            marker = response.text.index('id="diagnosticsBtn"')
+            start = response.text.rindex('<button', 0, marker)
+            end = response.text.index('>', start)
+            return response.text[start:end + 1]
+
+        with mock.patch.object(panel, '_diag_ssh', no_ssh), \
+                mock.patch.object(panel, '_diag_sudo_ssh', no_ssh):
+            self.assertIn(' hidden', button_tag())
+            cases = (
+                ({'speedtest': {'installed': False},
+                  'loss': {'installed': False, 'mtr': '', 'ping': '/usr/bin/ping'}}, False),
+                ({'speedtest': {'installed': True, 'version': '1.2.0'},
+                  'loss': {'installed': False}}, True),
+                ({'speedtest': {'installed': False},
+                  'loss': {'installed': True, 'mtr': '/usr/bin/mtr'}}, True),
+                ({'speedtest': {'installed': True, 'version': '1.2.0'},
+                  'loss': {'installed': True, 'mtr': '/usr/bin/mtr'}}, True),
+            )
+            for apps, visible in cases:
+                panel.diag_store.update(
+                    'diag-uid', lambda record, apps=apps: record.update(apps=apps))
+                tag = button_tag()
+                self.assertEqual(' hidden' in tag, not visible, (apps, tag))
+        no_ssh.assert_not_called()
+
     def test_unknown_server_is_404(self):
         self.assertEqual(self.client.get('/api/servers/5/diagnostics/status').status_code, 404)
 

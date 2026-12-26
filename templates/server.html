@@ -564,6 +564,7 @@
     }
     .srv-header .srv-action { min-height: 32px; padding: 6px 11px; font-size: .78rem; }
     .srv-header .srv-action .ui-icon { width: 15px; height: 15px; }
+    .srv-header #diagnosticsBtn[hidden] { display: none !important; }
 
     @media (max-width: 960px) {
         .srv-header__main { flex-direction: column; align-items: stretch; gap: 12px; }
@@ -2521,7 +2522,7 @@
     <div id="serverStatus" class="srv-header__status">
         <div class="srv-header__badges" id="statusBadges"></div>
         <div class="srv-header__actions">
-            <button class="btn btn-secondary btn-sm srv-action" onclick="openDiagnostics()" id="diagnosticsBtn">
+            <button class="btn btn-secondary btn-sm srv-action" onclick="openDiagnostics()" id="diagnosticsBtn"{% if not diag_installed %} hidden{% endif %}>
                 {{ ui_icon('activity', 15) }} <span>{{ _('diag_title') }}</span>
             </button>
             <button class="btn btn-primary btn-sm srv-action" onclick="openMarketplaceModal()" id="marketplaceBtn">
@@ -14118,6 +14119,11 @@ function openCheburcheckModal() {
         loadDiagnosticsStatus();
     }
 
+    function diagSyncEntryButton() {
+        const btn = document.getElementById('diagnosticsBtn');
+        if (btn) btn.hidden = !['speedtest', 'loss'].some(name => diagAppInstalled(name));
+    }
+
     function applyDiagStatus(view) {
         diagStatus = view || {};
         // The marketplace renders from the app list; keep its install flags in
@@ -14128,6 +14134,7 @@ function openCheburcheckModal() {
                     && view.apps[app.proto].installed);
             }
         });
+        diagSyncEntryButton();
     }
 
     async function loadDiagnosticsStatus(probe = false, autoProbe = true) {
