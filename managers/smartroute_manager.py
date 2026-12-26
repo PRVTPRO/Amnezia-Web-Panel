@@ -1927,6 +1927,30 @@ def fetch_all(root):
     return failures
 
 
+def reviewed_networks(root, refresh):
+    # Panel-verified leases; no host inventory or network calls on the node.
+    try:
+        with open(os.path.join(root, "reviewed-v1.json"), encoding="utf-8") as f:
+            rows = json.load(f)
+        if not isinstance(rows, dict) or len(rows) > 16:
+            raise ValueError("unexpected review list")
+        nets = []
+        now = time.time()
+        for prefix, verified in rows.items():
+            net = ipaddress.IPv4Network(prefix)
+            if (str(net) != prefix or net.prefixlen != 24 or not net.is_global
+                    or net.is_multicast or net.is_reserved or type(verified) is not int):
+                raise ValueError("unexpected review network")
+            if 0 <= now - verified < 36 * 3600:
+                nets.append(net)
+        return nets
+    except FileNotFoundError:
+        return []
+    except Exception as exc:
+        log("review excluded: " + type(exc).__name__)
+        return []
+
+
 def build(root, write_status=True):
     warnings = []
     groups = []
@@ -1955,6 +1979,7 @@ def build(root, write_status=True):
     if missing_required:
         raise SystemExit("required sources without LKG: %s"
                          % ", ".join(sorted(set(missing_required))))
+    groups.append(reviewed_networks(root, False))
     direct_pre = validate_prefixes(union_cidrs(*groups, own), "union")
     if len(direct_pre) < MIN_PREFIXES:
         raise SystemExit("union is too small: %d prefixes (minimum %d)"
@@ -2195,6 +2220,7 @@ fi
 NEED=no
 grep -qxF 'SMARTR_AGG_VERSION=__AGG_VERSION__' "$WRAP" 2>/dev/null || NEED=yes
 test -f "$PY" || NEED=yes
+grep -qF 'reviewed-v1.json' "$PY" 2>/dev/null || NEED=yes
 grep -qxF 'OnCalendar=__NIGHTLY_CALENDAR__' "$AGG_TIMER" 2>/dev/null || NEED=yes
 grep -qxF 'Unit=smartroute-aggregate.service' "$AGG_TIMER" 2>/dev/null || NEED=yes
 grep -qxF 'ExecStart=__AGG_BIN__' "$AGG_SVC" 2>/dev/null || NEED=yes
@@ -2223,6 +2249,7 @@ python3 -m py_compile "$TMPD/aggregate.py" || { echo "smartroute-aggregator: fai
 backup() {
   if [ -f "$1" ]; then
     cp -a "$1" "$1.bak.$TS" || { echo "smartroute-aggregator: failed backup $1"; exit 1; }
+    cmp -s "$1" "$1.bak.$TS" || { echo "smartroute-aggregator: failed backup verification"; exit 1; }
     BAKS="${BAKS:+$BAKS,}$1.bak.$TS"
     ls -1t "$1".bak.* 2>/dev/null | tail -n +6 | while IFS= read -r old; do rm -f "$old"; done
   fi
@@ -2727,6 +2754,40 @@ def build_timer_migration_script():
             .replace('__AGG_SERVICE_UNIT__', build_aggregate_units()['service']))
 
 
+_review_folder = None
+
+
+def configure_review(folder):
+    global _review_folder
+    _review_folder = Path(folder)
+
+
+def _review_seed(path=None):
+    """Seed only a fresh installation; the next scheduled pass refreshes it."""
+    if path is None:
+        if _review_folder is None:
+            return ""
+        path = _review_folder / "verified.json"
+    try:
+        rows = json.loads(path.read_bytes())
+        if not isinstance(rows, dict) or len(rows) > 16:
+            return ''
+        safe = {}
+        for key, stamp in rows.items():
+            net = ipaddress.IPv4Network(key)
+            if (str(net) == key and net.is_global and net.prefixlen == 24
+                    and not net.is_multicast and not net.is_reserved
+                    and type(stamp) is int and 0 <= time.time() - stamp < 36 * 3600):
+                safe[key] = stamp
+        if not safe:
+            return ''
+        target = SMARTR_DIR + '/reviewed-v1.json'
+        return (f'if [ ! -e {target} ]; then (umask 077; set -C; '
+                f'printf "%s" {shlex.quote(json.dumps(safe))} > {target}); fi\n')
+    except (OSError, ValueError, TypeError):
+        return ''
+
+
 def _install_phase_body(phase):
     """One install phase. Every action echoes one line the panel logs."""
     if phase == 'prepare':
@@ -2749,6 +2810,7 @@ cat > {SMARTR_AGG_PY} <<'SMARTPY'
 {build_aggregate_py()}SMARTPY
 chmod 0644 {SMARTR_AGG_PY}
 python3 -m py_compile {SMARTR_AGG_PY}
+{_review_seed()}
 echo "smartroute: script: aggregator program written to {SMARTR_AGG_PY}"
 '''
     if phase == 'units':
