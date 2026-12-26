@@ -19733,6 +19733,7 @@ diag_store = DiagnosticsStore(DIAG_STATE_PATH)
 _DIAG_ACTIVE = set()
 _DIAG_STARTED = {}
 _DIAG_ACTIVE_LOCK = threading.Lock()
+_DIAG_INSTALL_TASKS = set()
 
 
 def _diag_server(server_id):
@@ -19772,13 +19773,14 @@ def _diag_ssh(server, command, timeout):
     return (out or ''), (err or ''), code
 
 
-def _diag_sudo_ssh(server, script, timeout):
+def _diag_sudo_ssh(server, script, timeout, on_line=None):
     """Run the entire script under sudo; SSH handles passwords via stdin."""
     ssh = get_ssh(server)
     ssh.connect()
     try:
         wrapped = 'sh -c ' + shlex.quote(script)
-        out, err, code = ssh.run_sudo_command(wrapped, timeout=timeout)
+        out, err, code = ssh.run_sudo_command(
+            wrapped, timeout=timeout, on_line=on_line)
     finally:
         ssh.disconnect()
     return (out or ''), (err or ''), code
@@ -19949,6 +19951,28 @@ def _diag_install_running_uid(uid):
     return False
 
 
+def _diag_abort_install_start(op, message):
+    """Mark a newly registered install failed without touching other keys."""
+    op_log(op, 'error', message)
+    op_finish(op, 'failed', error={
+        'code': 'install_failed', 'message': message})
+
+
+def _diag_install_task_done(op_id, task):
+    """Release the server if the background task stopped without finishing."""
+    try:
+        error = task.exception()
+    except asyncio.CancelledError:
+        logger.warning('Diagnostics install task was cancelled')
+    else:
+        if error is not None:
+            logger.error('Diagnostics install task failed: %r', error)
+    op = _INSTALL_OPS.get(op_id)
+    if not op or op.get('state') != 'running':
+        return
+    _diag_abort_install_start(op, 'Installation task stopped unexpectedly')
+
+
 @app.post('/api/servers/{server_id}/diagnostics/install/start', tags=["Servers"])
 async def api_diag_install_start(request: Request, server_id: int):
     """Start one add-on install; the page polls the operation by id."""
@@ -19964,15 +19988,39 @@ async def api_diag_install_start(request: Request, server_id: int):
         return _diag_failure('invalid_app', 'Unknown add-on', 400)
     uid = _diag_uid(server, server_id)
     _install_ops_load()
-    with _DIAG_ACTIVE_LOCK:
-        busy = (uid, 'install') in _DIAG_ACTIVE
-    if busy or _diag_install_running_uid(uid):
-        return _diag_failure('busy', 'An add-on install is already running', 409)
-    total = (DIAG_SPEEDTEST_INSTALL_TOTAL if app_name == 'speedtest'
-             else DIAG_LOSS_INSTALL_TOTAL)
-    op = op_create(server_id, flow, total, app=app_name, server_uid=uid,
-                   cancel_requested=False)
-    asyncio.create_task(_run_diag_install(op['id'], server_id, uid, app_name))
+    busy_message = None
+    with _INSTALL_CLAIM_LOCK:
+        if _diag_install_running_uid(uid):
+            busy_message = 'An add-on install is already running'
+        else:
+            with _DIAG_ACTIVE_LOCK:
+                diag_active = (uid, 'install') in _DIAG_ACTIVE
+            if _install_running(server_id) or diag_active:
+                busy_message = 'The server is busy with another operation'
+        op = None
+        if busy_message is None:
+            total = (DIAG_SPEEDTEST_INSTALL_TOTAL if app_name == 'speedtest'
+                     else DIAG_LOSS_INSTALL_TOTAL)
+            op = op_create(server_id, flow, total, app=app_name,
+                           server_uid=uid, cancel_requested=False)
+    if op is None:
+        return _diag_failure('busy', busy_message, 409)
+    coro = _run_diag_install(op['id'], server_id, uid, app_name)
+    try:
+        task = asyncio.create_task(coro)
+    except Exception:
+        logger.exception('Failed to start diagnostics install task')
+        try:
+            coro.close()
+        except Exception:
+            pass
+        _diag_abort_install_start(op, 'Could not start installation')
+        return _diag_failure('install_failed',
+                             'Could not start installation', 500)
+    _DIAG_INSTALL_TASKS.add(task)
+    task.add_done_callback(_DIAG_INSTALL_TASKS.discard)
+    task.add_done_callback(
+        lambda done, op_id=op['id']: _diag_install_task_done(op_id, done))
     return {'operation_id': op['id']}
 
 
@@ -20064,14 +20112,42 @@ async def _diag_install_stage(op, server, stage, command, timeout, deadline, tem
         return ('failed', {'code': 'timeout',
                            'message': 'Installation timed out'}, None)
     op_log(op, stage, '%s started' % stage)
+    stream_lock = threading.Lock()
+    stream_state = {'closed': False, 'live': False}
+
+    def close_stream():
+        with stream_lock:
+            stream_state['closed'] = True
+
+    def on_line(raw):
+        text = diag_error_text(raw, '', 2000)
+        if not text:
+            return
+        with stream_lock:
+            if stream_state['closed'] or op.get('state') != 'running':
+                return
+            stream_state['live'] = True
+            _install_append_line(op, stage, text)
+
+    out = ''
+    err = ''
+    code = None
     try:
-        out, err, code = await asyncio.to_thread(
-            _diag_sudo_ssh, server, command,
-            max(1.0, min(float(timeout), remaining)))
-        if (stage == 'download' and temp_dir and code in (6, 7, 28)
-                and not op.get('cancel_requested') and deadline - time.monotonic() > 45):
-            op_log(op, stage, 'Direct download failed (curl %s); trying verified panel transfer' % code)
-            out, err, code = await asyncio.to_thread(_diag_relay, server, temp_dir, 40)
+        try:
+            out, err, code = await asyncio.to_thread(
+                _diag_sudo_ssh, server, command,
+                max(1.0, min(float(timeout), remaining)), on_line=on_line)
+            if (stage == 'download' and temp_dir and code in (6, 7, 28)
+                    and not op.get('cancel_requested')
+                    and deadline - time.monotonic() > 45):
+                close_stream()
+                op_log(op, stage, 'Direct download failed (curl %s); trying verified panel transfer' % code)
+                with stream_lock:
+                    stream_state['live'] = False
+                out, err, code = await asyncio.to_thread(
+                    _diag_relay, server, temp_dir, 40)
+        finally:
+            close_stream()
     except Exception as exc:
         message = diag_error_tail(exc, 'Installation failed', 1500)
         timed = (isinstance(exc, TimeoutError)
@@ -20083,14 +20159,15 @@ async def _diag_install_stage(op, server, stage, command, timeout, deadline, tem
             'message': message or ('Installation timed out' if timed
                                    else 'Installation failed'),
         }, None)
-    for line in (out or '').splitlines():
-        line = diag_error_text(line, '', 2000)
-        if line:
-            op_log(op, stage, line)
-    for line in (err or '').splitlines():
-        line = diag_error_text(line, '', 2000)
-        if line:
-            op_log(op, stage, line)
+    if not stream_state['live']:
+        for line in (out or '').splitlines():
+            line = diag_error_text(line, '', 2000)
+            if line:
+                op_log(op, stage, line)
+        for line in (err or '').splitlines():
+            line = diag_error_text(line, '', 2000)
+            if line:
+                op_log(op, stage, line)
     if code != 0:
         raw_combined = (out or '') + '\n' + (err or '')
         combined = raw_combined.lower()
@@ -20671,10 +20748,18 @@ async def _diag_uninstall(server_id, server, app_name, log=None):
             if not record.get('installed') and not record.get('mtr'):
                 return _diag_failure('not_installed',
                                      'Add-on is not installed', 409)
-    keys = _diag_begin_uninstall(uid, app_name)
-    if keys is None:
-        return _diag_failure('busy', 'Diagnostics is already running', 409)
+    token = _aux_reserve(server_id, 'diag_uninstall')
+    if not token:
+        if _diag_install_running_uid(uid):
+            message = 'An add-on install is already running'
+        else:
+            message = 'The server is busy with another operation'
+        return _diag_failure('busy', message, 409)
+    keys = None
     try:
+        keys = _diag_begin_uninstall(uid, app_name)
+        if keys is None:
+            return _diag_failure('busy', 'Diagnostics is already running', 409)
         script = (diag_speedtest_uninstall_command()
                   if app_name == 'speedtest'
                   else diag_loss_uninstall_command())
@@ -20740,8 +20825,12 @@ async def _diag_uninstall(server_id, server, app_name, log=None):
                 'Add-on is still present after uninstall', 502)
         return result
     finally:
-        for key in reversed(keys):
-            _diag_end(key)
+        try:
+            if keys:
+                for key in reversed(keys):
+                    _diag_end(key)
+        finally:
+            _aux_release(server_id, token)
 
 
 @app.post('/api/servers/{server_id}/diagnostics/targets', tags=["Servers"])

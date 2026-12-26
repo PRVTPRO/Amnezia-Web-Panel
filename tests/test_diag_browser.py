@@ -290,7 +290,7 @@ def test_diagnostics_browser_with_panel(tmp_path, monkeypatch):
     installed = Event()
     release = Event()
 
-    def ssh(server, command, timeout):
+    def ssh(server, command, timeout, on_line=None):
         if command == app.DIAG_PROBE_COMMAND:
             return 'PING=/usr/bin/ping\nMTR=/usr/bin/mtr\nSPEEDTEST=none', '', 0
         if 'apt-get' in command:

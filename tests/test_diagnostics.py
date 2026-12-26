@@ -96,7 +96,7 @@ class RecordingSSH:
     def disconnect(self):
         return None
 
-    def run_sudo_command(self, command, timeout=60):
+    def run_sudo_command(self, command, timeout=60, on_line=None):
         self.sudo_calls.append((command, timeout))
         if self.sudo_handler:
             return self.sudo_handler(command, timeout)
@@ -483,7 +483,7 @@ class DiagnosticsApiTests(unittest.TestCase):
             return SPEEDTEST_OUT, '', 0
         return PING_OUT, '', 0
 
-    def install_fake(self, server, command, timeout):
+    def install_fake(self, server, command, timeout, on_line=None):
         if 'AWP_SPEEDTEST_EXISTS=' in command:
             return '', '', 0
         if command == panel.DIAG_PROBE_COMMAND:
@@ -589,7 +589,7 @@ class DiagnosticsApiTests(unittest.TestCase):
         started = threading.Event()
         release = threading.Event()
 
-        def fake(server, command, timeout):
+        def fake(server, command, timeout, on_line=None):
             if 'AWP_SPEEDTEST_EXISTS=' in command:
                 return '', '', 0
             if 'mkdir -m 700' in command:
@@ -619,7 +619,7 @@ class DiagnosticsApiTests(unittest.TestCase):
         started = threading.Event()
         release = threading.Event()
 
-        def fake(server, command, timeout):
+        def fake(server, command, timeout, on_line=None):
             if 'AWP_SPEEDTEST_EXISTS=' in command:
                 return '', '', 0
             if 'mkdir -m 700' in command:
@@ -719,7 +719,7 @@ class DiagnosticsApiTests(unittest.TestCase):
     def test_install_timeout_uses_real_run_command_code_and_cleans_temp(self):
         calls = []
 
-        def fake(server, command, timeout):
+        def fake(server, command, timeout, on_line=None):
             calls.append(command)
             if 'mkdir -m 700' in command:
                 return '', ('SSH command timed out after 5s '
@@ -744,7 +744,7 @@ class DiagnosticsApiTests(unittest.TestCase):
         self.assertFalse(any('curl -fsSL' in c for c in calls))
 
     def test_negative_one_without_timeout_text_is_install_failed(self):
-        def fake(server, command, timeout):
+        def fake(server, command, timeout, on_line=None):
             if 'mkdir -m 700' in command:
                 return '', 'SSH to host is still busy with a previous command', -1
             return '', '', 0
@@ -762,7 +762,7 @@ class DiagnosticsApiTests(unittest.TestCase):
     def test_install_deadline_after_probe_is_timeout_without_app_update(self):
         probe_started = threading.Event()
 
-        def fake(server, command, timeout):
+        def fake(server, command, timeout, on_line=None):
             if command == panel.DIAG_PROBE_COMMAND:
                 probe_started.set()
                 time.sleep(0.9)
@@ -784,7 +784,7 @@ class DiagnosticsApiTests(unittest.TestCase):
         self.assertNotIn('loss', panel.diag_store.read('diag-uid')['apps'])
 
     def test_probe_timeout_result_marks_timeout(self):
-        def fake(server, command, timeout):
+        def fake(server, command, timeout, on_line=None):
             if command == panel.DIAG_PROBE_COMMAND:
                 return '', ('SSH command timed out after 20s '
                             '(no exit status after 20s)'), -1
@@ -806,7 +806,7 @@ class DiagnosticsApiTests(unittest.TestCase):
         probe_started = threading.Event()
         release = threading.Event()
 
-        def fake(server, command, timeout):
+        def fake(server, command, timeout, on_line=None):
             if command == panel.DIAG_PROBE_COMMAND:
                 probe_started.set()
                 release.wait(5)
@@ -841,7 +841,7 @@ class DiagnosticsApiTests(unittest.TestCase):
     def test_install_failure_keeps_detail_safe_and_does_not_update_apps(self):
         calls = []
 
-        def fake(server, command, timeout):
+        def fake(server, command, timeout, on_line=None):
             calls.append(command)
             if 'mkdir -m 700' in command:
                 return '', '', 0
@@ -867,7 +867,7 @@ class DiagnosticsApiTests(unittest.TestCase):
     def test_loss_install_does_not_create_temp_dir(self):
         calls = []
 
-        def fake(server, command, timeout):
+        def fake(server, command, timeout, on_line=None):
             calls.append(command)
             return self.install_fake(server, command, timeout)
 
