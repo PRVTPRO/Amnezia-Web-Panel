@@ -551,7 +551,7 @@ http://{domain} {{
     def _query_stats(self):
         payload = json.dumps({'patterns': ['user>>>'], 'reset': False}, separators=(',', ':'))
         cmd = (
-            f'docker run --rm --network container:{self.container_name} '
+            f'docker run --rm --user root --network container:{self.container_name} '
             f'-v {self.STATS_PROTO_PATH}:/proto/stats.proto:ro '
             f'{self.GRPCURL_IMAGE_NAME} -plaintext '
             '-import-path /proto -proto stats.proto '

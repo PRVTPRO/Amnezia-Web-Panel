@@ -154,6 +154,7 @@ class GeneratedConfigTests(unittest.TestCase):
         manager = NaiveManager(FakeSSH())
         manager._query_stats()
         command = manager.ssh.commands[-1]
+        self.assertIn('docker run --rm --user root', command)
         self.assertIn('-import-path /proto -proto stats.proto', command)
         self.assertNotIn('-proto /proto/stats.proto', command)
         self.assertIn('v2ray.core.app.stats.command.StatsService/QueryStats', command)
