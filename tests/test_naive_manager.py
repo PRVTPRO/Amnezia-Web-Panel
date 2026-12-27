@@ -175,6 +175,26 @@ class GeneratedConfigTests(unittest.TestCase):
         start.assert_not_called()
 
 
+class ServerConfigTests(unittest.TestCase):
+    def test_failed_save_restores_config_and_restarts_both_containers(self):
+        old_config = '{"inbounds":[{"type":"naive","tag":"old"}]}'
+        ssh = FakeSSH(files={
+            NaiveManager.STATE_PATH: json.dumps(state_with_client()),
+            NaiveManager.CONFIG_PATH: old_config,
+        })
+        manager = NaiveManager(ssh)
+        candidate = {'inbounds': [{'type': 'naive', 'tag': 'new'}]}
+        with patch.object(manager, '_validate_core_config'), \
+                patch.object(manager, '_restart_core', side_effect=RuntimeError('restart failed')):
+            with self.assertRaisesRegex(RuntimeError, 'restart failed'):
+                manager.save_server_config(config_text=json.dumps(candidate))
+        self.assertEqual(ssh.files[NaiveManager.CONFIG_PATH], old_config)
+        self.assertEqual(ssh.commands[-2:], [
+            'docker restart amnezia-naive || true',
+            'docker restart amnezia-naive-caddy || true',
+        ])
+
+
 class ClientTests(unittest.TestCase):
     def manager(self, state=None, stats=None):
         ssh = FakeSSH(
@@ -314,7 +334,9 @@ class UsageTests(unittest.TestCase):
         stats_index = next(i for i, cmd in enumerate(manager.ssh.commands)
                            if 'StatsService/QueryStats' in cmd)
         restart_index = manager.ssh.commands.index('docker restart amnezia-naive')
+        caddy_restart_index = manager.ssh.commands.index('docker restart amnezia-naive-caddy')
         self.assertLess(stats_index, restart_index)
+        self.assertLess(restart_index, caddy_restart_index)
 
     def test_quota_auto_disables_and_persists_final_usage(self):
         manager, _ = self.manager(client_overrides={'quota': 125}, stats=[

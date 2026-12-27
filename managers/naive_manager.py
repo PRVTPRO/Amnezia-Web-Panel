@@ -346,9 +346,17 @@ http://{domain} {{
         # try the final read: a stopped core simply makes the stats query fail.
         self._collect_stats(self._read_state(required=True))
         _, err, code = self.ssh.run_sudo_command(f'docker restart {self.container_name}', timeout=60)
+        if code != 0:
+            self._invalidate_snapshot()
+            raise RuntimeError(f'Could not restart sing-box: {err}')
+        # Caddy shares the core network namespace and must be restarted after
+        # it. Otherwise the fallback site and TLS endpoint stay disconnected
+        # from the new sing-box network namespace until a manual restart.
+        _, err, code = self.ssh.run_sudo_command(
+            f'docker restart {self.caddy_container_name}', timeout=60)
         self._invalidate_snapshot()
         if code != 0:
-            raise RuntimeError(f'Could not restart sing-box: {err}')
+            raise RuntimeError(f'Could not restart Caddy: {err}')
 
     def _apply_state(self, state, restart=True):
         old = self._get_server_config()
@@ -391,6 +399,7 @@ http://{domain} {{
             if old:
                 self._write_file(self.CONFIG_PATH, old)
                 self.ssh.run_sudo_command(f'docker restart {self.container_name} || true')
+                self.ssh.run_sudo_command(f'docker restart {self.caddy_container_name} || true')
             raise
         return True
 
