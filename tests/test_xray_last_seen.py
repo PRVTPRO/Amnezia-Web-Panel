@@ -56,10 +56,10 @@ def table(*user_datas):
     ]
 
 
-def stats_for(client_id, rx, tx):
+def stats_for(client_id, received, sent):
     return [
-        {'name': f'user>>>{client_id}>>>traffic>>>downlink', 'value': str(rx)},
-        {'name': f'user>>>{client_id}>>>traffic>>>uplink', 'value': str(tx)},
+        {'name': f'user>>>{client_id}>>>traffic>>>uplink', 'value': str(received)},
+        {'name': f'user>>>{client_id}>>>traffic>>>downlink', 'value': str(sent)},
     ]
 
 

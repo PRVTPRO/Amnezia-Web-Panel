@@ -553,7 +553,8 @@ http://{domain} {{
         cmd = (
             f'docker run --rm --network container:{self.container_name} '
             f'-v {self.STATS_PROTO_PATH}:/proto/stats.proto:ro '
-            f'{self.GRPCURL_IMAGE_NAME} -plaintext -proto /proto/stats.proto '
+            f'{self.GRPCURL_IMAGE_NAME} -plaintext '
+            '-import-path /proto -proto stats.proto '
             f'-d {_q(payload)} 127.0.0.1:8081 '
             'v2ray.core.app.stats.command.StatsService/QueryStats')
         out, err, code = self.ssh.run_sudo_command(cmd, timeout=30)
