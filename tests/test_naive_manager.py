@@ -1,0 +1,307 @@
+import json
+import unittest
+from unittest.mock import patch
+
+from managers.backup_manager import BackupManager
+from managers.naive_manager import NaiveManager
+
+
+class FakeSSH:
+    host = 'server.example'
+
+    def __init__(self, files=None, stats=None):
+        self.files = dict(files or {})
+        self.stats = stats
+        self.commands = []
+        self.scripts = []
+
+    def run_command(self, cmd, timeout=None):
+        self.commands.append(cmd)
+        if 'docker --version' in cmd:
+            return 'Docker version 28.0.0', '', 0
+        if 'systemctl is-active' in cmd:
+            return 'active', '', 0
+        return '', '', 0
+
+    def run_sudo_command(self, cmd, timeout=None):
+        self.commands.append(cmd)
+        if cmd.startswith('cat '):
+            path = cmd.split('cat ', 1)[1].split(' ', 1)[0].strip("'\"")
+            if path in self.files:
+                return self.files[path], '', 0
+            return '', '', 1
+        if 'StatsService/QueryStats' in cmd:
+            if self.stats is None:
+                return '', 'stats unavailable', 1
+            if isinstance(self.stats, Exception):
+                raise self.stats
+            return json.dumps({'stat': self.stats}), '', 0
+        return '', '', 0
+
+    def run_sudo_script(self, script, timeout=None):
+        self.scripts.append(script)
+        return 'restore_success', '', 0
+
+    def upload_file_sudo(self, content, path, mode=None):
+        self.files[path] = content
+        return True
+
+    def docker_container_state(self, name):
+        return True, True
+
+    def docker_ps_invalidate(self):
+        pass
+
+
+def stat(user, direction, value):
+    return {'name': f'user>>>{user}>>>traffic>>>{direction}', 'value': value}
+
+
+def state_with_client(**overrides):
+    client = {
+        'name': 'Alice / mobile',
+        'password': 'p:a/ss@word',
+        'enabled': True,
+        'quota': None,
+        'creationDate': '2026-12-26T00:00:00+00:00',
+        'dataReceivedBytes': 0,
+        'dataSentBytes': 0,
+        'rawReceivedBytes': 0,
+        'rawSentBytes': 0,
+    }
+    client.update(overrides)
+    return {
+        'version': 1,
+        'domain': 'vpn.example.com',
+        'email': 'admin@example.com',
+        'port': 443,
+        'bootstrap_password': 'not-a-client-secret',
+        'clients': {'alice': client},
+    }
+
+
+class GeneratedConfigTests(unittest.TestCase):
+    def test_images_are_pinned(self):
+        self.assertEqual(NaiveManager.IMAGE_NAME, 'ghcr.io/sagernet/sing-box:v1.14.11')
+        self.assertEqual(NaiveManager.CADDY_IMAGE_NAME, 'caddy:2.11.9-alpine')
+        self.assertEqual(NaiveManager.GRPCURL_IMAGE_NAME, 'ghcr.io/fullstorydev/grpcurl:v1.9.4')
+
+    def test_caddy_routes_only_connect_to_h2c_core(self):
+        manager = NaiveManager(FakeSSH())
+        config = manager._build_caddyfile('vpn.example.com', 'admin@example.com', 8443)
+        self.assertIn('protocols h1 h2', config)
+        self.assertNotIn('h3', config)
+        self.assertIn('@naive method CONNECT', config)
+        self.assertIn('reverse_proxy @naive h2c://127.0.0.1:8080', config)
+        self.assertIn('flush_interval -1', config)
+        self.assertIn('root * /srv', config)
+        self.assertIn('https://vpn.example.com:8443{uri}', config)
+
+    def test_bootstrap_user_is_not_counted_or_visible(self):
+        manager = NaiveManager(FakeSSH())
+        state = manager._default_state('vpn.example.com', 'admin@example.com')
+        config = manager._build_singbox_config(state)
+        self.assertEqual(config['inbounds'][0]['users'][0]['username'], 'panel-bootstrap')
+        self.assertEqual(config['experimental']['v2ray_api']['stats']['users'], [])
+        ssh = FakeSSH(files={NaiveManager.STATE_PATH: json.dumps(state)})
+        manager = NaiveManager(ssh)
+        with patch.object(manager, '_query_stats', return_value={}):
+            self.assertEqual(manager.get_clients(), [])
+
+    def test_disabled_user_keeps_password_but_leaves_core(self):
+        manager = NaiveManager(FakeSSH())
+        state = state_with_client(enabled=False)
+        config = manager._build_singbox_config(state)
+        self.assertNotIn('alice', json.dumps(config['inbounds'][0]['users']))
+        self.assertEqual(state['clients']['alice']['password'], 'p:a/ss@word')
+
+    def test_stats_proto_has_no_reflection_dependency(self):
+        manager = NaiveManager(FakeSSH())
+        manager._query_stats()
+        command = manager.ssh.commands[-1]
+        self.assertIn('-proto /proto/stats.proto', command)
+        self.assertIn('v2ray.core.app.stats.command.StatsService/QueryStats', command)
+        self.assertNotIn('reflection', command)
+
+    def test_install_validates_caddy_before_starting_containers(self):
+        manager = NaiveManager(FakeSSH())
+        events = []
+        with patch.object(manager, '_validate_caddyfile',
+                          side_effect=lambda: events.append('validate')), \
+                patch.object(manager, '_apply_state',
+                             side_effect=lambda state, restart=True: events.append('apply')), \
+                patch.object(manager, '_start_containers',
+                             side_effect=lambda port: events.append('start')):
+            manager.install_protocol(
+                domain='vpn.example.com', email='admin@example.com', port=443)
+        self.assertEqual(events, ['validate', 'apply', 'start'])
+
+
+class ClientTests(unittest.TestCase):
+    def manager(self, state=None, stats=None):
+        ssh = FakeSSH(
+            files={NaiveManager.STATE_PATH: json.dumps(state or state_with_client())},
+            stats=stats,
+        )
+        return NaiveManager(ssh)
+
+    def test_link_percent_encodes_credentials_and_fragment(self):
+        manager = self.manager()
+        link = manager.get_client_config(client_id='alice', server_host='ignored.example')
+        self.assertEqual(
+            link,
+            'naive+https://alice:p%3Aa%2Fss%40word@vpn.example.com:443#Alice%20%2F%20mobile')
+
+    def test_domain_and_public_port_override_ssh_endpoint(self):
+        manager = self.manager()
+        link = manager.get_client_config(
+            client_id='alice', server_host='10.0.0.2', port=443, public_port=8443)
+        self.assertIn('@vpn.example.com:8443#', link)
+
+    def test_explicit_public_host_overrides_tls_domain(self):
+        manager = self.manager()
+        link = manager.get_client_config(
+            client_id='alice', server_host='10.0.0.2', port=443,
+            public_host='entry.example.net', public_port=8443)
+        self.assertIn('@entry.example.net:8443#', link)
+
+    def test_add_client_generates_credentials_and_quota(self):
+        manager = self.manager(state_with_client())
+        with patch.object(manager, '_apply_state') as apply:
+            result = manager.add_client(name='Bob phone', naive_quota='1073741824')
+        state = apply.call_args.args[0]
+        self.assertIn('Bob_phone', state['clients'])
+        self.assertEqual(state['clients']['Bob_phone']['quota'], 1073741824)
+        self.assertTrue(result['config'].startswith('naive+https://Bob_phone:'))
+
+    def test_reject_negative_quota(self):
+        manager = self.manager()
+        with self.assertRaises(ValueError):
+            manager.add_client(name='Bob', naive_quota=-1)
+
+    def test_disable_then_enable_preserves_link_password(self):
+        manager = self.manager()
+        states = []
+        with patch.object(manager, '_apply_state', side_effect=lambda state, restart=True: states.append(state)):
+            manager.toggle_client(client_id='alice', enable=False)
+            self.assertFalse(states[-1]['clients']['alice']['enabled'])
+            manager.toggle_client(client_id='alice', enable=True)
+        self.assertTrue(states[-1]['clients']['alice']['enabled'])
+        self.assertEqual(states[-1]['clients']['alice']['password'], 'p:a/ss@word')
+
+    def test_quota_is_persistent_and_editable(self):
+        manager = self.manager(state_with_client(quota=100))
+        with patch.object(manager, '_apply_state') as apply:
+            manager.edit_client(client_id='alice', new_params={'naive_quota': ''})
+        self.assertIsNone(apply.call_args.args[0]['clients']['alice']['quota'])
+
+    def test_cannot_enable_exhausted_quota(self):
+        manager = self.manager(state_with_client(
+            quota=100, dataReceivedBytes=60, dataSentBytes=40))
+        with self.assertRaisesRegex(RuntimeError, 'quota is exhausted'):
+            manager.toggle_client(client_id='alice', enable=True)
+
+
+class UsageTests(unittest.TestCase):
+    def manager(self, client_overrides=None, stats=None):
+        state = state_with_client(**(client_overrides or {}))
+        ssh = FakeSSH(files={NaiveManager.STATE_PATH: json.dumps(state)}, stats=stats)
+        return NaiveManager(ssh), state
+
+    def test_string_int64_counters_are_accumulated(self):
+        manager, _ = self.manager(stats=[
+            stat('alice', 'downlink', '100'), stat('alice', 'uplink', '25')])
+        clients = manager.get_clients()
+        data = clients[0]['userData']
+        self.assertEqual(data['dataReceivedBytes'], 100)
+        self.assertEqual(data['dataSentBytes'], 25)
+        self.assertTrue(data['traffic_valid'])
+
+    def test_second_poll_adds_only_delta(self):
+        manager, _ = self.manager(stats=[
+            stat('alice', 'downlink', 100), stat('alice', 'uplink', 25)])
+        manager.get_clients()
+        manager.ssh.stats = [stat('alice', 'downlink', 160), stat('alice', 'uplink', 35)]
+        data = manager.get_clients()[0]['userData']
+        self.assertEqual(data['dataReceivedBytes'], 160)
+        self.assertEqual(data['dataSentBytes'], 35)
+
+    def test_core_restart_does_not_reset_total(self):
+        manager, _ = self.manager(client_overrides={
+            'dataReceivedBytes': 500,
+            'dataSentBytes': 200,
+            'rawReceivedBytes': 400,
+            'rawSentBytes': 150,
+        }, stats=[stat('alice', 'downlink', 20), stat('alice', 'uplink', 5)])
+        data = manager.get_clients()[0]['userData']
+        self.assertEqual(data['dataReceivedBytes'], 520)
+        self.assertEqual(data['dataSentBytes'], 205)
+
+    def test_stats_failure_retains_totals_and_marks_sample_invalid(self):
+        manager, _ = self.manager(client_overrides={
+            'dataReceivedBytes': 500, 'dataSentBytes': 200}, stats=None)
+        data = manager.get_clients()[0]['userData']
+        self.assertEqual(data['dataReceivedBytes'], 500)
+        self.assertEqual(data['dataSentBytes'], 200)
+        self.assertFalse(data['traffic_valid'])
+
+    def test_disabled_users_final_delta_is_collected_before_restart(self):
+        manager, _ = self.manager(client_overrides={
+            'enabled': False,
+            'dataReceivedBytes': 100,
+            'dataSentBytes': 50,
+            'rawReceivedBytes': 80,
+            'rawSentBytes': 40,
+        }, stats=[stat('alice', 'downlink', 95), stat('alice', 'uplink', 45)])
+        # A stopped Caddy must not suppress the final read from a live core.
+        with patch.object(manager, 'check_container_running', return_value=False):
+            manager._restart_core()
+        saved = json.loads(manager.ssh.files[NaiveManager.STATE_PATH])['clients']['alice']
+        self.assertEqual(saved['dataReceivedBytes'], 115)
+        self.assertEqual(saved['dataSentBytes'], 55)
+        stats_index = next(i for i, cmd in enumerate(manager.ssh.commands)
+                           if 'StatsService/QueryStats' in cmd)
+        restart_index = manager.ssh.commands.index('docker restart amnezia-naive')
+        self.assertLess(stats_index, restart_index)
+
+    def test_quota_auto_disables_and_persists_final_usage(self):
+        manager, _ = self.manager(client_overrides={'quota': 125}, stats=[
+            stat('alice', 'downlink', 100), stat('alice', 'uplink', 25)])
+        with patch.object(manager, '_apply_state') as apply:
+            clients = manager.get_clients()
+        self.assertFalse(clients[0]['enabled'])
+        state = apply.call_args.args[0]
+        self.assertFalse(state['clients']['alice']['enabled'])
+        self.assertEqual(state['clients']['alice']['dataReceivedBytes'], 100)
+        self.assertEqual(state['clients']['alice']['dataSentBytes'], 25)
+
+
+class BackupTests(unittest.TestCase):
+    def test_restore_restarts_caddy_and_uses_host_configuration(self):
+        ssh = FakeSSH()
+        manager = BackupManager(ssh)
+        self.assertEqual(manager._paths_for('naive', 'amnezia-naive'), {
+            'host': ['/opt/amnezia/naive'], 'container': []})
+        with patch.object(manager, '_fetch_remote_archive',
+                          return_value=('/tmp/fake.tgz', None)), \
+                patch.object(manager, 'inspect_archive', return_value={
+                    'status': 'success', 'info': {'protocol': 'naive'}}), \
+                patch('os.remove'):
+            result = manager.restore_backup(
+                'naive', 'amnezia-naive', 'naive-20261226T000000Z.tar.gz')
+        self.assertEqual(result['status'], 'success')
+        self.assertIn('/opt/amnezia/naive', ssh.scripts[-1])
+        self.assertIn('docker restart amnezia-naive-caddy', ssh.scripts[-1])
+
+
+class SiteTests(unittest.TestCase):
+    def test_index_is_publicly_readable_and_editable(self):
+        ssh = FakeSSH()
+        manager = NaiveManager(ssh)
+        manager.save_site_index(html='<h1>Fallback</h1>')
+        self.assertEqual(ssh.files[NaiveManager.INDEX_PATH], '<h1>Fallback</h1>')
+        self.assertEqual(manager.get_site_index(), '<h1>Fallback</h1>')
+
+
+if __name__ == '__main__':
+    unittest.main()

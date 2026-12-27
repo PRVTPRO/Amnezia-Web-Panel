@@ -2583,6 +2583,26 @@
         </div>
     </div>
 
+    <!-- NaiveProxy Card -->
+    <div class="card card-hover protocol-card protocol-naive" id="proto-naive">
+        <div class="protocol-card-head">
+            <div class="protocol-icon" aria-hidden="true">N</div>
+            <div class="protocol-name">NaiveProxy</div>
+        </div>
+        <div class="flex gap-sm protocol-ctrl" id="naive-ctrl" style="display:none!important;"></div>
+        <div class="protocol-desc">{{ _('naive_desc') }}</div>
+        <div class="protocol-status" id="naive-status">
+            <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
+        </div>
+        <div id="naive-info" class="hidden">
+            <div class="protocol-info" id="naive-info-grid"></div>
+        </div>
+        <div class="flex gap-sm" id="naive-actions">
+            <button class="btn btn-primary btn-sm" onclick="openInstallModal('naive')" id="naive-install-btn"
+                style="flex:1">{{ _('install') }}</button>
+        </div>
+    </div>
+
     <!-- Telemt Card -->
     <div class="card card-hover protocol-card protocol-telemt" id="proto-telemt">
         <div class="protocol-card-head">
@@ -3608,6 +3628,21 @@
                 <div class="form-hint">{{ _('nginx_install_hint') }}</div>
             </div>
 
+            <div id="naiveOptions"
+                style="display:none; padding: var(--space-md); background: rgba(0,0,0,0.03); border-radius: var(--radius-md); margin-bottom: var(--space-md);">
+                <div class="form-group">
+                    <label class="form-label">{{ _('naive_domain') }}</label>
+                    <input class="form-input" type="text" id="installNaiveDomain" placeholder="example.com"
+                        oninput="updateNaiveDnsHint()" spellcheck="false">
+                    <div class="form-hint" id="naiveDnsHint"></div>
+                </div>
+                <div class="form-group">
+                    <label class="form-label">{{ _('naive_email') }}</label>
+                    <input class="form-input" type="email" id="installNaiveEmail" placeholder="admin@example.com">
+                </div>
+                <div class="form-hint">{{ _('naive_install_hint') }}</div>
+            </div>
+
             <div id="xrayOptions"
                 style="display:none; padding: var(--space-md); background: rgba(0,0,0,0.03); border-radius: var(--radius-md); margin-bottom: var(--space-md);">
                 <div class="form-group">
@@ -4624,6 +4659,16 @@
             </div>
         </div>
 
+        <div id="naiveConnOptions"
+            style="display:none; padding: var(--space-md); background: rgba(0,0,0,0.03); border-radius: var(--radius-md); margin-bottom: var(--space-md);">
+            <div class="form-group">
+                <label class="form-label">{{ _('naive_quota_label') }}</label>
+                <input class="form-input" type="number" id="naiveQuota"
+                    placeholder="{{ _('optional') }} (e.g. 1073741824)" min="0">
+                <div class="form-hint">{{ _('naive_quota_hint') }}</div>
+            </div>
+        </div>
+
         <div class="modal-footer">
             <button class="btn btn-secondary" onclick="closeModal('addConnectionModal')">{{ _('cancel') }}</button>
             <button class="btn btn-primary" onclick="addConnection()" id="addConnBtn">
@@ -4787,6 +4832,7 @@
         { proto: 'awg', category: 'protocols', icon: '🔮', title: 'AmneziaWG', descKey: 'awg_desc' },
         { proto: 'awg_legacy', category: 'protocols', icon: '📡', title: 'AmneziaWG Legacy', descKey: 'awg_legacy_desc' },
         { proto: 'xray', category: 'protocols', icon: '⚡', title: 'Xray (VLESS-Reality)', descKey: 'xray_desc' },
+        { proto: 'naive', category: 'protocols', icon: 'N', title: 'NaiveProxy', descKey: 'naive_desc' },
         { proto: 'telemt', category: 'protocols', icon: '✈', title: 'Telemt (Telegram Proxy)', descKey: 'telemt_desc' },
         { proto: 'wireguard', category: 'protocols', icon: '🔒', title: 'WireGuard', descKey: 'wireguard_desc' },
         { proto: 'dns', category: 'services', icon: '🔍', title: 'AmneziaDNS', descKey: 'dns_desc' },
@@ -4854,7 +4900,7 @@
     const COPYABLE_PROTOCOLS = ['awg', 'awg2', 'awg3'];
     // Protocols that hand out a client config or link, and therefore have an
     // address a client dials.
-    const ENDPOINT_PROTOCOLS = [...AWG_PROTOCOLS, 'wireguard', 'xray', 'telemt'];
+    const ENDPOINT_PROTOCOLS = [...AWG_PROTOCOLS, 'wireguard', 'xray', 'naive', 'telemt'];
     const SPECIAL_JUNK_KEYS = ['i1', 'i2', 'i3', 'i4', 'i5'];
     const AWG_I1_CUSTOM = '__custom__';
     // Masking domains and device presets come from the backend (one source of
@@ -6434,7 +6480,7 @@
 
                 for (const [proto, info] of orderedProtocolEntries(data.protocols)) {
                     updateProtocolCard(proto, info);
-                    const isVPN = ['awg', 'awg2', 'awg3', 'awg_legacy', 'xray', 'telemt', 'wireguard'].includes(protoBase(proto));
+                    const isVPN = ['awg', 'awg2', 'awg3', 'awg_legacy', 'xray', 'naive', 'telemt', 'wireguard'].includes(protoBase(proto));
                     if (info.container_running && isVPN) {
                         const opt = document.createElement('option');
                         opt.value = proto;
@@ -6539,7 +6585,7 @@
         if (kind === 'site') return 'htmlmixed';
         const base = protoBase(proto);
         if (base === 'nginx') return 'nginx';
-        if (base === 'xray') return { name: 'javascript', json: true };
+        if (base === 'xray' || base === 'naive') return { name: 'javascript', json: true };
         return 'properties';
     }
 
@@ -6811,11 +6857,19 @@
                     grid = buildServiceInfoGrid(proto, info);
                 } else {
                     if (info.port) {
-                        grid += `<div class="protocol-info-item"><span class="protocol-info-label">${_('port')}</span><span class="protocol-info-value">${info.port}/${(['xray', 'telemt'].includes(protoBase(proto))) ? 'TCP' : 'UDP'}</span></div>`;
+                        grid += `<div class="protocol-info-item"><span class="protocol-info-label">${_('port')}</span><span class="protocol-info-value">${info.port}/${(['xray', 'naive', 'telemt'].includes(protoBase(proto))) ? 'TCP' : 'UDP'}</span></div>`;
                     }
                     // Ключ инстанса (awg3, awg3__2, ...): по нему видно,
                     // какой контейнер соответствует карточке.
                     grid += `<div class="protocol-info-item"><span class="protocol-info-label">${_('container')}</span><span class="protocol-info-value">${escapeHtml(proto)}</span></div>`;
+                    if (protoBase(proto) === 'naive') {
+                        const domain = info.domain || '—';
+                        const port = info.port || 443;
+                        const url = info.site_url || (domain !== '—'
+                            ? `https://${domain}${port == 443 ? '' : ':' + port}` : '—');
+                        grid += `<div class="protocol-info-item"><span class="protocol-info-label">${_('naive_domain')}</span><span class="protocol-info-value">${escapeHtml(domain)}</span></div>`;
+                        grid += `<div class="protocol-info-item"><span class="protocol-info-label">${_('site')}</span><span class="protocol-info-value">${url !== '—' ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(url)}</a>` : '—'}</span></div>`;
+                    }
                 }
                 if (protoBase(proto) === 'xray' && info.fingerprint) {
                     grid += `<div class="protocol-info-item"><span class="protocol-info-label">${_('xray_fingerprint_label')}</span><span class="protocol-info-value">${escapeHtml(info.fingerprint)}</span></div>`;
@@ -6881,6 +6935,14 @@
                     <button class="btn btn-secondary btn-sm" onclick="showProtocolBackups('${proto}')">${_('backup')}</button>
                     <button class="btn btn-danger btn-sm" onclick="uninstallProtocol('${proto}')">${_('uninstall')}</button>
                 `;
+            } else if (protoBase(proto) === 'naive') {
+                actionsEl.innerHTML = `
+                    <button class="btn btn-secondary btn-sm" onclick="showEntityList('vpn', '${proto}')" style="flex:1">${_('connections')}</button>
+                    <button class="btn btn-secondary btn-sm" onclick="showNginxSite('${proto}')" style="flex:1">${_('site')}</button>
+                    <button class="btn btn-secondary btn-sm" onclick="showProtocolBackups('${proto}')">${_('backup')}</button>
+                    <button class="btn btn-danger btn-sm" onclick="uninstallProtocol('${proto}')">${_('uninstall')}</button>
+                `;
+                showConnectionsSection();
             } else if (protoBase(proto) === 'xray') {
                 actionsEl.innerHTML = `
                     <button class="btn btn-secondary btn-sm" onclick="showEntityList('vpn', '${proto}')" style="flex:1">${_('connections')}</button>
@@ -7770,6 +7832,17 @@
         hint.innerHTML = `${_('nginx_dns_hint')} <code>A&nbsp;&nbsp;${domain}&nbsp;&nbsp;${SERVER_HOST}</code>`;
     }
 
+    function updateNaiveDnsHint() {
+        const input = document.getElementById('installNaiveDomain');
+        const hint = document.getElementById('naiveDnsHint');
+        if (!input || !hint) return;
+        const domain = (input.value || '').trim() || 'example.com';
+        hint.replaceChildren(document.createTextNode(_('nginx_dns_hint') + ' '));
+        const code = document.createElement('code');
+        code.textContent = `A  ${domain}  ${SERVER_HOST}`;
+        hint.appendChild(code);
+    }
+
     function openInstallModal(proto, installAnother = false) {
         const base = protoBase(proto);
         currentInstallProto = installAnother ? base : proto;
@@ -7784,6 +7857,7 @@
         const socks5Opts = document.getElementById('socks5Options');
         const adguardOpts = document.getElementById('adguardOptions');
         const nginxOpts = document.getElementById('nginxOptions');
+        const naiveOpts = document.getElementById('naiveOptions');
         const awgOpts = document.getElementById('awgOptions');
         const exitOpts = document.getElementById('exitOptions');
         const xrayOpts = document.getElementById('xrayOptions');
@@ -7792,6 +7866,7 @@
         socks5Opts.style.display = 'none';
         adguardOpts.style.display = 'none';
         nginxOpts.style.display = 'none';
+        naiveOpts.style.display = 'none';
         awgOpts.style.display = 'none';
         exitOpts.style.display = 'none';
         xrayOpts.style.display = 'none';
@@ -7809,6 +7884,13 @@
             xrayOpts.style.display = 'block';
             document.getElementById('installXrayTransport').value = 'xhttp';
             document.getElementById('installXrayDomain').value = '';
+        } else if (base === 'naive') {
+            portLabel.textContent = _('port') + ' (HTTPS/TCP)';
+            portInput.value = '443';
+            portInput.disabled = false;
+            portHint.textContent = _('naive_port_hint');
+            naiveOpts.style.display = 'block';
+            updateNaiveDnsHint();
         } else if (base === 'telemt') {
             portLabel.textContent = _('port') + ' (TCP)';
             portInput.value = currentInstallAnother ? nextSuggestedPort(currentInstallProto, 443) : '443';
@@ -8006,6 +8088,9 @@
             } else if (protoBase(currentInstallProto) === 'nginx') {
                 params.nginx_domain = document.getElementById('installNginxDomain').value.trim();
                 params.nginx_email = document.getElementById('installNginxEmail').value.trim();
+            } else if (protoBase(currentInstallProto) === 'naive') {
+                params.naive_domain = document.getElementById('installNaiveDomain').value.trim();
+                params.naive_email = document.getElementById('installNaiveEmail').value.trim();
             } else if (protoBase(currentInstallProto) === 'xray') {
                 params.xray_transport = document.getElementById('installXrayTransport').value;
                 params.xray_domain = document.getElementById('installXrayDomain').value.trim();
@@ -10676,7 +10761,7 @@
                 const sent = userData.dataSent || '';
                 const initial = name.charAt(0).toUpperCase();
                 const enabled = (client.enabled !== undefined) ? client.enabled : (userData.enabled !== false);
-                const hasPrivKey = !!userData.clientPrivateKey || proto === 'xray' || proto === 'telemt';
+                const hasPrivKey = !!userData.clientPrivateKey || proto === 'xray' || proto === 'naive' || proto === 'telemt';
                 const assignedUser = client.assigned_user || '';
                 client._online = false; // reset each render; set by the handshake badge below
 
@@ -10748,6 +10833,9 @@
                     if (rates) metaHtml += `<span class="traffic-badge speed-badge${rates.active ? ' speed-active' : ''}">↓${formatBytes(Math.round(rates.rx))}/s ↑${formatBytes(Math.round(rates.tx))}/s</span>`;
                     if (isOnline || seenOnline) client._online = true;
                 }
+                if (proto === 'naive' && userData.quota) {
+                    metaHtml += `<span class="badge" style="font-size:0.65rem;">${_('proxy_quota')}: ${formatBytes(userData.quota)}</span>`;
+                }
 
                 if (!enabled) metaHtml += `<span class="badge badge-danger" style="font-size:0.65rem">${_('stop')}</span>`;
 
@@ -10770,8 +10858,8 @@
                         </div>
                         <div class="client-actions">
                             <button class="btn btn-secondary btn-sm btn-icon" data-write-action="1" data-write-hide="1" onclick="startRenameConnection('${escapeJs(client.clientId)}', this)" title="${_('rename')}">${ICON_PENCIL}</button>
-                            <button class="btn btn-secondary btn-sm btn-icon" onclick="showConnectionConfig('${escapeJs(client.clientId)}', '${escapeJs(name)}', ${!!userData.clientPrivateKey || proto === 'xray' || proto === 'telemt'})" title="${_('config')}">📄</button>
-                            ${proto === 'telemt' ? `<button class="btn btn-secondary btn-sm btn-icon" data-write-action="1" onclick="editConnection('${escapeJs(client.clientId)}')" title="${_('edit')}">⚙️</button>` : ''}
+                            <button class="btn btn-secondary btn-sm btn-icon" onclick="showConnectionConfig('${escapeJs(client.clientId)}', '${escapeJs(name)}', ${!!userData.clientPrivateKey || proto === 'xray' || proto === 'naive' || proto === 'telemt'})" title="${_('config')}">📄</button>
+                            ${proto === 'telemt' || proto === 'naive' ? `<button class="btn btn-secondary btn-sm btn-icon" data-write-action="1" onclick="editConnection('${escapeJs(client.clientId)}')" title="${_('edit')}">⚙️</button>` : ''}
                             <button class="btn btn-secondary btn-sm btn-icon ${toggleClass}" data-write-action="1" onclick="toggleConnection('${escapeJs(client.clientId)}', ${!enabled}, this)" title="${toggleTitle}">💡</button>
                             <button class="btn btn-danger btn-sm btn-icon" data-write-action="1" data-write-hide="1" onclick="removeConnection('${escapeJs(client.clientId)}', ${enabled})" title="${_('delete')}">${ICON_TRASH}</button>
                         </div>
@@ -10872,6 +10960,9 @@
                 params.telemt_ad_tag = document.getElementById('telemtAdTag').value || null;
                 params.telemt_max_conns = parseInt(document.getElementById('telemtMaxConns').value) || null;
                 if (isEditingConn) params.client_id = editingClientId;
+            } else if (proto === 'naive') {
+                params.naive_quota = document.getElementById('naiveQuota').value || null;
+                if (isEditingConn) params.client_id = editingClientId;
             }
             const result = await apiCall(isEditingConn ? `/api/servers/${SERVER_ID}/connections/edit` : `/api/servers/${SERVER_ID}/connections/add`, 'POST', params);
             if (isEditingConn) {
@@ -10888,7 +10979,11 @@
                     currentConfigClientId = result.client_id || null;
                     currentConfigClientName = connName;
                     document.getElementById('configModalTitle').textContent = `${_('config')} — ${connName}`;
-                    const cfgTa = document.getElementById('configText'); cfgTa.value = result.config; cfgTa.readOnly = false;
+                    const canEditCfg = AWG_PROTOCOLS.includes(protoBase(proto)) || protoBase(proto) === 'wireguard';
+                    const cfgTa = document.getElementById('configText');
+                    cfgTa.value = result.config;
+                    cfgTa.readOnly = !canEditCfg;
+                    document.getElementById('saveConnConfigBtn').style.display = canEditCfg ? '' : 'none';
                     document.getElementById('vpnLinkText').textContent = currentVpnLink;
                     document.getElementById('panel-vpn').style.display = (proto === 'telemt' ? 'none' : '');
                     document.querySelectorAll('.config-tab')[1].style.display = (proto === 'telemt' ? 'none' : '');
@@ -10914,6 +11009,7 @@
         isEditingConn = isEdit;
         const proto = document.getElementById('connProtoSelect').value;
         const telemtOpts = document.getElementById('telemtConnOptions');
+        const naiveOpts = document.getElementById('naiveConnOptions');
 
         document.getElementById('addConnectionModalTitle').textContent = isEdit ? _('edit_connection') : _('add_connection');
         document.getElementById('addConnBtnText').textContent = isEdit ? _('save') : _('create');
@@ -10939,6 +11035,15 @@
             }
         } else {
             telemtOpts.style.display = 'none';
+        }
+        if (proto === 'naive') {
+            naiveOpts.style.display = 'block';
+            document.getElementById('naiveQuota').value = isEdit && clientData
+                ? (clientData.quota || '') : '';
+            if (isEdit && clientData) editingClientId = clientData.clientName;
+        } else {
+            naiveOpts.style.display = 'none';
+            document.getElementById('naiveQuota').value = '';
         }
         openModal('addConnectionModal');
     }
@@ -11659,13 +11764,13 @@
         switch (field) {
             case 'name': return true;
             case 'created': return proto !== 'telemt';
-            case 'handshake': return proto !== 'telemt' && proto !== 'xray';
+            case 'handshake': return !['telemt', 'xray', 'naive'].includes(proto);
             case 'rx':
             case 'tx': return proto !== 'telemt';
             case 'maxspeed':
             case 'ip': return isAwg || isWireGuard;
             case 'total': return true;
-            case 'quota':
+            case 'quota': return proto === 'telemt' || proto === 'naive';
             case 'expiry': return proto === 'telemt';
             default: return false;
         }

@@ -4,7 +4,7 @@
 # Protocols whose managers create individual client credentials. Marketplace
 # services (NGINX, DNS, AdGuard, 3proxy, HAProxy, Exit) are not user connections.
 USER_CONNECTION_PROTOCOL_ORDER = (
-    'awg', 'awg2', 'awg3', 'awg_legacy', 'xray', 'telemt', 'wireguard',
+    'awg', 'awg2', 'awg3', 'awg_legacy', 'xray', 'naive', 'telemt', 'wireguard',
 )
 USER_CONNECTION_PROTOCOLS = frozenset(USER_CONNECTION_PROTOCOL_ORDER)
 
@@ -23,7 +23,7 @@ def protocol_display_name(protocol, header_protection=False, protocol_version=No
     names = {
         'awg': 'AmneziaWG', 'awg2': 'AmneziaWG 2.0',
         'awg3': 'AmneziaWG 3.1', 'awg_legacy': 'AmneziaWG Legacy',
-        'xray': 'Xray', 'telemt': 'Telemt', 'dns': 'AmneziaDNS',
+        'xray': 'Xray', 'naive': 'NaiveProxy', 'telemt': 'Telemt', 'dns': 'AmneziaDNS',
         'wireguard': 'WireGuard', 'socks5': '3proxy', 'adguard': 'AdGuard Home',
         'nginx': 'NGINX', 'haproxy': 'HAProxy', 'exit': 'Exit Node',
     }

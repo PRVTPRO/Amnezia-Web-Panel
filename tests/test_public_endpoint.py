@@ -387,6 +387,32 @@ class PublicEndpointApiTests(unittest.TestCase):
         self.assertEqual(args[2], '203.0.113.9', 'the client must dial the published address')
         self.assertEqual(kwargs['public_port'], '443')
 
+    def test_naive_add_uses_override_without_replacing_tls_domain_default(self):
+        client = self.client()
+        with open(panel.DATA_FILE, encoding='utf-8') as f:
+            data = json.load(f)
+        data['servers'][0]['protocols']['naive'] = {
+            'installed': True, 'port': 443, 'base_protocol': 'naive',
+            'public_host': 'entry.example.net', 'public_port': '8443',
+        }
+        with open(panel.DATA_FILE, 'w', encoding='utf-8') as f:
+            json.dump(data, f)
+        manager = mock.Mock()
+        manager.add_client.return_value = {
+            'client_id': 'alice', 'config': 'naive+https://alice:secret@entry.example.net:8443'}
+        with mock.patch.object(panel, 'get_ssh', return_value=self.working_ssh()), \
+                mock.patch.object(panel, 'get_protocol_manager', return_value=manager):
+            res = client.post('/api/servers/0/connections/add',
+                              json={'protocol': 'naive', 'name': 'alice'})
+        self.assertEqual(res.status_code, 200, res.text)
+        args, kwargs = manager.add_client.call_args
+        self.assertEqual(args[2:4], ('entry.example.net', 443))
+        self.assertEqual(kwargs['public_host'], 'entry.example.net')
+        self.assertEqual(kwargs['public_port'], '8443')
+        self.assertEqual(
+            panel.protocol_link_kwargs(server_with({'naive': {'port': 443}}), 'naive'),
+            {'public_host': None})
+
     def test_server_page_carries_the_endpoints_and_the_modal(self):
         client = self.client()
         self.set_endpoint(client, protocol='awg2', public_host='203.0.113.9', public_port='443')

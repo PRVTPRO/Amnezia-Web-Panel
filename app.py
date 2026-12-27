@@ -1991,7 +1991,7 @@ async def wait_for_tunnel_url(provider: str, seconds: int = 20):
     return get_tunnel_status(provider)
 
 
-BASE_PROTOCOLS = ['awg', 'awg2', 'awg3', 'awg_legacy', 'xray', 'telemt', 'dns', 'wireguard', 'socks5', 'adguard', 'nginx', 'haproxy', 'exit']
+BASE_PROTOCOLS = ['awg', 'awg2', 'awg3', 'awg_legacy', 'xray', 'naive', 'telemt', 'dns', 'wireguard', 'socks5', 'adguard', 'nginx', 'haproxy', 'exit']
 MULTI_INSTANCE_PROTOCOLS = {'awg', 'awg2', 'awg3', 'awg_legacy', 'xray', 'telemt', 'socks5'}
 
 
@@ -2069,6 +2069,7 @@ def protocol_container_name(protocol: str) -> Optional[str]:
         'awg3': 'amnezia-awg3',
         'awg_legacy': 'amnezia-awg-legacy',
         'xray': 'amnezia-xray',
+        'naive': 'amnezia-naive',
         'telemt': 'telemt',
         'dns': 'amnezia-dns',
         'wireguard': 'amnezia-wireguard',
@@ -2093,6 +2094,9 @@ def get_protocol_manager(ssh, protocol: str):
     if base == 'xray':
         from managers.xray_manager import XrayManager
         return XrayManager(ssh, protocol)
+    elif base == 'naive':
+        from managers.naive_manager import NaiveManager
+        return NaiveManager(ssh, protocol)
     elif base == 'telemt':
         from managers.telemt_manager import TelemtManager
         return TelemtManager(ssh, protocol)
@@ -2892,7 +2896,7 @@ def parse_wg_config(config_text):
 
 # amnezia-awg only knows one link shape from this panel, and only that shape
 # can carry a name in its fragment.
-NAMED_LINK_SCHEMES = ('vless://',)
+NAMED_LINK_SCHEMES = ('vless://', 'naive+https://')
 
 # serialization::inbounds::GenerateInboundEntry(): the local SOCKS listener the
 # client patches with a free port and credentials when it connects.
@@ -3055,6 +3059,17 @@ def xray_fp_kwargs(server, protocol):
     return {'fingerprint': xray_stored_fingerprint(server, protocol)}
 
 
+def protocol_link_kwargs(server, protocol):
+    """Protocol-specific options needed to reproduce its public client link."""
+    extra = xray_fp_kwargs(server, protocol)
+    if protocol_base(protocol) == 'naive':
+        record = (server.get('protocols') or {}).get(protocol) or {}
+        # Without an explicit override NaiveManager uses its TLS domain, not the
+        # SSH host returned by protocol_public_endpoint().
+        extra['public_host'] = record.get('public_host') or None
+    return extra
+
+
 def build_amnezia_config(config_text, description):
     """Wrap a WireGuard/AmneziaWG config into Amnezia's own server config format.
 
@@ -3064,8 +3079,10 @@ def build_amnezia_config(config_text, description):
     instead, which keeps whatever description it is given. Field for field it is
     what the client itself builds from the same config.
     """
-    if str(config_text or '').strip().startswith(NAMED_LINK_SCHEMES):
+    if str(config_text or '').strip().startswith('vless://'):
         return build_amnezia_xray_config(config_text, description)
+    if str(config_text or '').strip().startswith('naive+https://'):
+        return None
     values = parse_wg_config(config_text)
     host, _, port = values.get('Endpoint', '').rpartition(':')
     host = host.strip('[]')
@@ -3835,7 +3852,10 @@ async def perform_mass_operations(delete_uids: List[str] = None, toggle_uids: Li
                         c_req['name'], pub_host, port, public_port=pub_port,
                         warp_ctx=srv_warp_ctx(srv, c_req['protocol']))
                 else:
-                    res = await asyncio.to_thread(_manager_call, manager, 'add_client', c_req['protocol'], c_req['name'], pub_host, port, public_port=pub_port)
+                    res = await asyncio.to_thread(
+                        _manager_call, manager, 'add_client', c_req['protocol'],
+                        c_req['name'], pub_host, port, public_port=pub_port,
+                        **protocol_link_kwargs(srv, c_req['protocol']))
                 
                 if res.get('client_id'):
                     new_conn = {
@@ -4331,6 +4351,9 @@ class InstallProtocolRequest(BaseModel):
     # NGINX
     nginx_domain: Optional[str] = None
     nginx_email: Optional[str] = None
+    # NaiveProxy
+    naive_domain: Optional[str] = None
+    naive_email: Optional[str] = None
     # Xray
     xray_transport: Optional[str] = None  # 'tcp' (legacy) or 'xhttp'
     xray_domain: Optional[str] = None     # optional SNI/domain; empty keeps the default
@@ -4592,6 +4615,7 @@ class AddConnectionRequest(BaseModel):
     name: str = 'Connection'
     user_id: Optional[str] = None
     telemt_quota: Optional[str] = None
+    naive_quota: Optional[str] = None
     telemt_max_ips: Optional[int] = None
     telemt_expiry: Optional[str] = None
     telemt_secret: Optional[str] = None
@@ -4603,6 +4627,7 @@ class EditConnectionRequest(BaseModel):
     protocol: str = 'telemt'
     client_id: str = ''
     telemt_quota: Optional[str] = None
+    naive_quota: Optional[str] = None
     telemt_max_ips: Optional[int] = None
     telemt_expiry: Optional[str] = None
     telemt_secret: Optional[str] = None
@@ -4674,6 +4699,7 @@ class AddUserRequest(BaseModel):
     connection_name: Optional[str] = None
     expiration_date: Optional[str] = None
     telemt_quota: Optional[str] = None
+    naive_quota: Optional[str] = None
     telemt_max_ips: Optional[int] = None
     telemt_expiry: Optional[str] = None
     telemt_secret: Optional[str] = None
@@ -4852,6 +4878,7 @@ class AddUserConnectionRequest(BaseModel):
     client_id: Optional[str] = None
     operation_id: Optional[str] = None
     telemt_quota: Optional[str] = None
+    naive_quota: Optional[str] = None
     telemt_max_ips: Optional[int] = None
     telemt_expiry: Optional[str] = None
     telemt_secret: Optional[str] = None
@@ -5309,7 +5336,7 @@ def _scrape_server_traffic(server, sid, my_conns):
         # Query each physical scope once, retaining each link's full protocol.
         scopes = {}
         for proto, record in server.get('protocols', {}).items():
-            if (str(proto).split('__', 1)[0] in ('awg', 'awg2', 'awg3', 'awg_legacy', 'xray', 'telemt', 'wireguard')
+            if (str(proto).split('__', 1)[0] in ('awg', 'awg2', 'awg3', 'awg_legacy', 'xray', 'naive', 'telemt', 'wireguard')
                     and isinstance(record, dict) and record.get('installed', True)):
                 scopes.setdefault(_protocol_scope(proto), proto)
         owners = Counter((_protocol_scope(c['protocol']), c['client_id']) for c in my_conns)
@@ -5400,7 +5427,7 @@ _CHEBURCHECK_PROGRESS = {'running': False, 'done': 0, 'total': 0, 'current': ''}
 
 # Client-facing protocols whose public endpoints are worth checking. Infrastructure
 # protocols (nginx/adguard/dns/exit, ...) never enter the automatic resolution.
-CHEBURCHECK_CLIENT_PROTOCOLS = ('awg', 'awg2', 'awg3', 'awg_legacy', 'xray',
+CHEBURCHECK_CLIENT_PROTOCOLS = ('awg', 'awg2', 'awg3', 'awg_legacy', 'xray', 'naive',
                                 'wireguard', 'telemt', 'socks5')
 
 
@@ -9903,7 +9930,7 @@ def api_check_server(request: Request, server_id: int):
                             'web_port': result.get('web_port'),
                             'expose_web': result.get('web_exposed'),
                         })
-                    if protocol_base(proto) == 'nginx':
+                    if protocol_base(proto) in ('nginx', 'naive'):
                         server['protocols'][proto].update({
                             'domain': result.get('domain'),
                             'email': result.get('email'),
@@ -9995,7 +10022,7 @@ def get_used_ports(ssh):
 INSTALL_PORT_TRANSPORT = {
     'awg': 'udp', 'awg2': 'udp', 'awg3': 'udp', 'awg_legacy': 'udp',
     'wireguard': 'udp', 'exit': 'udp',
-    'xray': 'tcp', 'telemt': 'tcp', 'socks5': 'tcp', 'nginx': 'tcp',
+    'xray': 'tcp', 'naive': 'tcp', 'telemt': 'tcp', 'socks5': 'tcp', 'nginx': 'tcp',
     'haproxy': 'tcp',
 }
 
@@ -11123,6 +11150,8 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
             ports_to_check.append((str(req.port), transport))
         if install_base == 'socks5' and socks_http_enabled and socks_http_port:
             ports_to_check.append((str(socks_http_port), 'tcp'))
+        if install_base == 'naive':
+            ports_to_check.append(('80', 'tcp'))
         if install_base == 'socks5':
             # Переустановка поверх своего же порта: его держит наш контейнер,
             # и get_used_ports покажет docker-proxy. Это не конфликт.
@@ -11130,6 +11159,11 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
                 str(previous_record.get('port') or ''),
                 str(previous_record.get('http_port') or ''),
             }
+            ports_to_check = [(port, transport_name)
+                              for port, transport_name in ports_to_check
+                              if port not in own_ports]
+        if install_base == 'naive' and reinstall:
+            own_ports = {str(previous_record.get('port') or ''), '80'}
             ports_to_check = [(port, transport_name)
                               for port, transport_name in ports_to_check
                               if port not in own_ports]
@@ -11268,6 +11302,14 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
                 expose_dot=bool(req.adguard_expose_dot),
                 expose_doh=bool(req.adguard_expose_doh),
             )
+        elif install_base == 'naive':
+            install_args = ()
+            install_kwargs = dict(
+                protocol_type='naive',
+                port=req.port,
+                domain=req.naive_domain,
+                email=req.naive_email,
+            )
         elif install_base == 'nginx':
             install_args = ()
             install_kwargs = dict(
@@ -11356,7 +11398,7 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
             # контейнера: без counter_seq удалённые номера выдались бы снова.
             if previous_record.get('counter_seq') is not None:
                 proto_record['counter_seq'] = previous_record['counter_seq']
-        if install_base == 'nginx':
+        if install_base in ('nginx', 'naive'):
             proto_record['domain'] = result.get('domain')
             proto_record['email'] = result.get('email')
             proto_record['site_url'] = result.get('site_url')
@@ -13974,6 +14016,7 @@ CONTAINER_NAMES = {
     'awg3': 'amnezia-awg3',
     'awg_legacy': 'amnezia-awg-legacy',
     'xray': 'amnezia-xray',
+    'naive': 'amnezia-naive',
     'telemt': 'telemt',
     'dns': 'amnezia-dns',
     'wireguard': 'amnezia-wireguard',
@@ -14735,10 +14778,19 @@ def api_container_toggle(request: Request, server_id: int, req: ContainerToggleR
                 ssh.disconnect()
                 return JSONResponse({'error': 'exit_in_use', 'entries': entries}, status_code=409)
         if is_running:
-            ssh.run_sudo_command(f"docker stop {container}")
+            if protocol_base(req.protocol) == 'naive':
+                manager = get_protocol_manager(ssh, req.protocol)
+                manager.stop_containers()
+            else:
+                ssh.run_sudo_command(f"docker stop {container}")
             action = 'stopped'
         else:
-            _out, err, code = ssh.run_sudo_command(f"docker start {container}")
+            if protocol_base(req.protocol) == 'naive':
+                manager = get_protocol_manager(ssh, req.protocol)
+                manager.start_containers()
+                _out, err, code = '', '', 0
+            else:
+                _out, err, code = ssh.run_sudo_command(f"docker start {container}")
             if code != 0:
                 ssh.disconnect()
                 return JSONResponse(
@@ -14812,6 +14864,10 @@ def api_server_config(request: Request, server_id: int, req: ProtocolRequest, se
             data_json = mgr._get_server_json()
             import json as _json
             config = _json.dumps(data_json, indent=2, ensure_ascii=False) if data_json else ''
+        elif protocol_base(req.protocol) == 'naive':
+            from managers.naive_manager import NaiveManager
+            mgr = NaiveManager(ssh, req.protocol)
+            config = mgr._get_server_config(req.protocol)
         elif protocol_base(req.protocol) == 'telemt':
             from managers.telemt_manager import TelemtManager
             mgr = TelemtManager(ssh, req.protocol)
@@ -15109,7 +15165,7 @@ async def api_set_protocol_config_name(request: Request, server_id: int, req: Co
 # TCP for the rest. DNS resolvers and the exit node have nothing to publish.
 PUBLIC_FORWARD_L4 = {
     'udp': ('awg', 'awg2', 'awg3', 'awg_legacy', 'wireguard'),
-    'tcp': ('xray', 'telemt', 'socks5', 'nginx', 'haproxy'),
+    'tcp': ('xray', 'naive', 'telemt', 'socks5', 'nginx', 'haproxy'),
 }
 
 # Seconds before the startup re-apply touches SSH, so the panel is serving
@@ -15542,7 +15598,7 @@ def api_server_config_save(request: Request, server_id: int, req: ServerConfigSa
         def parsed(content):
             # Compare parsed values, never an edited text with peers/commands
             # stripped out. A no-op needs no write, reload or counter reset.
-            if base == 'xray':
+            if base in ('xray', 'naive'):
                 def unique(pairs):
                     value = {}
                     for key, item in pairs:
@@ -15638,14 +15694,14 @@ def api_server_config_save(request: Request, server_id: int, req: ServerConfigSa
                 unchanged = False
             if unchanged:
                 return {'status': 'success', 'unchanged': True}
-            if base != 'xray':
+            if base not in ('xray', 'naive'):
                 # Other protocols have no counter-preserving apply; keep
                 # their accounted configs read-only.
                 return JSONResponse({'error': 'Applying this configuration may restart the protocol and reset peer counters. A counter-preserving apply procedure is required.',
                                      'code': 'traffic_finalization_required'}, status_code=409)
-            # Counter-preserving apply for xray: commit the owned peers'
-            # current counters against their baselines, apply the config,
-            # then move the baselines to the restarted core's zero counters.
+            # Counter-preserving apply for Xray and NaiveProxy: commit the
+            # owned peers' current counters against their baselines, apply the
+            # config, then move baselines to the restarted core's zero counters.
             owned_rows = ownership_rows(current, server_id=server_id,
                                         protocol=req.protocol)
             now = time.time()
@@ -15687,6 +15743,10 @@ def api_server_config_save(request: Request, server_id: int, req: ServerConfigSa
                             and (conn.get('user_id'), conn.get('client_id')) in owned_ids):
                         conn['last_bytes'] = 0
                 save_data(data)
+        elif protocol_base(req.protocol) == 'naive':
+            from managers.naive_manager import NaiveManager
+            mgr = NaiveManager(ssh, req.protocol)
+            mgr.save_server_config(req.protocol, req.config)
         elif protocol_base(req.protocol) == 'telemt':
             from managers.telemt_manager import TelemtManager
             mgr = TelemtManager(ssh, req.protocol)
@@ -15752,13 +15812,12 @@ def api_nginx_site_get(request: Request, server_id: int, req: ProtocolRequest):
         data = load_data()
         if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
-        if protocol_base(req.protocol) != 'nginx':
+        if protocol_base(req.protocol) not in ('nginx', 'naive'):
             return JSONResponse({'error': 'Invalid protocol type'}, status_code=400)
         server = data['servers'][server_id]
         ssh = get_ssh(server)
         ssh.connect()
-        from managers.nginx_manager import NginxManager
-        mgr = NginxManager(ssh, req.protocol)
+        mgr = get_protocol_manager(ssh, req.protocol)
         html = mgr.get_site_index(req.protocol)
         ssh.disconnect()
         return {'status': 'success', 'html': html}
@@ -15776,13 +15835,12 @@ def api_nginx_site_save(request: Request, server_id: int, req: NginxSiteSaveRequ
         data = load_data()
         if not 0 <= server_id < len(data['servers']):
             return JSONResponse({'error': 'Server not found'}, status_code=404)
-        if protocol_base(req.protocol) != 'nginx':
+        if protocol_base(req.protocol) not in ('nginx', 'naive'):
             return JSONResponse({'error': 'Invalid protocol type'}, status_code=400)
         server = data['servers'][server_id]
         ssh = get_ssh(server)
         ssh.connect()
-        from managers.nginx_manager import NginxManager
-        mgr = NginxManager(ssh, req.protocol)
+        mgr = get_protocol_manager(ssh, req.protocol)
         mgr.save_site_index(req.protocol, req.html)
         ssh.disconnect()
         return {'status': 'success'}
@@ -15884,7 +15942,12 @@ def api_add_connection(request: Request, server_id: int, req: AddConnectionReque
         ssh.connect()
         manager = get_protocol_manager(ssh, req.protocol)
         
-        if protocol_base(req.protocol) == 'telemt':
+        if protocol_base(req.protocol) == 'naive':
+            result = manager.add_client(
+                req.protocol, req.name, pub_host, port,
+                public_port=pub_port, naive_quota=req.naive_quota,
+                **protocol_link_kwargs(server, req.protocol))
+        elif protocol_base(req.protocol) == 'telemt':
             result = manager.add_client(
                 req.protocol, req.name, pub_host, pub_port or port,
                 telemt_quota=req.telemt_quota,
@@ -15981,7 +16044,9 @@ def api_edit_connection(request: Request, server_id: int, req: EditConnectionReq
         manager = get_protocol_manager(ssh, req.protocol)
         
         edit_params = {}
-        if protocol_base(req.protocol) == 'telemt':
+        if protocol_base(req.protocol) == 'naive':
+            edit_params['naive_quota'] = req.naive_quota
+        elif protocol_base(req.protocol) == 'telemt':
             edit_params['telemt_quota'] = req.telemt_quota
             edit_params['telemt_max_ips'] = req.telemt_max_ips
             edit_params['telemt_expiry'] = req.telemt_expiry
@@ -16570,7 +16635,7 @@ def api_get_connection_config(request: Request, server_id: int, req: ConnectionA
                 pub_host,
                 port,
                 public_port=pub_port,
-                **xray_fp_kwargs(server, req.protocol)
+                **protocol_link_kwargs(server, req.protocol)
             )
             if not client_name:
                 client_name = _resolve_client_name(
@@ -16766,7 +16831,12 @@ def api_add_user(request: Request, req: AddUserRequest):
                 ssh = get_ssh(server)
                 ssh.connect()
                 manager = get_protocol_manager(ssh, req.protocol)
-                if protocol_base(req.protocol) == 'telemt':
+                if protocol_base(req.protocol) == 'naive':
+                    conn_result = manager.add_client(
+                        req.protocol, conn_name, pub_host, port,
+                        public_port=pub_port, naive_quota=req.naive_quota,
+                        **protocol_link_kwargs(server, req.protocol))
+                elif protocol_base(req.protocol) == 'telemt':
                     conn_result = manager.add_client(
                         req.protocol, conn_name, pub_host, pub_port or port,
                         telemt_quota=req.telemt_quota,
@@ -17006,11 +17076,16 @@ async def api_add_user_connection(request: Request, user_id: str, req: AddUserCo
             # Use existing client
             target_client_id = req.client_id
             # Retrieve config for existing client
-            config = await asyncio.to_thread(_manager_call, manager, 'get_client_config', req.protocol, req.client_id, pub_host, port, public_port=pub_port, **xray_fp_kwargs(server, req.protocol))
+            config = await asyncio.to_thread(_manager_call, manager, 'get_client_config', req.protocol, req.client_id, pub_host, port, public_port=pub_port, **protocol_link_kwargs(server, req.protocol))
             result = {'client_id': target_client_id, 'config': config}
         else:
             # Create new client
-            if protocol_base(req.protocol) == 'telemt':
+            if protocol_base(req.protocol) == 'naive':
+                result = await asyncio.to_thread(
+                    manager.add_client, req.protocol, req.name, pub_host, port,
+                    public_port=pub_port, naive_quota=req.naive_quota,
+                    **protocol_link_kwargs(server, req.protocol))
+            elif protocol_base(req.protocol) == 'telemt':
                 result = await asyncio.to_thread(
                     manager.add_client, req.protocol, req.name, pub_host, pub_port or port,
                     telemt_quota=req.telemt_quota,
@@ -17562,7 +17637,7 @@ def api_share_config(token: str, connection_id: str, request: Request):
         ssh.connect()
         # Use appropriate manager for the protocol
         manager = get_protocol_manager(ssh, conn['protocol'])
-        config = _manager_call(manager, 'get_client_config', conn['protocol'], conn['client_id'], pub_host, port, public_port=pub_port, **xray_fp_kwargs(server, conn['protocol']))
+        config = _manager_call(manager, 'get_client_config', conn['protocol'], conn['client_id'], pub_host, port, public_port=pub_port, **protocol_link_kwargs(server, conn['protocol']))
         return {'config': config, **config_payloads(
             config, server, conn['protocol'], client_name=conn.get('name', ''))}
     except Exception:
@@ -17601,7 +17676,7 @@ def api_my_connection_config(request: Request, connection_id: str):
         ssh.connect()
         # Use appropriate manager for the protocol (fixes Telemt/Xray not working for users)
         manager = get_protocol_manager(ssh, conn['protocol'])
-        config = _manager_call(manager, 'get_client_config', conn['protocol'], conn['client_id'], pub_host, port, public_port=pub_port, **xray_fp_kwargs(server, conn['protocol']))
+        config = _manager_call(manager, 'get_client_config', conn['protocol'], conn['client_id'], pub_host, port, public_port=pub_port, **protocol_link_kwargs(server, conn['protocol']))
         ssh.disconnect()
         return {'config': config, **config_payloads(
             config, server, conn['protocol'], client_name=conn.get('name', ''))}
@@ -17783,8 +17858,8 @@ def settings_page(request: Request):
     )
 
 
-# ===== Subscriptions (Xray): the panel builds each user's link list and
-# pushes ready base64 files into the html root of an NGINX mask server,
+# ===== Subscriptions (Xray / NaiveProxy): the panel builds each user's link
+# list and pushes ready base64 files into the html root of an NGINX mask server,
 # where clients fetch them over the entry domain. The panel itself stays
 # unreachable from the internet — it only initiates outbound SSH. =====
 
@@ -17881,7 +17956,11 @@ def _subscription_config_block(sub_path, profile_title, entries=()):
         lines.append('        add_header profile-title "'
                      + _nginx_quote(profile_title) + '" always;')
         lines.append('        add_header profile-update-interval "6" always;')
-        lines.append('        try_files $uri =404;')
+        lines.append('        set $panel_subscription_suffix "";')
+        lines.append('        if ($http_user_agent ~* Shadowrocket) {')
+        lines.append('            set $panel_subscription_suffix ".shadowrocket";')
+        lines.append('        }')
+        lines.append('        try_files $uri$panel_subscription_suffix =404;')
         lines.append('    ' + chr(125))
     lines.append(f'    location /{sub_path}/ ' + chr(123))
     lines.append('        add_header profile-title "'
@@ -17978,11 +18057,11 @@ def amneziawg_share_link(config_text, name):
 
 
 def _subscription_carries(data, protocol):
-    """Whether subscriptions carry connections of this protocol: xray always,
-    AmneziaWG when the admin opted in (not every client understands those
-    links)."""
+    """Whether subscriptions carry connections of this protocol: Xray and
+    NaiveProxy always, AmneziaWG when the admin opted in (not every client
+    understands those links)."""
     base = protocol_base(protocol or '')
-    if base == 'xray':
+    if base in ('xray', 'naive'):
         return True
     return base in AWG_PROTOCOLS and subscription_settings(data)['include_awg']
 
@@ -18009,13 +18088,13 @@ def _subscription_connection_link(ssh, server, conn, instance_names):
     protocol = conn['protocol']
     base = protocol_base(protocol)
     proto_info = server.get('protocols', {}).get(protocol, {})
-    port = proto_info.get('port', 443 if base == 'xray' else 55424)
+    port = proto_info.get('port', 443 if base in ('xray', 'naive') else 55424)
     pub_host, pub_port = protocol_public_endpoint(server, protocol)
     # An AmneziaWG config follows the instance's WARP link the way it did
     # when the connection was created: the budget MTU, no IPv6 resolver
     # through warp0.
     extra = ({'warp_ctx': srv_warp_ctx(server, protocol)}
-             if base in AWG_PROTOCOLS else xray_fp_kwargs(server, protocol))
+             if base in AWG_PROTOCOLS else protocol_link_kwargs(server, protocol))
     config = _manager_call(
         get_protocol_manager(ssh, protocol), 'get_client_config',
         protocol, conn.get('client_id'), pub_host, port,
@@ -18074,20 +18153,35 @@ def push_user_subscription(data, user, sub_settings, nginx_server):
         raise RuntimeError('no links collected: '
                            + ('; '.join(errors) or 'no connections to carry'))
     payload = base64.b64encode('\n'.join(links).encode()).decode()
+    # Shadowrocket imports NaiveProxy as an HTTPS proxy, while other clients
+    # use the explicit naive+https scheme. Keep one public token and let the
+    # NGINX mask select this alternate representation by User-Agent.
+    shadowrocket_links = [
+        re.sub(r'^naive\+https://', 'https://', link) for link in links
+    ]
+    shadowrocket_payload = base64.b64encode(
+        '\n'.join(shadowrocket_links).encode()).decode()
     sub_dir = f"{NginxManager.HTML_DIR}/{sub_settings['path']}"
     remote_path = f"{sub_dir}/{token}"
+    files = ((remote_path, payload),
+             (remote_path + '.shadowrocket', shadowrocket_payload))
     ssh = get_ssh(nginx_server)
     ssh.connect()
     try:
-        # Skip the write when the served file is already current: the
+        # Skip each write when the served file is already current: the
         # periodic auto-push runs this for every user around the clock.
-        out, _, _ = ssh.run_sudo_command(f"cat {shlex.quote(remote_path)} 2>/dev/null")
-        if (out or '').strip() == payload:
+        stale = []
+        for path, content in files:
+            out, _, _ = ssh.run_sudo_command(f"cat {shlex.quote(path)} 2>/dev/null")
+            if (out or '').strip() != content:
+                stale.append((path, content))
+        if not stale:
             return token, len(links), errors, True
         ssh.run_sudo_command(f"mkdir -p {shlex.quote(sub_dir)}")
-        # Served by the nginx worker (non-root in the container): must stay
-        # readable by that service; this is the deliberately "mask" file.
-        ssh.upload_file_sudo(payload, remote_path, mode=0o644)
+        for path, content in stale:
+            # Served by the nginx worker (non-root in the container): must stay
+            # readable by that service; this is the deliberately "mask" file.
+            ssh.upload_file_sudo(content, path, mode=0o644)
     finally:
         ssh.disconnect()
     return token, len(links), errors, False
@@ -18202,13 +18296,31 @@ def _subscription_prune_stale_files(data, nginx_server, sub_settings,
             f"ls -1 {shlex.quote(sub_dir)} 2>/dev/null")
         if code != 0 or not (out or '').strip():
             return
-        stale = [name.strip() for name in out.strip().split('\n')
-                 if name.strip() and name.strip() not in valid_tokens
-                 and re.fullmatch(r'[0-9a-f]{32}', name.strip())]
+        stale = []
+        for name in out.strip().split('\n'):
+            name = name.strip()
+            match = re.fullmatch(r'([0-9a-f]{32})(?:\.shadowrocket)?', name)
+            if match and match.group(1) not in valid_tokens:
+                stale.append(name)
         for name in stale:
             ssh.run_sudo_command(f"rm -f {shlex.quote(f'{sub_dir}/{name}')}")
         if stale:
             logger.info("removed %d stale subscription files", len(stale))
+    finally:
+        ssh.disconnect()
+
+
+def _remove_subscription_files(nginx_server, sub_settings, token):
+    """Remove both representations of one previously issued token."""
+    if not re.fullmatch(r'[0-9a-f]{32}', str(token or '')):
+        return
+    from managers.nginx_manager import NginxManager
+    sub_dir = f"{NginxManager.HTML_DIR}/{sub_settings['path']}"
+    paths = (f"{sub_dir}/{token}", f"{sub_dir}/{token}.shadowrocket")
+    ssh = get_ssh(nginx_server)
+    ssh.connect()
+    try:
+        ssh.run_sudo_command('rm -f ' + ' '.join(shlex.quote(path) for path in paths))
     finally:
         ssh.disconnect()
 
@@ -18342,6 +18454,7 @@ def api_subscription_reset(request: Request, user_id: str):
         user = next((u for u in data.get('users', []) if u.get('id') == user_id), None)
         if not user:
             return JSONResponse({'error': 'User not found'}, status_code=404)
+        _remove_subscription_files(nginx_server, sub_settings, user.get('sub_token'))
         user['sub_token'] = secrets.token_hex(16)  # force a fresh token
         token, count, errors, _ = push_user_subscription(data, user, sub_settings,
                                                          nginx_server)

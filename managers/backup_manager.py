@@ -141,6 +141,11 @@ class BackupManager:
             http_config_dir = inst_path('/opt/amnezia/httpproxy')
             paths['host'] = [config_dir, http_config_dir]
             paths['container'] = []
+        elif base == 'naive':
+            # Host files are authoritative for both sing-box and Caddy. The
+            # second container only shares the core network namespace.
+            paths['host'] = ['/opt/amnezia/naive']
+            paths['container'] = []
         elif base == 'nginx':
             paths['host'] = ['/opt/amnezia/nginx']
             paths['container'] = ['/etc/nginx/conf.d', '/usr/share/nginx/html']
@@ -609,6 +614,12 @@ fi
                 http_q = shlex.quote(http_name)
                 extra_restart_cmds = f"""if docker inspect {http_q} >/dev/null 2>&1; then
   docker restart {http_q} >/dev/null 2>&1 || true
+fi
+"""
+        elif self.proto_base(protocol) == 'naive':
+            # The core restart alone does not reload a restored Caddyfile.
+            extra_restart_cmds = """if docker inspect amnezia-naive-caddy >/dev/null 2>&1; then
+  docker restart amnezia-naive-caddy >/dev/null 2>&1 || true
 fi
 """
 

@@ -205,6 +205,15 @@
                 </div>
             </div>
 
+            <div id="newUserNaiveOptions" style="display:none; padding: var(--space-md); background: rgba(0,0,0,0.03); border-radius: var(--radius-md); margin-bottom: var(--space-md);">
+                <div class="form-group">
+                    <label class="form-label">{{ _('naive_quota_label') }}</label>
+                    <input class="form-input" type="number" id="newUserNaiveQuota"
+                        placeholder="{{ _('optional') }} (e.g. 1073741824)" min="0">
+                    <div class="form-hint">{{ _('naive_quota_hint') }}</div>
+                </div>
+            </div>
+
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" onclick="closeModal('addUserModal')">{{ _('cancel')
                     }}</button>
@@ -364,6 +373,15 @@
             <div class="form-group">
                 <label class="form-label">{{ _('telemt_expiry_label') }}</label>
                 <input class="form-input" type="text" id="ucTelemtExpiry" placeholder="e.g. 2026-12-31T23:59:59Z">
+            </div>
+        </div>
+
+        <div id="ucNaiveOptions" style="display:none; padding: var(--space-md); background: rgba(0,0,0,0.03); border-radius: var(--radius-md); margin-bottom: var(--space-md);">
+            <div class="form-group">
+                <label class="form-label">{{ _('naive_quota_label') }}</label>
+                <input class="form-input" type="number" id="ucNaiveQuota"
+                    placeholder="{{ _('optional') }} (e.g. 1073741824)" min="0">
+                <div class="form-hint">{{ _('naive_quota_hint') }}</div>
             </div>
         </div>
 
@@ -912,21 +930,26 @@
         const show = e.target.value !== '';
         updateProtocols(e.target.value, 'newUserProtocol', 'newUserProtoGroup');
         document.getElementById('newUserConnNameGroup').style.display = show ? '' : 'none';
-        updateTelemtOptions('newUserProtocol', 'newUserTelemtOptions');
+        updateTelemtOptions('newUserProtocol', 'newUserTelemtOptions', 'newUserNaiveOptions');
     });
 
     document.getElementById('newUserProtocol').addEventListener('change', (e) => {
-        updateTelemtOptions('newUserProtocol', 'newUserTelemtOptions');
+        updateTelemtOptions('newUserProtocol', 'newUserTelemtOptions', 'newUserNaiveOptions');
     });
 
-    function updateTelemtOptions(protoSelectId, optionsId) {
+    function updateTelemtOptions(protoSelectId, optionsId, naiveOptionsId) {
         const proto = document.getElementById(protoSelectId).value;
+        const existing = protoSelectId === 'ucProtocol'
+            && document.getElementById('ucMode').value === 'existing';
         const options = document.getElementById(optionsId);
-        if (options) options.style.display = (proto === 'telemt') ? 'block' : 'none';
+        const naiveOptions = document.getElementById(naiveOptionsId);
+        if (options) options.style.display = (proto === 'telemt' && !existing) ? 'block' : 'none';
+        if (naiveOptions) naiveOptions.style.display = (proto === 'naive' && !existing) ? 'block' : 'none';
     }
 
     document.getElementById('ucServer').addEventListener('change', (e) => {
         updateProtocols(e.target.value, 'ucProtocol');
+        updateTelemtOptions('ucProtocol', 'ucTelemtOptions', 'ucNaiveOptions');
         if (document.getElementById('ucMode').value === 'existing') {
             fetchExistingClients();
         }
@@ -936,7 +959,7 @@
         if (document.getElementById('ucMode').value === 'existing') {
             fetchExistingClients();
         }
-        updateTelemtOptions('ucProtocol', 'ucTelemtOptions');
+        updateTelemtOptions('ucProtocol', 'ucTelemtOptions', 'ucNaiveOptions');
     });
 
     function toggleNewUserPasswordReq() {
@@ -989,6 +1012,8 @@
                     body.telemt_secret = document.getElementById('newUserTelemtSecret').value || null;
                     body.telemt_ad_tag = document.getElementById('newUserTelemtAdTag').value || null;
                     body.telemt_max_conns = parseInt(document.getElementById('newUserTelemtMaxConns').value) || null;
+                } else if (body.protocol === 'naive') {
+                    body.naive_quota = document.getElementById('newUserNaiveQuota').value || null;
                 }
             }
             const result = await apiCall('/api/users/add', 'POST', body);
@@ -1090,6 +1115,7 @@
             existingGroup.style.display = 'none';
             ucAddBtnText.textContent = _('add');
         }
+        updateTelemtOptions('ucProtocol', 'ucTelemtOptions', 'ucNaiveOptions');
     }
 
     async function fetchExistingClients() {
@@ -1172,6 +1198,8 @@
                 body.telemt_secret = document.getElementById('ucTelemtSecret').value || null;
                 body.telemt_ad_tag = document.getElementById('ucTelemtAdTag').value || null;
                 body.telemt_max_conns = parseInt(document.getElementById('ucTelemtMaxConns').value) || null;
+            } else if (body.protocol === 'naive') {
+                body.naive_quota = document.getElementById('ucNaiveQuota').value || null;
             }
 
             // Keep the same operation across a timeout/reload. It is not a

@@ -1526,6 +1526,7 @@ def _get_ssh_and_manager(server: dict, proto: str):
     from managers.ssh_manager import SSHManager
     from managers.awg_manager import AWGManager
     from managers.xray_manager import XrayManager
+    from managers.naive_manager import NaiveManager
     from managers.telemt_manager import TelemtManager
     from managers.wireguard_manager import WireGuardManager
     from managers.dns_manager import DNSManager
@@ -1548,6 +1549,8 @@ def _get_ssh_and_manager(server: dict, proto: str):
     base = protocol_base(proto)
     if base == "xray":
         manager = XrayManager(ssh, proto)
+    elif base == "naive":
+        manager = NaiveManager(ssh, proto)
     elif base == "telemt":
         manager = TelemtManager(ssh, proto)
     elif base == "wireguard":
@@ -1771,6 +1774,8 @@ async def _send_config_by_client(api: TelegramAPI, chat_id: int, server: dict, p
                 return _manager_call(
                     manager, "get_client_config", proto, client_id,
                     public_host, port, public_port=public_port,
+                    **({'public_host': proto_info.get('public_host') or None}
+                       if protocol_base(proto) == 'naive' else {}),
                 )
             finally:
                 ssh.disconnect()
@@ -1788,7 +1793,7 @@ async def _send_config_by_client(api: TelegramAPI, chat_id: int, server: dict, p
         await api.send_message(chat_id, f"✅ <b>{_e(conn_name)}</b>\n🌐 {_tt(lang, 'servers_title')}: <b>{_e(server_name)}</b>\n🔌 {_tt(lang, 'protocol_label')}: <b>{_e(proto.upper())}</b>")
 
         payloads = _custom_config_payloads(api, config, server, proto, conn_name)
-        is_link_proto = protocol_base(proto) in ("xray", "telemt")
+        is_link_proto = protocol_base(proto) in ("xray", "naive", "telemt")
         if is_link_proto:
             link_text = payloads.get('config') or config
             await api.send_message(chat_id, f"🔗 <b>{_tt(lang, 'connection_link_label')}</b> ({_tt(lang, 'tap_to_copy')}):\n<code>{_e(link_text)}</code>")
@@ -1988,7 +1993,14 @@ async def _admin_toggle_protocol(api: TelegramAPI, chat_id: int, message_id: int
             if not container:
                 raise RuntimeError("Container name is unknown")
             action = "start" if start else "stop"
-            out, err, code = ssh.run_sudo_command(f"docker {action} {container}")
+            if protocol_base(proto) == "naive":
+                if start:
+                    manager.start_containers()
+                else:
+                    manager.stop_containers()
+                out, err, code = "", "", 0
+            else:
+                out, err, code = ssh.run_sudo_command(f"docker {action} {container}")
             if code != 0:
                 raise RuntimeError(err or out or f"docker {action} failed")
             return data
@@ -2125,6 +2137,8 @@ async def _admin_create_client(api: TelegramAPI, chat_id: int, message_id: int, 
             else:
                 result = manager.add_client(
                     proto, name, public_host, port, public_port=public_port,
+                    **({'public_host': proto_info.get('public_host') or None}
+                       if protocol_base(proto) == 'naive' else {}),
                 )
         finally:
             ssh.disconnect()
@@ -2170,7 +2184,7 @@ def _custom_config_payloads(api, config, server, proto, conn_name):
 async def _send_config_text(api: TelegramAPI, chat_id: int, server: dict, proto: str, conn_name: str, config: str, generate_vpn_link_fn: Callable, lang: str = "en"):
     await api.send_message(chat_id, f"✅ <b>{_e(conn_name)}</b>\n🌐 {_tt(lang, 'servers_title')}: <b>{_e(server.get('name') or server.get('host'))}</b>\n {_tt(lang, 'protocol_label')}: <b>{_e(proto.upper())}</b>")
     payloads = _custom_config_payloads(api, config, server, proto, conn_name)
-    if protocol_base(proto) in ("xray", "telemt"):
+    if protocol_base(proto) in ("xray", "naive", "telemt"):
         link_text = payloads.get('config') or config
         await api.send_message(chat_id, f"🔗 <b>{_tt(lang, 'connection_link_label')}</b>:\n<code>{_e(link_text)}</code>")
     else:
