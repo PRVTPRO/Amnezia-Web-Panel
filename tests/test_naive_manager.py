@@ -208,6 +208,20 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(state['clients']['Bob_phone']['quota'], 1073741824)
         self.assertTrue(result['config'].startswith('naive+https://Bob_phone:'))
 
+    def test_duplicate_names_get_distinct_credentials_and_ids(self):
+        manager = self.manager()
+        first = manager.add_client(name='iPhone', secret='first-secret')
+        second = manager.add_client(name='iPhone', secret='second-secret')
+        third = manager.add_client(name='iPhone', secret='third-secret')
+        state = json.loads(manager.ssh.files[NaiveManager.STATE_PATH])
+        self.assertEqual(first['client_id'], 'iPhone')
+        self.assertEqual(second['client_id'], 'iPhone_1')
+        self.assertEqual(third['client_id'], 'iPhone_2')
+        self.assertEqual(state['clients']['iPhone']['password'], 'first-secret')
+        self.assertEqual(state['clients']['iPhone_1']['password'], 'second-secret')
+        self.assertEqual(state['clients']['iPhone_2']['password'], 'third-secret')
+        self.assertEqual(len({first['config'], second['config'], third['config']}), 3)
+
     def test_reject_negative_quota(self):
         manager = self.manager()
         with self.assertRaises(ValueError):

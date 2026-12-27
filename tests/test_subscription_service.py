@@ -295,6 +295,11 @@ class SubscriptionPushTests(unittest.TestCase):
             encoded_authority + '=' * (-len(encoded_authority) % 4)).decode()
         self.assertEqual(decoded_authority, generic_naive.netloc)
         self.assertEqual(shadow_naive.fragment, generic_naive.fragment)
+        shadow_query = urllib.parse.parse_qs(shadow_naive.query)
+        self.assertEqual(shadow_query['padding'], ['1'])
+        self.assertEqual(shadow_query['peer'], ['entry.example'])
+        self.assertEqual(shadow_query['alpn'], ['h2,http/1.1'])
+        self.assertEqual(generic_naive.query, '')
         self.assertEqual(self.uploads[0][1],
                          f"{NginxManager.HTML_DIR}/sub/{token}")
         self.assertEqual(self.uploads[1][1],

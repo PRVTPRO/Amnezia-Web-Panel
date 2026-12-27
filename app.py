@@ -18404,8 +18404,17 @@ def shadowrocket_naive_link(link):
     if parts.scheme != 'naive+https':
         return link
     authority = base64.b64encode(parts.netloc.encode('utf-8')).decode('ascii')
+    query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    # sing-box rejects CONNECT without Naive's Padding header. Shadowrocket
+    # enables that header through padding=1; explicit peer/ALPN also preserve
+    # the TLS and HTTP/2 semantics of the original naive+https link.
+    for key, value in (('peer', parts.hostname), ('alpn', 'h2,http/1.1'),
+                       ('padding', '1')):
+        if value and key not in dict(query):
+            query.append((key, value))
     return urllib.parse.urlunsplit((
-        'http2', authority.rstrip('='), '', parts.query, parts.fragment))
+        'http2', authority.rstrip('='), '',
+        urllib.parse.urlencode(query, safe=',/'), parts.fragment))
 
 
 def push_user_subscription(data, user, sub_settings, nginx_server):
