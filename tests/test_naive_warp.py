@@ -92,28 +92,35 @@ class FakeSSH:
 
 
 class SingboxOutboundTests(unittest.TestCase):
-    def test_identity_becomes_a_native_wireguard_outbound(self):
+    def test_identity_becomes_a_native_wireguard_endpoint(self):
         self.assertEqual(OUTBOUND, {
             'type': 'wireguard',
             'tag': 'warp-out',
-            'server': 'engage.cloudflareclient.com',
-            'server_port': 2408,
-            'local_address': ['172.16.0.2/32'],
+            'address': ['172.16.0.2/32'],
             'private_key': PRIVATE_KEY,
-            'peer_public_key': PEER_KEY,
+            'peers': [{
+                'address': 'engage.cloudflareclient.com',
+                'port': 2408,
+                'public_key': PEER_KEY,
+                'allowed_ips': ['0.0.0.0/0'],
+                'persistent_keepalive_interval': 25,
+            }],
             'mtu': 1280,
-            'domain_strategy': 'ipv4_only',
-            'domain_resolver': 'warp-endpoint-dns',
+            'domain_resolver': {
+                'server': 'warp-endpoint-dns',
+                'strategy': 'ipv4_only',
+            },
         })
         self.assertNotIn('settings', OUTBOUND)
         self.assertNotIn('streamSettings', OUTBOUND)
+        self.assertNotIn('server', OUTBOUND)
 
     def test_registration_reserved_bytes_are_preserved(self):
         client_id = base64.b64encode(bytes([1, 165, 214])).decode()
         common = ws.warp_outbound(
             ws.sanitize_warp_profile(PROFILE), ACCOUNT, client_id)
-        self.assertEqual(
-            singbox_warp.warp_outbound(common)['reserved'], [1, 165, 214])
+        endpoint = singbox_warp.warp_outbound(common)
+        self.assertEqual(endpoint['peers'][0]['reserved'], [1, 165, 214])
 
     def test_singbox_binary_and_curl_are_in_the_core_image(self):
         manager = NaiveManager(FakeSSH())
@@ -132,7 +139,9 @@ class SingboxBindingTests(unittest.TestCase):
         original = copy.deepcopy(config)
 
         singbox_warp.apply_warp_binding(config, copy.deepcopy(OUTBOUND))
-        self.assertEqual(config['outbounds'][0], OUTBOUND)
+        self.assertEqual(config['endpoints'][0], OUTBOUND)
+        self.assertFalse(any(ws.is_warp_outbound(item)
+                             for item in config['outbounds']))
         self.assertEqual(config['inbounds'][-1], {
             'type': 'http', 'tag': 'warp-probe', 'listen': '127.0.0.1',
             'listen_port': 10809, 'users': [],
@@ -166,8 +175,9 @@ class SingboxBindingTests(unittest.TestCase):
         self.assertEqual(config['dns']['servers'][1], {
             'type': 'local', 'tag': 'warp-endpoint-dns',
         })
-        self.assertEqual(config['outbounds'][0]['domain_resolver'],
-                         'warp-endpoint-dns')
+        self.assertEqual(config['endpoints'][0]['domain_resolver'], {
+            'server': 'warp-endpoint-dns', 'strategy': 'ipv4_only',
+        })
         self.assertEqual(config['dns']['rules'][0], {
             'action': 'route', 'server': 'warp-dns',
         })
@@ -227,7 +237,9 @@ class NaiveManagerWarpTests(unittest.TestCase):
         with mock.patch.object(manager, '_write_server_json', side_effect=write):
             manager.warp_bind()
             self.assertTrue(ws.config_warp_bound(writes[-1]))
-            self.assertEqual(writes[-1]['outbounds'][0]['type'], 'wireguard')
+            self.assertEqual(writes[-1]['endpoints'][0]['type'], 'wireguard')
+            self.assertFalse(any(ws.is_warp_outbound(item)
+                                 for item in writes[-1]['outbounds']))
             manager.warp_unbind()
             self.assertEqual(writes[-1], original)
 
@@ -242,7 +254,7 @@ class NaiveManagerWarpTests(unittest.TestCase):
             manager._apply_state(state(), restart=True)
         config = json.loads(ssh.files[NaiveManager.CONFIG_PATH])
         self.assertTrue(ws.config_warp_managed(config))
-        self.assertEqual(config['outbounds'][0], OUTBOUND)
+        self.assertEqual(config['endpoints'][0], OUTBOUND)
         self.assertTrue(any(rule.get('outbound') == 'warp-out'
                             for rule in config['route']['rules']))
 
@@ -274,6 +286,21 @@ class NaiveManagerWarpTests(unittest.TestCase):
             proof = manager.warp_prove_identity(copy.deepcopy(OUTBOUND))
         self.assertFalse(proof['ok'])
         write.assert_not_called()
+
+    def test_identity_fallback_updates_reserved_bytes_inside_the_peer(self):
+        manager = NaiveManager(FakeSSH())
+        endpoint = copy.deepcopy(OUTBOUND)
+        endpoint['peers'][0]['reserved'] = [1, 165, 214]
+        other, required = manager._other_bytes(endpoint)
+        self.assertFalse(required)
+        self.assertNotIn('reserved', other['peers'][0])
+        self.assertEqual(endpoint['peers'][0]['reserved'], [1, 165, 214])
+
+        client_id = base64.b64encode(bytes([1, 165, 214])).decode()
+        manager.warp_client_id = mock.Mock(return_value=client_id)
+        other, required = manager._other_bytes(OUTBOUND)
+        self.assertTrue(required)
+        self.assertEqual(other['peers'][0]['reserved'], [1, 165, 214])
 
     def test_throwaway_proof_uses_singbox_and_private_heredoc(self):
         ssh = FakeSSH()

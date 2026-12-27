@@ -432,7 +432,8 @@ http://{domain} {{
             live = None
         if isinstance(live, dict) and ws.config_warp_managed(live):
             panel_outbound = next(
-                (item for item in live.get('outbounds') or []
+                (item for key in ('endpoints', 'outbounds')
+                 for item in live.get(key) or []
                  if ws.is_warp_outbound(item)), None)
             if panel_outbound is not None:
                 # User/quota edits regenerate only the managed core fields.
@@ -714,7 +715,8 @@ http://{domain} {{
         config = self._get_server_json(timeout)
         if config is None:
             raise RuntimeError('NaiveProxy live config is unavailable')
-        live = [item for item in config.get('outbounds') or []
+        live = [item for key in ('endpoints', 'outbounds')
+                for item in config.get(key) or []
                 if ws.is_warp_outbound(item)]
         if not live:
             return False, False
@@ -825,16 +827,17 @@ __WARP_PROBE_CONFIG__
                            'the bytes of its registration' if required else 'zeros')
         return second
 
-    def _other_bytes(self, outbound):
-        other = copy.deepcopy(outbound)
-        if other.get('reserved'):
-            del other['reserved']
+    def _other_bytes(self, endpoint):
+        other = copy.deepcopy(endpoint)
+        peer = other['peers'][0]
+        if peer.get('reserved'):
+            del peer['reserved']
             return other, False
         client_id = self.warp_client_id()
         if not client_id:
             return None, False
         try:
-            other['reserved'] = ws.warp_reserved(client_id)
+            peer['reserved'] = ws.warp_reserved(client_id)
         except ws.SrvWarpError:
             logger.warning('warp identity of %s: the client id it was told '
                            'is not three bytes', self.protocol)
@@ -845,7 +848,8 @@ __WARP_PROBE_CONFIG__
         tries = int(timeout or self.WARP_PROBE_TRIES)
         attempt = self.WARP_PROBE_ATTEMPT
         probe = {'log': {'level': 'debug', 'timestamp': True},
-                 'inbounds': [], 'outbounds': [], 'route': {'rules': []}}
+                 'inbounds': [], 'outbounds': [], 'endpoints': [],
+                 'route': {'rules': []}}
         singbox_warp.apply_warp_binding(
             probe, outbound, probe_port=ws.WARP_PROOF_PORT)
         script = (self._WARP_IDENTITY_PROBE
@@ -855,7 +859,7 @@ __WARP_PROBE_CONFIG__
                   .replace('__CURL__', str(attempt))
                   .replace('__PORT__', str(ws.WARP_PROOF_PORT))
                   .replace('__URL__', shlex.quote(ws.WARP_PROBE_URL))
-                  .replace('__HOST__', shlex.quote(outbound['server']))
+                  .replace('__HOST__', shlex.quote(outbound['peers'][0]['address']))
                   .replace('__LINES__', str(self.WARP_PROOF_LOG_LINES))
                   .replace('__CONFIG__\n', json.dumps(probe) + '\n'))
         out, err, code = self.ssh.run_sudo_script(
@@ -866,7 +870,7 @@ __WARP_PROBE_CONFIG__
                     'detail': self._probe_detail(out, err, code)}
         through, ip = ws.warp_probe_verdict(sections.get('trace', ''))
         facts = 'reserved=%s %s' % (
-            outbound.get('reserved') or [0, 0, 0],
+            outbound['peers'][0].get('reserved') or [0, 0, 0],
             ' '.join(sections.get('facts', '').split()))
         core = '; '.join(
             line.strip() for line in sections.get('core', '').splitlines()

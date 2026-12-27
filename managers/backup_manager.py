@@ -326,16 +326,17 @@ try:
 except (OSError, ValueError) as exc:
     sys.exit('WARP: cannot read %s to take the key out: %s' % (source, exc))
 scrubbed = False
-for outbound in (config.get('outbounds') if isinstance(config, dict) else None) or []:
-    if not isinstance(outbound, dict) or outbound.get('tag') != 'warp-out':
-        continue
-    settings = outbound.get('settings')
-    if isinstance(settings, dict) and 'secretKey' in settings:
-        settings['secretKey'] = throwaway
-        scrubbed = True
-    elif 'private_key' in outbound:
-        outbound['private_key'] = throwaway
-        scrubbed = True
+for key in ('outbounds', 'endpoints'):
+    for outbound in (config.get(key) if isinstance(config, dict) else None) or []:
+        if not isinstance(outbound, dict) or outbound.get('tag') != 'warp-out':
+            continue
+        settings = outbound.get('settings')
+        if isinstance(settings, dict) and 'secretKey' in settings:
+            settings['secretKey'] = throwaway
+            scrubbed = True
+        elif 'private_key' in outbound:
+            outbound['private_key'] = throwaway
+            scrubbed = True
 if not scrubbed:
     sys.exit(0)
 with open(sibling, 'w', encoding='utf-8') as handle:
