@@ -62,10 +62,12 @@ class NaiveManager:
     PROTOCOL = 'naive'
     CONTAINER_NAME = 'amnezia-naive'
     CADDY_CONTAINER_NAME = 'amnezia-naive-caddy'
-    IMAGE_NAME = 'ghcr.io/sagernet/sing-box:v1.14.11'
+    IMAGE_NAME = 'amnezia-naive-sing-box:v1.14.11-with-v2ray-api'
     CADDY_IMAGE_NAME = 'caddy:2.11.9-alpine'
     GRPCURL_IMAGE_NAME = 'ghcr.io/fullstorydev/grpcurl:v1.9.4'
     BASE_DIR = '/opt/amnezia/naive'
+    BUILD_DIR = f'{BASE_DIR}/build'
+    DOCKERFILE_PATH = f'{BUILD_DIR}/Dockerfile'
     CONFIG_PATH = f'{BASE_DIR}/config.json'
     STATE_PATH = f'{BASE_DIR}/state.json'
     CADDYFILE_PATH = f'{BASE_DIR}/Caddyfile'
@@ -403,6 +405,17 @@ http://{domain} {{
             self.ssh.run_sudo_command(f'docker rm -fv {self.container_name} || true')
             raise RuntimeError(f'Failed to start Caddy: {err}')
 
+    def _build_core_image(self):
+        """Build the official core with its optional V2Ray Stats API enabled."""
+        dockerfile_path = os.path.join(os.path.dirname(os.path.dirname(__file__)),
+                                       'protocol_naive', 'Dockerfile')
+        with open(dockerfile_path, encoding='utf-8') as source:
+            self._write_file(self.DOCKERFILE_PATH, source.read())
+        _, err, code = self.ssh.run_sudo_command(
+            f'docker build --pull -t {self.IMAGE_NAME} {self.BUILD_DIR}', timeout=900)
+        if code != 0:
+            raise RuntimeError(f'Failed to build sing-box with V2Ray Stats API: {err}')
+
     def install_protocol(self, protocol_type='naive', port=None, domain=None, email=None):
         try:
             previous = self._read_state() or self._default_state()
@@ -412,7 +425,7 @@ http://{domain} {{
             if port == 80:
                 raise ValueError("Port 80 is reserved for Let's Encrypt validation")
             previous.update(domain=domain, email=email, port=port)
-            for image in (self.IMAGE_NAME, self.CADDY_IMAGE_NAME, self.GRPCURL_IMAGE_NAME):
+            for image in (self.CADDY_IMAGE_NAME, self.GRPCURL_IMAGE_NAME):
                 _, err, code = self.ssh.run_sudo_command(f'docker pull {image}', timeout=300)
                 if code != 0:
                     raise RuntimeError(f'Failed to pull {image}: {err}')
@@ -426,6 +439,7 @@ http://{domain} {{
                                       'protocol_naive', 'stats.proto')
             with open(proto_path, encoding='utf-8') as source:
                 self._write_file(self.STATS_PROTO_PATH, source.read())
+            self._build_core_image()
             self._apply_state(previous, restart=False)
             self._start_containers(port)
             return {

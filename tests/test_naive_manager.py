@@ -82,9 +82,25 @@ def state_with_client(**overrides):
 
 class GeneratedConfigTests(unittest.TestCase):
     def test_images_are_pinned(self):
-        self.assertEqual(NaiveManager.IMAGE_NAME, 'ghcr.io/sagernet/sing-box:v1.14.11')
+        self.assertEqual(
+            NaiveManager.IMAGE_NAME,
+            'amnezia-naive-sing-box:v1.14.11-with-v2ray-api')
         self.assertEqual(NaiveManager.CADDY_IMAGE_NAME, 'caddy:2.11.9-alpine')
         self.assertEqual(NaiveManager.GRPCURL_IMAGE_NAME, 'ghcr.io/fullstorydev/grpcurl:v1.9.4')
+
+    def test_core_image_build_enables_v2ray_stats_api(self):
+        manager = NaiveManager(FakeSSH())
+        manager._build_core_image()
+        dockerfile = manager.ssh.files[NaiveManager.DOCKERFILE_PATH]
+        self.assertIn('SING_BOX_VERSION=v1.14.11', dockerfile)
+        self.assertIn('release/DEFAULT_BUILD_TAGS_OTHERS', dockerfile)
+        self.assertIn('with_v2ray_api', dockerfile)
+        self.assertIn('release/LDFLAGS', dockerfile)
+        command = manager.ssh.commands[-1]
+        self.assertIn(
+            'docker build --pull -t amnezia-naive-sing-box:v1.14.11-with-v2ray-api',
+            command)
+        self.assertTrue(command.endswith('/opt/amnezia/naive/build'))
 
     def test_caddy_routes_only_connect_to_h2c_core(self):
         manager = NaiveManager(FakeSSH())
@@ -128,13 +144,31 @@ class GeneratedConfigTests(unittest.TestCase):
         events = []
         with patch.object(manager, '_validate_caddyfile',
                           side_effect=lambda: events.append('validate')), \
+                patch.object(manager, '_build_core_image',
+                             side_effect=lambda: events.append('build')), \
                 patch.object(manager, '_apply_state',
                              side_effect=lambda state, restart=True: events.append('apply')), \
                 patch.object(manager, '_start_containers',
                              side_effect=lambda port: events.append('start')):
             manager.install_protocol(
                 domain='vpn.example.com', email='admin@example.com', port=443)
-        self.assertEqual(events, ['validate', 'apply', 'start'])
+        self.assertEqual(events, ['validate', 'build', 'apply', 'start'])
+        pulls = [cmd for cmd in manager.ssh.commands if cmd.startswith('docker pull ')]
+        self.assertEqual(len(pulls), 2)
+        self.assertFalse(any(NaiveManager.IMAGE_NAME in cmd for cmd in pulls))
+
+    def test_core_build_failure_prevents_config_validation(self):
+        manager = NaiveManager(FakeSSH())
+        with patch.object(manager, '_validate_caddyfile'), \
+                patch.object(manager, '_build_core_image',
+                             side_effect=RuntimeError('build failed')), \
+                patch.object(manager, '_apply_state') as apply, \
+                patch.object(manager, '_start_containers') as start:
+            with self.assertRaisesRegex(RuntimeError, 'build failed'):
+                manager.install_protocol(
+                    domain='vpn.example.com', email='admin@example.com', port=443)
+        apply.assert_not_called()
+        start.assert_not_called()
 
 
 class ClientTests(unittest.TestCase):
