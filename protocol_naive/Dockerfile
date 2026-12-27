@@ -17,6 +17,6 @@ RUN set -ex \
         ./cmd/sing-box
 
 FROM alpine:3.23
-RUN apk add --no-cache --upgrade bash tzdata ca-certificates nftables
+RUN apk add --no-cache --upgrade bash tzdata ca-certificates curl nftables
 COPY --from=builder /go/bin/sing-box /usr/local/bin/sing-box
 ENTRYPOINT ["sing-box"]

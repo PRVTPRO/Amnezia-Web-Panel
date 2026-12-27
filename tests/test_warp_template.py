@@ -376,21 +376,21 @@ class WarpInstanceExitTemplateTests(unittest.TestCase):
         # also lists awg_legacy, where /warp/link would answer 409.
         start = self.page.index('const warpExitBtn =')
         block = self.page[start:self.page.index(';', start) + 1]
-        self.assertIn("['awg', 'awg2', 'awg3', 'xray'].includes(protoBase(proto))", block)
+        self.assertIn("['awg', 'awg2', 'awg3', 'xray', 'naive'].includes(protoBase(proto))", block)
         self.assertNotIn('AWG_PROTOCOLS', block)
 
     def test_xray_instances_are_warp_targets_everywhere(self):
         # The card's protocol list, the marketplace gate and the import target
         # list must agree with the backend's WARP_CONSUMER_BASES.
         self.assertIn(
-            "if proto.split('__')[0] in ['awg', 'awg2', 'awg3', 'xray'] and info.get('installed')",
+            "if proto.split('__')[0] in ['awg', 'awg2', 'awg3', 'xray', 'naive'] and info.get('installed')",
             self.page)
         start = self.page.index('function warpHasTargetInstance()')
         block = self.page[start:self.page.index('\n    }\n', start)]
-        self.assertIn("['awg', 'awg2', 'awg3', 'xray'].includes(protoBase(proto))", block)
+        self.assertIn("['awg', 'awg2', 'awg3', 'xray', 'naive'].includes(protoBase(proto))", block)
         start = self.page.index('// Target instances on this server')
         block = self.page[start:self.page.index('targetSel.disabled', start)]
-        self.assertIn("['awg', 'awg2', 'awg3', 'xray'].includes(protoBase(proto))", block)
+        self.assertIn("['awg', 'awg2', 'awg3', 'xray', 'naive'].includes(protoBase(proto))", block)
         # No list of WARP targets may have been left AmneziaWG-only.
         self.assertNotIn("['awg', 'awg2', 'awg3'].includes(", self.page)
 
@@ -400,10 +400,10 @@ class WarpInstanceExitTemplateTests(unittest.TestCase):
         start = self.page.index('function renderWarpInstanceModal()')
         block = self.page[start:self.page.index('function openWarpInstanceModal', start)]
         for token in (
-            "const isXray = protoBase(proto) === 'xray';",
-            "if (isXray) {",
+            "const isCoreEgress = ['xray', 'naive'].includes(protoBase(proto));",
+            "if (isCoreEgress) {",
             "[_('srv_warp_instance_egress'), inst.egress_ip ? escapeHtml(inst.egress_ip) : '—']",
-            "if (!isXray) rows.push([_('srv_warp_instance_quarantine'), yesNo(inst.quarantine)]);",
+            "if (!isCoreEgress) rows.push([_('srv_warp_instance_quarantine'), yesNo(inst.quarantine)]);",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, block)

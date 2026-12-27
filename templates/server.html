@@ -2923,7 +2923,7 @@
                 <select id="warp-protocol-select" class="input" style="flex:1; min-width:140px;"
                     onchange="syncWarpLinkButtons()">
                     {%- for proto, info in (server.get('protocols') or {}).items()
-                        if proto.split('__')[0] in ['awg', 'awg2', 'awg3', 'xray'] and info.get('installed') %}
+                        if proto.split('__')[0] in ['awg', 'awg2', 'awg3', 'xray', 'naive'] and info.get('installed') %}
                     <option value="{{ proto }}">{{ info.get('display_name') or proto }}</option>
                     {%- endfor %}
                 </select>
@@ -7042,9 +7042,9 @@
                     const exitBtn = AWG_PROTOCOLS.includes(protoBase(proto))
                         ? `<button class="btn btn-secondary btn-sm exit-link-btn" onclick="openExitLinkModal('${proto}')" title="${_('exit_link_title')}">🚪${info.exit_link ? ' ' + escapeHtml(info.exit_link.exit_name || '') + smartRouteMark(info.exit_link) : ''}</button>`
                         : '';
-                    // WARP supports awg/awg2/awg3 and xray (not awg_legacy), and the
-                    // button is revealed once /warp/status reports the plugin.
-                    const warpExitBtn = ['awg', 'awg2', 'awg3', 'xray'].includes(protoBase(proto))
+                    // WARP supports awg/awg2/awg3, xray and naive (not awg_legacy), and
+                    // the button is revealed once /warp/status reports the plugin.
+                    const warpExitBtn = ['awg', 'awg2', 'awg3', 'xray', 'naive'].includes(protoBase(proto))
                         ? `<button class="btn btn-secondary btn-sm warp-exit-btn hidden" data-warp-proto="${escapeHtml(proto)}" onclick="openWarpInstanceModal('${proto}')" title="${_('srv_warp_instance_btn_title')}">☁️</button>`
                         : '';
                     const ep = PUBLIC_ENDPOINTS[proto];
@@ -12570,7 +12570,7 @@
     // marketplace says so instead of offering an install the backend would
     // refuse.
     function warpHasTargetInstance() {
-        const isTarget = proto => ['awg', 'awg2', 'awg3', 'xray'].includes(protoBase(proto));
+        const isTarget = proto => ['awg', 'awg2', 'awg3', 'xray', 'naive'].includes(protoBase(proto));
         const known = Array.isArray(SERVER_PROTOCOL_KEYS) ? SERVER_PROTOCOL_KEYS : [];
         if (known.some(isTarget)) return true;
         // The status poll may report an instance the page snapshot predates.
@@ -12683,14 +12683,14 @@
         if (!detailsEl) return;
         const yesNo = value => escapeHtml(_(value ? 'srv_warp_instance_yes' : 'srv_warp_instance_no'));
         const stateLabel = escapeHtml(_(stateKey));
-        const isXray = protoBase(proto) === 'xray';
+        const isCoreEgress = ['xray', 'naive'].includes(protoBase(proto));
         const rows = [
             [_('srv_warp_instance_proto'), escapeHtml(proto)],
             [_('srv_warp_instance_state_label'), stateLabel],
         ];
-        // An Xray instance has no client MTU budget; what its user can check
+        // Core outbounds have no client MTU budget; what their user can check
         // is the address Cloudflare saw the tunnel come from.
-        if (isXray) {
+        if (isCoreEgress) {
             rows.push([_('srv_warp_instance_egress'), inst.egress_ip ? escapeHtml(inst.egress_ip) : '—']);
         } else {
             rows.push([_('srv_warp_instance_mtu'), inst.client_mtu ? escapeHtml(String(inst.client_mtu)) : '—']);
@@ -12700,8 +12700,8 @@
             [_('srv_warp_instance_registered'), yesNo(inst.registered)],
         );
         // Quarantine is how an AmneziaWG instance is parked after failed
-        // handshakes; an Xray outbound is simply not bound until it is proven.
-        if (!isXray) rows.push([_('srv_warp_instance_quarantine'), yesNo(inst.quarantine)]);
+        // handshakes; a core outbound is not bound until it is proven.
+        if (!isCoreEgress) rows.push([_('srv_warp_instance_quarantine'), yesNo(inst.quarantine)]);
         rows.push([_('srv_warp_instance_stale'), yesNo(inst.state_stale)]);
         const table = rows.map(([label, value]) =>
             `<div class="protocol-info-item"><span class="protocol-info-label">${escapeHtml(label)}</span><span class="protocol-info-value">${value}</span></div>`
@@ -13071,7 +13071,7 @@
         if (targetSel) {
             const known = Array.isArray(SERVER_PROTOCOL_KEYS) ? SERVER_PROTOCOL_KEYS : [];
             const targets = known.filter(proto =>
-                ['awg', 'awg2', 'awg3', 'xray'].includes(protoBase(proto)));
+                ['awg', 'awg2', 'awg3', 'xray', 'naive'].includes(protoBase(proto)));
             targetSel.innerHTML = targets.map(proto =>
                 `<option value="${escapeHtml(proto)}">${escapeHtml(proto)}</option>`
             ).join('');

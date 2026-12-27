@@ -6,6 +6,7 @@ Panel metadata and cumulative traffic live outside the core configuration so a
 core restart cannot erase usage or client credentials.
 """
 
+import copy
 import functools
 import html
 import json
@@ -19,6 +20,8 @@ import urllib.parse
 from datetime import datetime, timezone
 
 from managers.port_validation import validate_port
+from managers import singbox_warp
+import warp_service as ws
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +85,14 @@ class NaiveManager:
         self.container_name = self.CONTAINER_NAME
         self.caddy_container_name = self.CADDY_CONTAINER_NAME
         self.remote_dir = self.BASE_DIR
+        self._warp_client_id_value = ''
+        self._warp_client_id_value_asked = False
+
+    def _container_name(self, protocol=None):
+        return self.container_name
+
+    def _config_path(self, protocol=None):
+        return self.CONFIG_PATH
 
     # ---------- files, state and status ----------
 
@@ -342,6 +353,44 @@ http://{domain} {{
     def _get_server_config(self, protocol_type='naive'):
         return self._read_file(self.CONFIG_PATH)
 
+    def _get_server_json(self, timeout=None):
+        out, _, code = self.ssh.run_sudo_command(
+            f'docker exec {self.container_name} cat {self.CONFIG_PATH}',
+            timeout=timeout or 60)
+        if code != 0:
+            out, _, code = self.ssh.run_sudo_command(
+                f'cat {self.CONFIG_PATH}', timeout=timeout or 60)
+        if code != 0 or not (out or '').strip():
+            return None
+        try:
+            config = json.loads(out)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError('NaiveProxy live config is not valid JSON') from exc
+        return config if isinstance(config, dict) else None
+
+    def _live_config(self):
+        config = self._get_server_json()
+        if config is None:
+            raise RuntimeError('NaiveProxy live config is unavailable')
+        return config
+
+    def _write_server_json(self, config, restart=True):
+        old = self._get_server_config()
+        self._write_file(self.CONFIG_PATH, json.dumps(config, indent=2) + '\n')
+        try:
+            self._validate_core_config()
+            if restart:
+                self._restart_core()
+        except Exception:
+            if old:
+                self._write_file(self.CONFIG_PATH, old)
+                if restart:
+                    self.ssh.run_sudo_command(
+                        f'docker restart {self.container_name} || true')
+                    self.ssh.run_sudo_command(
+                        f'docker restart {self.caddy_container_name} || true')
+            raise
+
     def _validate_core_config(self):
         _, err, code = self.ssh.run_sudo_command(
             f'docker run --rm -v {self.BASE_DIR}:/etc/sing-box:ro '
@@ -377,6 +426,20 @@ http://{domain} {{
     def _apply_state(self, state, restart=True):
         old = self._get_server_config()
         config = self._build_singbox_config(state)
+        try:
+            live = json.loads(old) if old else None
+        except (TypeError, ValueError):
+            live = None
+        if isinstance(live, dict) and ws.config_warp_managed(live):
+            panel_outbound = next(
+                (item for item in live.get('outbounds') or []
+                 if ws.is_warp_outbound(item)), None)
+            if panel_outbound is not None:
+                # User/quota edits regenerate only the managed core fields.
+                # Carry the live binding over instead of silently restoring
+                # direct egress (or requiring the identity to be readable).
+                singbox_warp.apply_warp_binding(
+                    config, copy.deepcopy(panel_outbound))
         self._write_file(self.CONFIG_PATH, json.dumps(config, indent=2) + '\n')
         try:
             self._validate_core_config()
@@ -406,17 +469,10 @@ http://{domain} {{
             if isinstance(inbound, dict) and inbound.get('type') == 'naive':
                 inbounds[index] = managed['inbounds'][0]
         candidate['experimental'] = managed['experimental']
-        old = self._get_server_config()
-        self._write_file(self.CONFIG_PATH, json.dumps(candidate, indent=2) + '\n')
-        try:
-            self._validate_core_config()
-            self._restart_core()
-        except Exception:
-            if old:
-                self._write_file(self.CONFIG_PATH, old)
-                self.ssh.run_sudo_command(f'docker restart {self.container_name} || true')
-                self.ssh.run_sudo_command(f'docker restart {self.caddy_container_name} || true')
-            raise
+        live = self._get_server_json()
+        if live and ws.config_warp_managed(live):
+            self.warp_keep_bound(candidate)
+        self._write_server_json(candidate, restart=True)
         return True
 
     # ---------- installation and fallback site ----------
@@ -428,6 +484,9 @@ http://{domain} {{
             f'docker run -d --restart always --name {self.container_name} '
             f'-p 80:80/tcp -p {int(port)}:443/tcp '
             f'-v {self.BASE_DIR}:/etc/sing-box:ro '
+            # The WARP contour registers through docker exec at this host path.
+            # Keep it identical inside the core container, as for Xray.
+            f'-v {self.BASE_DIR}:{self.BASE_DIR} '
             f'{self.IMAGE_NAME} run -c /etc/sing-box/config.json')
         _, err, code = self.ssh.run_sudo_command(core_cmd, timeout=60)
         if code != 0:
@@ -545,6 +604,276 @@ http://{domain} {{
     def save_site_index(self, protocol_type='naive', html=''):
         self._write_file(self.INDEX_PATH, html or '', mode=0o644)
         return True
+
+    # ---------- Cloudflare WARP through the sing-box core ----------
+
+    WARP_PROBE_CURL = 12
+    WARP_PROBE_TRIES = 8
+    WARP_PROBE_ATTEMPT = 6
+    WARP_PROOF_LOG_LINES = 30
+    WARP_PROOF_DETAIL_CHARS = 1000
+
+    def warp_dir(self):
+        return f'{self.BASE_DIR}/warp'
+
+    def _in_container(self, script, timeout=60):
+        return self.ssh.run_sudo_command(
+            'docker exec %s sh -c %s' % (
+                shlex.quote(self.container_name), shlex.quote(str(script))),
+            timeout=timeout)
+
+    def _identity_file(self, name, quiet=False, timeout=None):
+        path = shlex.quote(f'{self.warp_dir()}/{name}')
+        inside = f'docker exec {shlex.quote(self.container_name)} cat {path}'
+        refused = []
+        for command in (inside, f'cat {path}'):
+            out, err, code = self.ssh.run_sudo_command(
+                command, timeout=timeout or 60)
+            if code == 0 and (out or '').strip():
+                return out.strip()
+            refused.append(((err or '').strip()
+                            or ('empty' if code == 0 else f'exit {code}'))[:120])
+            if 'No such file' in (err or ''):
+                break
+        if not quiet:
+            logger.warning('warp identity of %s: %s cannot be read: %s',
+                           self.protocol, name, '; '.join(refused))
+        return ''
+
+    def warp_identity(self, timeout=None):
+        return (self._identity_file('account.toml', timeout=timeout),
+                self._identity_file('warp0.conf', timeout=timeout))
+
+    def warp_has_identity(self):
+        return all(self._identity_file(name)
+                   for name in ('account.toml', 'warp0.conf'))
+
+    def warp_forget_identity(self):
+        target = shlex.quote(self.warp_dir())
+        _, err, host = self.ssh.run_sudo_command(f'rm -rf {target}')
+        _, cerr, inner = self.ssh.run_sudo_command(
+            f'docker exec {shlex.quote(self.container_name)} rm -rf {target}')
+        if host != 0 and inner != 0:
+            raise RuntimeError('Could not remove the WARP identity: '
+                               + (err or cerr or '').strip()[:200])
+
+    def _client_id_run(self, mode):
+        # The Cloudflare request and secret-handling contract is identical to
+        # Xray's; only the resulting WireGuard outbound schema differs.
+        from managers.xray_manager import XrayManager
+        script = (XrayManager._WARP_CLIENT_ID
+                  .replace('__DIR__', shlex.quote(self.warp_dir()))
+                  .replace('__MODE__', mode))
+        out, err, code = self._in_container(script, timeout=60)
+        device = re.search(r'(?m)^device=(\S+)[ \t]*$', out or '')
+        found = re.search(r'(?m)^client_id=(\S+)[ \t]*$', out or '')
+        if not (device and found):
+            logger.warning('warp identity of %s: %s: %s', self.protocol,
+                           'the client id did not change' if mode != 'ask'
+                           else 'no client id',
+                           self._probe_detail(out, err, code))
+            return ''
+        return found.group(1)
+
+    def _known_client_id(self, account):
+        kept = (self._identity_file('client_id', quiet=True) or '').split()
+        match = re.search(
+            r"(?m)^\s*device_id\s*=\s*['\"]([0-9A-Fa-f-]{36})['\"]",
+            account or '')
+        device = match.group(1) if match else ''
+        if len(kept) != 3 or kept[2] != 'required' or not device or kept[0] != device:
+            return ''
+        return kept[1]
+
+    def warp_client_id(self):
+        if not self._warp_client_id_value_asked:
+            self._warp_client_id_value_asked = True
+            self._warp_client_id_value = self._client_id_run('ask')
+        return self._warp_client_id_value
+
+    def warp_sends(self, required):
+        return bool(self._client_id_run('required' if required else 'zeros'))
+
+    def warp_outbound(self, timeout=None):
+        account, profile = self.warp_identity(timeout)
+        try:
+            common = ws.warp_outbound(
+                profile, account, self._known_client_id(account))
+            return singbox_warp.warp_outbound(common)
+        except ws.SrvWarpError:
+            logger.warning('warp identity of %s is unusable: account.toml %s, '
+                           'warp0.conf %s', self.protocol,
+                           'read' if account else 'missing',
+                           'read' if profile else 'missing')
+            raise
+
+    def warp_bound(self):
+        return ws.config_warp_bound(self._get_server_json() or {})
+
+    def warp_stale(self, timeout=None):
+        config = self._get_server_json(timeout)
+        if config is None:
+            raise RuntimeError('NaiveProxy live config is unavailable')
+        live = [item for item in config.get('outbounds') or []
+                if ws.is_warp_outbound(item)]
+        if not live:
+            return False, False
+        try:
+            return True, live[0] != self.warp_outbound(timeout)
+        except ws.SrvWarpError:
+            return True, True
+
+    def warp_bind(self):
+        config = self._live_config()
+        singbox_warp.apply_warp_binding(config, self.warp_outbound())
+        self._write_server_json(config, restart=True)
+
+    def warp_unbind(self):
+        config = self._live_config()
+        if not singbox_warp.remove_warp_binding(config):
+            return False
+        self._write_server_json(config, restart=True)
+        return True
+
+    def warp_keep_bound(self, config):
+        singbox_warp.apply_warp_binding(config, self.warp_outbound())
+
+    def warp_probe(self, timeout=None):
+        wait = int(timeout or self.WARP_PROBE_CURL)
+        out, err, code = self._in_container(
+            'curl -s -m %d -x http://127.0.0.1:%d %s'
+            % (wait, ws.WARP_PROBE_PORT, ws.WARP_PROBE_URL),
+            timeout=wait + 15)
+        through, ip = ws.warp_probe_verdict(out)
+        return {'ok': through, 'ip': ip,
+                'detail': self._probe_detail(out, err, code)}
+
+    @staticmethod
+    def _probe_detail(text, err='', code=0):
+        text = (text or err or '').strip()
+        if not text:
+            return f'no answer (curl exit {code})'
+        return '; '.join(line for line in text.splitlines()
+                         if not line.startswith('ip='))[-300:]
+
+    def live_config(self):
+        return copy.deepcopy(self._live_config())
+
+    def warp_restore(self, config):
+        if self._live_config() == config:
+            return False
+        self._write_server_json(copy.deepcopy(config), restart=True)
+        return True
+
+    _WARP_IDENTITY_PROBE = """docker run --rm -i --network container:__CONTAINER__ --entrypoint="" __IMAGE__ sh -c '
+umask 077
+cat > /tmp/.warp-probe.json
+/usr/local/bin/sing-box run -c /tmp/.warp-probe.json >/tmp/.warp-probe.log 2>&1 &
+core=$!
+i=0
+code=0
+while [ "$i" -lt __TRIES__ ]; do
+  curl -s -m __CURL__ -x http://127.0.0.1:__PORT__ __URL__ > /tmp/.warp-trace 2>/dev/null && break
+  code=$?
+  sleep 1
+  i=$((i+1))
+done
+echo __WARP_TRACE__
+cat /tmp/.warp-trace 2>/dev/null
+echo __WARP_FACTS__
+echo "curl=$code"
+echo "core=$(kill -0 "$core" 2>/dev/null && echo running || echo dead)"
+echo "endpoint=$(nslookup __HOST__ 2>/dev/null | grep -E "^Address:" | grep -v ":53$" | sed -E "s/^Address:[[:space:]]*//" | tr "\\n" " ")"
+echo "resolv=$(grep -E "^nameserver" /etc/resolv.conf 2>/dev/null | tr "\\n" " ")"
+echo "direct=$(curl -s -m 5 __URL__ 2>/dev/null | grep -E "^(warp|colo|loc)=" | tr "\\n" " ")"
+echo __WARP_CORE__
+tail -n __LINES__ /tmp/.warp-probe.log 2>/dev/null
+echo __WARP_END__
+kill "$core" 2>/dev/null
+' <<'__WARP_PROBE_CONFIG__'
+__CONFIG__
+__WARP_PROBE_CONFIG__
+"""
+
+    @staticmethod
+    def _proof_sections(text):
+        sections, name = {}, None
+        for line in str(text or '').splitlines():
+            if line.startswith('__WARP_') and line.endswith('__'):
+                name = line[7:-2].lower()
+                sections.setdefault(name, [])
+            elif name:
+                sections[name].append(line)
+        return {key: '\n'.join(lines) for key, lines in sections.items()}
+
+    def warp_prove_identity(self, outbound, timeout=None):
+        proof = self._prove(outbound, timeout)
+        if proof['ok'] or not proof['ran']:
+            return proof
+        other, required = self._other_bytes(outbound)
+        if other is None:
+            return proof
+        second = self._prove(other, timeout)
+        if not second['ok']:
+            return {'ok': False, 'ip': '',
+                    'detail': '%s | %s' % (proof['detail'], second['detail'])}
+        if self.warp_sends(required):
+            logger.warning('warp identity of %s: %s; it sends %s from now on',
+                           self.protocol,
+                           'zeros were refused' if required
+                           else 'the bytes of its registration were refused',
+                           'the bytes of its registration' if required else 'zeros')
+        return second
+
+    def _other_bytes(self, outbound):
+        other = copy.deepcopy(outbound)
+        if other.get('reserved'):
+            del other['reserved']
+            return other, False
+        client_id = self.warp_client_id()
+        if not client_id:
+            return None, False
+        try:
+            other['reserved'] = ws.warp_reserved(client_id)
+        except ws.SrvWarpError:
+            logger.warning('warp identity of %s: the client id it was told '
+                           'is not three bytes', self.protocol)
+            return None, False
+        return other, True
+
+    def _prove(self, outbound, timeout=None):
+        tries = int(timeout or self.WARP_PROBE_TRIES)
+        attempt = self.WARP_PROBE_ATTEMPT
+        probe = {'log': {'level': 'debug', 'timestamp': True},
+                 'inbounds': [], 'outbounds': [], 'route': {'rules': []}}
+        singbox_warp.apply_warp_binding(
+            probe, outbound, probe_port=ws.WARP_PROOF_PORT)
+        script = (self._WARP_IDENTITY_PROBE
+                  .replace('__CONTAINER__', shlex.quote(self.container_name))
+                  .replace('__IMAGE__', shlex.quote(self.IMAGE_NAME))
+                  .replace('__TRIES__', str(max(1, tries)))
+                  .replace('__CURL__', str(attempt))
+                  .replace('__PORT__', str(ws.WARP_PROOF_PORT))
+                  .replace('__URL__', shlex.quote(ws.WARP_PROBE_URL))
+                  .replace('__HOST__', shlex.quote(outbound['server']))
+                  .replace('__LINES__', str(self.WARP_PROOF_LOG_LINES))
+                  .replace('__CONFIG__\n', json.dumps(probe) + '\n'))
+        out, err, code = self.ssh.run_sudo_script(
+            script, timeout=tries * (attempt + 1) + 30)
+        sections = self._proof_sections(out)
+        if not sections:
+            return {'ok': False, 'ip': '', 'ran': False,
+                    'detail': self._probe_detail(out, err, code)}
+        through, ip = ws.warp_probe_verdict(sections.get('trace', ''))
+        facts = 'reserved=%s %s' % (
+            outbound.get('reserved') or [0, 0, 0],
+            ' '.join(sections.get('facts', '').split()))
+        core = '; '.join(
+            line.strip() for line in sections.get('core', '').splitlines()
+            if line.strip() and not line.strip().startswith('ip=')
+        )[-self.WARP_PROOF_DETAIL_CHARS:]
+        detail = ' | '.join(part for part in (facts, core) if part)
+        return {'ok': through, 'ip': ip, 'detail': detail, 'ran': True}
 
     # ---------- V2Ray statistics and cumulative usage ----------
 

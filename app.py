@@ -3506,6 +3506,13 @@ smartroute_svc = SmartRouteService(
     apply_dns_via_exit=lambda sid, proto, en: exit_link_svc.set_dns_via_exit(sid, proto, en),
 )
 
+def _warp_core_manager(ssh, protocol):
+    if protocol_base(protocol) == 'naive':
+        from managers.naive_manager import NaiveManager
+        return NaiveManager(ssh, protocol)
+    return XrayManager(ssh, protocol)
+
+
 warp_runtime = WarpRuntime(
     load_data=load_data,
     save_data=save_data,
@@ -3514,9 +3521,9 @@ warp_runtime = WarpRuntime(
     awg_manager_factory=lambda ssh: AWGManager(ssh),
     state_store=warp_state_store,
     job_end=_warp_job_end,
-    # An AmneziaWG manager serves every AmneziaWG instance of a server; an
-    # Xray manager serves the one it was made for.
-    xray_manager_factory=lambda ssh, protocol: XrayManager(ssh, protocol),
+    # An AmneziaWG manager serves every AmneziaWG instance; each Xray/sing-box
+    # manager serves the one core instance it was made for.
+    xray_manager_factory=_warp_core_manager,
 )
 
 
@@ -8534,10 +8541,9 @@ async def api_rkn_scans_clear(request: Request, server_id: int, server_uid: str 
 # is queued as one in-memory job per server uid. State lives in the dedicated
 # .srv_warp_state.json store, never in a data.json snapshot.
 
-# Everything the WARP contour may link to WARP: AmneziaWG instances, whose
-# container runs warp0, and Xray instances, whose core carries the tunnel as
-# an outbound (issue #398).
-WARP_CONSUMER_BASES = ('awg', 'awg2', 'awg3', 'xray')
+# Everything the WARP contour may link: AmneziaWG instances run warp0 in
+# their container; Xray and NaiveProxy carry the tunnel as a core outbound.
+WARP_CONSUMER_BASES = ('awg', 'awg2', 'awg3', 'xray', 'naive')
 
 
 def _warp_consumer_protocols(server):
@@ -8713,19 +8719,22 @@ def _warp_install_guard(server, uid, protocol):
         raise SrvWarpError('srv_warp_registered_unlink_first', 409)
 
 
-def _forget_xray_identity(ssh, protocol):
-    """Remove the WARP identity an Xray instance kept beside its
-    configuration, on the host and inside its container. Best-effort: the
-    instance is gone either way."""
+def _forget_core_identity(ssh, protocol):
+    """Best-effort removal of a core instance's WARP identity."""
     try:
-        from managers.xray_manager import XrayManager
-        XrayManager(ssh, protocol).warp_forget_identity()
+        if protocol_base(protocol) == 'naive':
+            from managers.naive_manager import NaiveManager
+            manager = NaiveManager(ssh, protocol)
+        else:
+            from managers.xray_manager import XrayManager
+            manager = XrayManager(ssh, protocol)
+        manager.warp_forget_identity()
     except Exception:
         logger.exception("Failed to remove the WARP identity of %s", protocol)
 
 
 def _warp_note_restored(server, protocol, bound):
-    """Record what a restore left an Xray instance egressing through.
+    """Record what a restore left a core instance egressing through.
 
     The archive owns the whole configuration directory and never carries the
     identity, so the link and the registration the panel remembered went
@@ -8768,8 +8777,8 @@ def _drop_warp_instance_state(uid, protocol, ssh=None):
     if not uid or protocol_base(protocol) not in WARP_CONSUMER_BASES:
         return
     uid = str(uid)
-    if protocol_base(protocol) == 'xray' and ssh is not None:
-        _forget_xray_identity(ssh, protocol)
+    if protocol_base(protocol) in ('xray', 'naive') and ssh is not None:
+        _forget_core_identity(ssh, protocol)
 
     def drop(state):
         record = (state.get('servers') or {}).get(uid) or {}
@@ -14297,7 +14306,7 @@ async def api_protocol_backup_restore(request: Request, server_id: int, req: Bac
             return JSONResponse({'error': result.get('message', 'Failed to restore backup')}, status_code=500)
         ssh.disconnect()
         ssh = None
-        if protocol_base(req.protocol) == 'xray':
+        if protocol_base(req.protocol) in ('xray', 'naive'):
             # The archive owns the configuration directory and never carries
             # the identity, whatever configuration it holds (see
             # BackupManager): what the panel remembered of a link or of a

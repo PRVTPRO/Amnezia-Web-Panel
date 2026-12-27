@@ -47,6 +47,14 @@ class WarpExcludeTests(unittest.TestCase):
         archive = script.index('tar -C "$work_dir"')
         self.assertLess(script.index('"$root"/opt/amnezia/xray*/warp'), archive)
 
+    def test_naive_identity_and_private_key_do_not_travel(self):
+        script = self._script('naive', 'amnezia-naive')
+        archive = script.index('tar -C "$work_dir"')
+        self.assertLess(script.index('"$root/opt/amnezia/naive/warp"'), archive)
+        self.assertIn('"$work_dir"/host/opt/amnezia/naive/config.json', script)
+        self.assertIn("elif 'private_key' in outbound:", script)
+        self.assertIn("outbound['private_key'] = throwaway", script)
+
     def test_non_awg_protocol_still_gets_the_harmless_cleanup(self):
         script = self._script('xray', 'amnezia-xray')
         archive = script.index('tar -C "$work_dir"')

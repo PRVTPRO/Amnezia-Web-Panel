@@ -103,9 +103,9 @@ def _left(deadline, cap):
 # awg_legacy is rejected by the warp contour (srv_warp_protocol_unsupported).
 WARP_AWG_BASES = ('awg', 'awg2', 'awg3')
 # Everything the contour may link. An AmneziaWG instance runs warp0 inside
-# its container; an Xray instance carries the tunnel as an outbound of its
-# core (issue #398, v1).
-WARP_CONSUMER_BASES = WARP_AWG_BASES + ('xray',)
+# its container; Xray and NaiveProxy carry the tunnel as a core outbound.
+WARP_CONSUMER_BASES = WARP_AWG_BASES + ('xray', 'naive')
+WARP_CORE_BASES = ('xray', 'naive')
 
 # wgcf is pinned. The sha256 map stays empty until PoC-0 records the hashes of
 # the exact release binaries; sha256 verification is mandatory before release
@@ -124,6 +124,11 @@ def _protocol_base(protocol):
     return str(protocol or '').split('__', 1)[0]
 
 
+def _is_core(protocol):
+    return _protocol_base(protocol) in WARP_CORE_BASES
+
+
+# Kept for callers that used the original Xray-only predicate.
 def _is_xray(protocol):
     return _protocol_base(protocol) == 'xray'
 
@@ -209,7 +214,7 @@ class WarpRuntime:
     async def _manager(self, server, protocol):
         """The manager of one instance a job works on: a single AmneziaWG
         manager serves every AmneziaWG instance, an Xray manager serves one."""
-        if _is_xray(protocol):
+        if _is_core(protocol):
             if self.xray_manager_factory is None:
                 raise ws.SrvWarpError('srv_warp_protocol_unsupported', 409)
             ssh = await asyncio.to_thread(self.get_ssh, server)
@@ -219,7 +224,7 @@ class WarpRuntime:
     def _dir(self, manager, protocol):
         """Where an instance keeps account.toml and warp0.conf. For Xray
         that is its own config directory, which a protocol backup leaves out."""
-        if _is_xray(protocol):
+        if _is_core(protocol):
             return manager.warp_dir()
         return _warp_dir(protocol)
 
@@ -698,7 +703,7 @@ class WarpRuntime:
             return None
         if 'PrivateKey' not in profile or 'PublicKey' not in profile:
             return None
-        if _is_xray(protocol):
+        if _is_core(protocol):
             try:
                 ws.warp_outbound(profile, account, '')
             except ws.SrvWarpError:
@@ -728,7 +733,7 @@ class WarpRuntime:
         if ws.warp_link(record):
             return 'active'
         try:
-            if _is_xray(protocol):
+            if _is_core(protocol):
                 bound, _stale = manager.warp_stale(
                     _left(deadline, timeout))
                 return 'active' if bound else 'inactive'
@@ -1177,7 +1182,7 @@ class WarpRuntime:
         bundle['conf_hash'] = conf_hash or bundle['conf_hash']
         bundle['source_uid'] = row['uid']
         bundle['source_protocol'] = protocol
-        if _is_xray(target_protocol) and not bundle.get('client_id'):
+        if _is_core(target_protocol) and not bundle.get('client_id'):
             # The registration bytes belong to the device that registered; ask
             # for them on the gateway, where the registration API is reachable,
             # not on a target that may be SNI-blocked.
@@ -1203,7 +1208,7 @@ class WarpRuntime:
         except Exception:
             return ''
         getter = getattr(manager, 'warp_client_id', None)
-        if callable(getter) and _is_xray(protocol):
+        if callable(getter) and _is_core(protocol):
             try:
                 getter()
             except Exception:
@@ -1501,7 +1506,7 @@ class WarpRuntime:
 
     def _identity_digest(self, manager, protocol):
         """Hash of the identity actually on disk, '' when it is unusable."""
-        if _is_xray(protocol):
+        if _is_core(protocol):
             account, profile = manager.warp_identity()
         else:
             account = self._read_warp_file(manager, protocol, 'account.toml')
@@ -1883,7 +1888,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                         continue
                     acquired = await self._acquire_profile(
                         manager, server, uid, proto, report)
-                    if not _is_xray(proto):
+                    if not _is_core(proto):
                         # No restart on install: the running container keeps
                         # its current dataplane until the operator links WARP.
                         config_path = self._config_path(manager, proto)
@@ -2008,7 +2013,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 logger.warning("warp0.conf write failed for %s: %s",
                                protocol, err)
                 raise ws.SrvWarpError('srv_warp_register_failed', 502)
-            if _is_xray(protocol) and client_id:
+            if _is_core(protocol) and client_id:
                 self._write_identity_file(manager, protocol, 'client_id',
                                           client_id)
             conf_hash = self._profile_hash(manager, protocol)
@@ -2042,7 +2047,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
         handshake counter. An Xray instance has no warp0: a throwaway core
         with that one profile is asked to carry a request through it.
         """
-        if not _is_xray(protocol):
+        if not _is_core(protocol):
             return self._handshake_probe(manager, protocol)
         try:
             proof = manager.warp_prove_identity(manager.warp_outbound())
@@ -2213,7 +2218,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
 
                 self.state_store.mutate(mark)
                 imported.append(proto)
-                if not _is_xray(proto):
+                if not _is_core(proto):
                     scripts.append((manager, proto))
 
             if not imported:
@@ -2303,7 +2308,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             # start.sh is rendered, otherwise it would re-add the warp block.
             # An Xray link goes the other way round, configuration first (see
             # _clear_link), and is dropped with the rest of the record below.
-            amnezia = [proto for proto in protocols if not _is_xray(proto)]
+            amnezia = [proto for proto in protocols if not _is_core(proto)]
             if any(active.get(proto) for proto in amnezia):
                 self.state_store.mutate(
                     lambda current: self._clear_link_fields(
@@ -2314,7 +2319,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 # the record is what keeps the card stuck, not the container.
                 try:
                     manager = await self._manager(server, proto)
-                    if _is_xray(proto):
+                    if _is_core(proto):
                         # The endpoint refuses this while an instance is
                         # linked; a link that appeared after that check is
                         # still taken back here.
@@ -2420,7 +2425,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                 if (rec['warp'].get('registered') or ws.warp_link(rec)
                         # An instance cut off by a tunnel it has no identity
                         # for is repaired by being bound again.
-                        or (_is_xray(proto) and rec['warp'].get('needs_rebind'))):
+                        or (_is_core(proto) and rec['warp'].get('needs_rebind'))):
                     targets.append(proto)
 
             repaired, failed, confirmed = [], {}, set()
@@ -2440,7 +2445,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
                         current, uid, [proto], ws.STALE_DATAPLANE_DOWN)
 
             for proto in targets:
-                if not _is_xray(proto):
+                if not _is_core(proto):
                     amnezia.append(proto)
                     continue
                 # The same idea as below, identity, configuration, proof,
@@ -2592,7 +2597,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             idx, server = self._server(data, server_id, uid)
             if idx is None:
                 raise ws.SrvWarpError('srv_warp_identity_mismatch', 409)
-            if _is_xray(protocol):
+            if _is_core(protocol):
                 await self._link_xray(server, uid, protocol)
                 return
             manager = await self._awg(server)
@@ -3010,7 +3015,7 @@ if [ -n "$HS" ] && [ "$HS" != "0" ]; then echo "HANDSHAKE $HS"; else echo NO_HAN
             idx, server = self._server(data, server_id, uid)
             if idx is None:
                 raise ws.SrvWarpError('srv_warp_identity_mismatch', 409)
-            if _is_xray(protocol):
+            if _is_core(protocol):
                 # Nothing recorded and nothing of the panel's left in the
                 # configuration: the instance is not linked by the panel,
                 # and a tunnel of its own that shares the outbound's tag is
