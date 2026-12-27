@@ -18213,16 +18213,16 @@ def _subscription_config_block(sub_path, profile_title, entries=()):
         lines.append('        add_header profile-title "'
                      + _nginx_quote(profile_title) + '" always;')
         lines.append('        add_header profile-update-interval "6" always;')
-        lines.append('        set $panel_subscription_suffix "";')
-        lines.append('        if ($http_user_agent ~* Shadowrocket) {')
-        lines.append('            set $panel_subscription_suffix ".shadowrocket";')
-        lines.append('        }')
+        lines.append('        add_header Cache-Control "no-store" always;')
+        lines.append('        add_header Vary "User-Agent" always;')
         lines.append('        try_files $uri$panel_subscription_suffix =404;')
         lines.append('    ' + chr(125))
     lines.append(f'    location /{sub_path}/ ' + chr(123))
     lines.append('        add_header profile-title "'
                  + _nginx_quote(profile_title) + '" always;')
     lines.append('        add_header profile-update-interval "6" always;')
+    lines.append('        add_header Cache-Control "no-store" always;')
+    lines.append('        add_header Vary "User-Agent" always;')
     lines.append('        try_files $uri =404;')
     lines.append('    ' + chr(125))
     lines.append('    # === end panel subscription block ===')
@@ -18233,15 +18233,32 @@ def _apply_subscription_config_text(config, sub_path='sub', profile_title='',
                                     entries=(), remove=False):
     """Inject/replace/remove the managed subscription location inside the
     last server block of the mask site config (pure text, testable)."""
-    cleaned = re.sub(r"\n?[ \t]*# === panel subscription \(managed\) ===.*?"
-                     r"# === end panel subscription block ===\n?",
-                     "\n", config, flags=re.S)
+    client_map = (
+        '# === panel subscription client map (managed) ===\n'
+        'map $http_user_agent $panel_subscription_suffix {\n'
+        '    default "";\n'
+        '    ~*Shadowrocket ".shadowrocket";\n'
+        '}\n'
+        '# === end panel subscription client map ===\n\n')
+    # Remove exactly the whitespace owned by the managed blocks. Leaving a
+    # replacement newline behind would add another blank line on every push.
+    cleaned = re.sub(r"\n[ \t]*# === panel subscription \(managed\) ===.*?"
+                     r"# === end panel subscription block ===\n",
+                     "", config, flags=re.S)
+    if cleaned.startswith(client_map):
+        cleaned = cleaned[len(client_map):]
     if remove:
         return cleaned
     index = cleaned.rstrip().rfind('}')
     if index == -1:
         raise RuntimeError('unexpected NGINX config shape')
-    return cleaned[:index] + _subscription_config_block(sub_path, profile_title, entries) + cleaned[index:]
+    # ``if`` inside a location is unreliable together with try_files. A map is
+    # evaluated before content selection and leaves the location free of
+    # conditional rewrite blocks. default.conf is included in NGINX's http
+    # context, which is exactly where map is allowed.
+    return (client_map + cleaned[:index]
+            + _subscription_config_block(sub_path, profile_title, entries)
+            + cleaned[index:])
 
 
 def _apply_subscription_config(nginx_server, nginx_protocol, sub_settings,
@@ -18536,11 +18553,13 @@ def push_all_subscriptions(data):
             pushed.append({
                 'username': user.get('username'), 'token': token, 'links': count,
                 'unchanged': unchanged, 'url': url,
+                'shadowrocket_url': url + '.shadowrocket' if url else None,
             })
         except Exception as e:
             errors.append(f"{user.get('username')}: {e}")
     _subscription_prune_stale_files(data, nginx_server, sub_settings, valid_tokens)
-    # Refresh the per-token userinfo headers with the fresh counters.
+    # Refresh routing and per-token headers. A manual rebuild must not report
+    # success when NGINX still serves an older subscription configuration.
     try:
         nginx_key = next((key for key in (nginx_server.get('protocols') or {})
                           if protocol_base(key) == 'nginx'), None)
@@ -18548,8 +18567,9 @@ def push_all_subscriptions(data):
             _apply_subscription_config(
                 nginx_server, nginx_key, sub_settings,
                 entries=_subscription_config_entries(data))
-    except Exception:
-        logger.warning("subscription userinfo refresh failed", exc_info=True)
+    except Exception as e:
+        logger.warning("subscription NGINX config refresh failed", exc_info=True)
+        raise RuntimeError(f'Could not update NGINX subscription config: {e}') from e
     return {'pushed': pushed, 'errors': errors,
             'path': sub_settings['path'], 'domain': domain}
 
@@ -18620,7 +18640,8 @@ def api_subscription_status(request: Request):
             token = user.get('sub_token')
             if token and _subscription_user_targets(data, user):
                 urls.append({'username': user.get('username'),
-                             'url': prefix + token})
+                             'url': prefix + token,
+                             'shadowrocket_url': prefix + token + '.shadowrocket'})
     return {**sub_settings, 'domain': domain, 'urls': urls}
 
 

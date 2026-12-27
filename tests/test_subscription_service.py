@@ -170,9 +170,10 @@ class UserinfoTests(unittest.TestCase):
         self.assertIn('subscription-userinfo "upload=0; download=450; total=700"',
                       block)
         self.assertIn('profile-title "My VPN"', block)
-        self.assertIn('if ($http_user_agent ~* Shadowrocket)', block)
-        self.assertIn('set $panel_subscription_suffix ".shadowrocket";', block)
+        self.assertNotIn('if ($http_user_agent', block)
         self.assertIn('try_files $uri$panel_subscription_suffix =404;', block)
+        self.assertIn('add_header Cache-Control "no-store" always;', block)
+        self.assertIn('add_header Vary "User-Agent" always;', block)
         # generic fallback location still present for unknown tokens
         self.assertIn('location /sub/', block)
         # exactly one exact-match location per entry
@@ -534,11 +535,20 @@ class SubscriptionConfigTests(unittest.TestCase):
         base = self._base_config()
         injected = panel._apply_subscription_config_text(base, 'sub', 'My VPN')
         self.assertIn('location /sub/', injected)
+        self.assertIn('map $http_user_agent $panel_subscription_suffix {', injected)
+        self.assertIn('~*Shadowrocket ".shadowrocket";', injected)
+        self.assertLess(injected.index('map $http_user_agent'),
+                        injected.index('server {'))
+        self.assertNotIn('if ($http_user_agent', injected)
         self.assertIn('add_header profile-title "My VPN" always;', injected)
         self.assertIn('profile-update-interval "6"', injected)
+        self.assertEqual(panel._apply_subscription_config_text(
+            injected, 'sub', 'My VPN'), injected)
 
         replaced = panel._apply_subscription_config_text(
             injected, 'sub2', panel._subscription_profile_title('Другое имя'))
+        self.assertEqual(replaced.count(
+            'map $http_user_agent $panel_subscription_suffix {'), 1)
         self.assertNotIn('location /sub/', replaced)
         self.assertIn('location /sub2/', replaced)
         title = 'profile-title "base64:'
@@ -549,8 +559,9 @@ class SubscriptionConfigTests(unittest.TestCase):
 
         removed = panel._apply_subscription_config_text(replaced, remove=True)
         self.assertNotIn('panel subscription (managed)', removed)
-        normalize = lambda text: re.sub(r'\n{2,}', '\n', text).strip()
-        self.assertEqual(normalize(removed), normalize(base))
+        self.assertNotIn('panel subscription client map (managed)', removed)
+        self.assertNotIn('$panel_subscription_suffix', removed)
+        self.assertEqual(removed, base)
 
     def test_injection_targets_the_last_server_block(self):
         injected = panel._apply_subscription_config_text(
@@ -622,6 +633,20 @@ class AutoPushTests(unittest.TestCase):
         self.assertIsNone(self.data['users'][0].get('sub_url'))
 
 
+    def test_manual_push_does_not_hide_an_nginx_config_failure(self):
+        self.data = opt_in(self.data)
+        manager = Mock()
+        manager.get_client_config.return_value = 'vless://peer-1@entry:443'
+        with patch.object(panel, 'get_ssh', return_value=self.ssh), \
+             patch.object(panel, 'get_protocol_manager', return_value=manager), \
+             patch.object(panel, '_subscription_mask_domain',
+                          return_value='mask.example'), \
+             patch.object(panel, '_apply_subscription_config',
+                          side_effect=RuntimeError('nginx rejected the config')):
+            with self.assertRaisesRegex(RuntimeError,
+                                        'nginx rejected the config'):
+                panel.push_all_subscriptions(self.data)
+
     def test_auto_push_is_silent_when_disabled(self):
         self.data['settings'] = {'subscription': {
             'enabled': False, 'server_uid': 'mask', 'path': 'sub'}}
@@ -687,7 +712,8 @@ class AutoPushTests(unittest.TestCase):
         with patch.object(panel, 'get_ssh', return_value=self.ssh), \
              patch.object(panel, 'get_protocol_manager', return_value=fake_manager()), \
              patch.object(panel, '_subscription_mask_domain',
-                          return_value='mask.example'):
+                          return_value='mask.example'), \
+             patch.object(panel, '_apply_subscription_config', return_value=True):
             outcome = panel.push_all_subscriptions(self.data)
 
         self.assertEqual(outcome['pushed'], [])
@@ -867,6 +893,19 @@ class SubscriptionEndpointsTests(unittest.TestCase):
              patch.object(panel, '_check_admin', lambda request: True):
             self.assertTrue(panel.api_subscription_status(self.request())['include_awg'])
 
+    def test_status_offers_an_explicit_shadowrocket_url(self):
+        data = opt_in(state())
+        data['users'][0]['sub_token'] = 'a' * 32
+        with patch.object(panel, 'load_data', return_value=data), \
+             patch.object(panel, '_check_admin', lambda request: True), \
+             patch.object(panel, '_subscription_mask_domain',
+                          return_value='mask.example'):
+            result = panel.api_subscription_status(self.request())
+        entry = result['urls'][0]
+        self.assertEqual(entry['url'], 'https://mask.example/sub/' + 'a' * 32)
+        self.assertEqual(entry['shadowrocket_url'],
+                         entry['url'] + '.shadowrocket')
+
     def test_endpoints_require_admin(self):
         data = state()
         with patch.object(panel, 'load_data', return_value=data), \
@@ -975,6 +1014,8 @@ class SubscriptionSettingsTemplateTests(unittest.TestCase):
         # and it is what the save request sends
         self.assertIn("include_awg: document.getElementById('sub_include_awg').checked",
                       source)
+        self.assertIn('Shadowrocket: ${row.shadowrocket_url}', source)
+        self.assertIn('shadowrocket_url: u.shadowrocket_url', source)
 
 
 class SettingsPageRenderTests(unittest.TestCase):
