@@ -112,6 +112,10 @@ class GeneratedConfigTests(unittest.TestCase):
         self.assertIn('flush_interval -1', config)
         self.assertIn('root * /srv', config)
         self.assertIn('https://vpn.example.com:8443{uri}', config)
+        self.assertIn(':443 {', config)
+        self.assertIn('handle @naive {', config)
+        self.assertIn('reverse_proxy h2c://127.0.0.1:8080', config)
+        self.assertIn('handle {\n        respond 404\n    }', config)
 
     def test_bootstrap_user_is_not_counted_or_visible(self):
         manager = NaiveManager(FakeSSH())

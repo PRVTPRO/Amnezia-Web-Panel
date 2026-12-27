@@ -286,6 +286,21 @@ http://{domain} {{
     root * /srv
     file_server
 }}
+
+# A regular HTTP/2 CONNECT uses the destination as :authority, not the proxy
+# domain. Route those requests explicitly; a host-only site block would return
+# an empty 200 without ever passing authentication and traffic to sing-box.
+:443 {{
+    @naive method CONNECT
+    handle @naive {{
+        reverse_proxy h2c://127.0.0.1:8080 {{
+            flush_interval -1
+        }}
+    }}
+    handle {{
+        respond 404
+    }}
+}}
 """
 
     @staticmethod
