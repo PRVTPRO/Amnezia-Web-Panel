@@ -281,6 +281,9 @@ http://{domain} {{
 {domain} {{
     @naive method CONNECT
     reverse_proxy @naive h2c://127.0.0.1:8080 {{
+        # Caddy strips hop-by-hop Proxy-Authorization before proxying.
+        # Restore it from the original request for sing-box authentication.
+        header_up Proxy-Authorization {{http.request.header.Proxy-Authorization}}
         flush_interval -1
     }}
     root * /srv
@@ -294,6 +297,7 @@ http://{domain} {{
     @naive method CONNECT
     handle @naive {{
         reverse_proxy h2c://127.0.0.1:8080 {{
+            header_up Proxy-Authorization {{http.request.header.Proxy-Authorization}}
             flush_interval -1
         }}
     }}

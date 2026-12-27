@@ -116,6 +116,10 @@ class GeneratedConfigTests(unittest.TestCase):
         self.assertIn('handle @naive {', config)
         self.assertIn('reverse_proxy h2c://127.0.0.1:8080', config)
         self.assertIn('handle {\n        respond 404\n    }', config)
+        self.assertEqual(
+            config.count(
+                'header_up Proxy-Authorization {http.request.header.Proxy-Authorization}'),
+            2)
 
     def test_bootstrap_user_is_not_counted_or_visible(self):
         manager = NaiveManager(FakeSSH())
