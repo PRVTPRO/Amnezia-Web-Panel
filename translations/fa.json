@@ -109,7 +109,7 @@
   "xray_vless_enc_install": "VLESS Encryption + Vision (پیشنهادی)",
   "xray_vless_enc_install_hint": "برای نمونه‌های جدید XHTTP به‌صورت پیش‌فرض فعال است تا اندازه‌های دست‌دهی TLS درون تونل کمتر قابل پیش‌بینی باشند. کلاینت به‌روز Xray-core لازم است؛ برای کلاینت‌های ناسازگار می‌توانید آن را غیرفعال کنید.",
   "subscription_title": "اشتراک‌ها (Xray / NaiveProxy / AmneziaWG)",
-  "subscription_desc": "لینک‌های Xray و NaiveProxy هر کاربر را به‌صورت فایل base64 در ریشه html سرور ماسک NGINX قرار می‌دهد. Shadowrocket قالب HTTPS سازگار NaiveProxy را خودکار از همان URL دریافت می‌کند. AmneziaWG با گزینه پایین افزوده می‌شود؛ خود پنل دست‌نیافتنی می‌ماند.",
+  "subscription_desc": "لینک‌های Xray و NaiveProxy هر کاربر را به‌صورت فایل base64 در ریشه html سرور ماسک NGINX قرار می‌دهد. Shadowrocket قالب HTTP/2 سازگار NaiveProxy را خودکار از همان URL دریافت می‌کند. AmneziaWG با گزینه پایین افزوده می‌شود؛ خود پنل دست‌نیافتنی می‌ماند.",
   "subscription_enable": "فعال‌سازی قابلیت اشتراک",
   "subscription_include_awg": "افزودن AmneziaWG به اشتراک‌ها",
   "subscription_include_awg_hint": "همهٔ کلاینت‌ها لینک AmneziaWG را نمی‌فهمند؛ برای نمونه در YPtun کار می‌کند.",

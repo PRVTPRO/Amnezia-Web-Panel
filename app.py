@@ -18375,6 +18375,22 @@ def _subscription_connection_link(ssh, server, conn, instance_names):
             else config + '#' + fragment)
 
 
+def shadowrocket_naive_link(link):
+    """Convert a NaiveProxy URI to Shadowrocket's HTTP/2 share-link form.
+
+    Shadowrocket base64-encodes the complete ``user:pass@host:port`` authority,
+    rather than accepting the literal credentials used by ``naive+https://``.
+    Keep the original percent escapes intact so reserved characters in the
+    credentials remain unambiguous after Shadowrocket decodes the authority.
+    """
+    parts = urllib.parse.urlsplit(link)
+    if parts.scheme != 'naive+https':
+        return link
+    authority = base64.b64encode(parts.netloc.encode('utf-8')).decode('ascii')
+    return urllib.parse.urlunsplit((
+        'http2', authority.rstrip('='), '', parts.query, parts.fragment))
+
+
 def push_user_subscription(data, user, sub_settings, nginx_server):
     """Build the user's link list and write the base64 file into the mask
     html root. One SSH hop per entry server (the live config is the link
@@ -18410,12 +18426,10 @@ def push_user_subscription(data, user, sub_settings, nginx_server):
         raise RuntimeError('no links collected: '
                            + ('; '.join(errors) or 'no connections to carry'))
     payload = base64.b64encode('\n'.join(links).encode()).decode()
-    # Shadowrocket imports NaiveProxy as an HTTPS proxy, while other clients
-    # use the explicit naive+https scheme. Keep one public token and let the
-    # NGINX mask select this alternate representation by User-Agent.
-    shadowrocket_links = [
-        re.sub(r'^naive\+https://', 'https://', link) for link in links
-    ]
+    # Shadowrocket imports NaiveProxy as HTTP/2, while other clients use the
+    # explicit naive+https scheme. Keep one public token and let the NGINX mask
+    # select this alternate representation by User-Agent.
+    shadowrocket_links = [shadowrocket_naive_link(link) for link in links]
     shadowrocket_payload = base64.b64encode(
         '\n'.join(shadowrocket_links).encode()).decode()
     sub_dir = f"{NginxManager.HTML_DIR}/{sub_settings['path']}"

@@ -250,7 +250,7 @@ class SubscriptionPushTests(unittest.TestCase):
         self.assertEqual(shadow_path, f"{NginxManager.HTML_DIR}/sub/{token}.shadowrocket")
         self.assertEqual(base64.b64decode(shadow_content).decode(), decoded)
 
-    def test_push_gives_shadowrocket_only_the_naive_https_scheme(self):
+    def test_push_gives_shadowrocket_a_base64_http2_naive_link(self):
         user = self.data['users'][0]
         self.data['servers'][1]['protocols']['naive'] = {
             'public_host': 'public.example'}
@@ -262,7 +262,8 @@ class SubscriptionPushTests(unittest.TestCase):
 
         def config(protocol, client_id, host, port, **kwargs):
             if protocol == 'naive':
-                return 'naive+https://alice:secret@entry.example:443#old-note'
+                return ('naive+https://alice:p%3Aa%2Fss%40word'
+                        '@entry.example:443#old-note')
             return 'vless://peer-1@entry:443?type=tcp#old-note'
 
         manager.get_client_config = Mock(side_effect=config)
@@ -283,9 +284,16 @@ class SubscriptionPushTests(unittest.TestCase):
         self.assertTrue(generic[0].startswith('vless://'))
         self.assertEqual(shadowrocket[0], generic[0])
         self.assertTrue(generic[1].startswith(
-            'naive+https://alice:secret@entry.example:443#'))
-        self.assertEqual(shadowrocket[1], generic[1].replace(
-            'naive+https://', 'https://', 1))
+            'naive+https://alice:p%3Aa%2Fss%40word@entry.example:443#'))
+        generic_naive = urllib.parse.urlsplit(generic[1])
+        shadow_naive = urllib.parse.urlsplit(shadowrocket[1])
+        self.assertEqual(shadow_naive.scheme, 'http2')
+        self.assertNotIn('@', shadow_naive.netloc)
+        encoded_authority = shadow_naive.netloc
+        decoded_authority = base64.b64decode(
+            encoded_authority + '=' * (-len(encoded_authority) % 4)).decode()
+        self.assertEqual(decoded_authority, generic_naive.netloc)
+        self.assertEqual(shadow_naive.fragment, generic_naive.fragment)
         self.assertEqual(self.uploads[0][1],
                          f"{NginxManager.HTML_DIR}/sub/{token}")
         self.assertEqual(self.uploads[1][1],

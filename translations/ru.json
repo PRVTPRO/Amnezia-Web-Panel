@@ -110,7 +110,7 @@
   "xray_vless_enc_install": "VLESS Encryption + Vision (рекомендуется)",
   "xray_vless_enc_install_hint": "Включено по умолчанию для новых XHTTP-инстансов: делает размеры вложенного TLS-рукопожатия менее предсказуемыми. Нужен свежий клиент на Xray-core; для несовместимых клиентов можно выключить.",
   "subscription_title": "Подписки (Xray / NaiveProxy / AmneziaWG)",
-  "subscription_desc": "Собирает ссылки Xray и NaiveProxy в base64-файлы в html-корне NGINX-маски. Shadowrocket автоматически получает совместимый HTTPS-формат NaiveProxy по тому же URL. AmneziaWG добавляется отдельной галочкой ниже; сама панель остаётся недостижимой.",
+  "subscription_desc": "Собирает ссылки Xray и NaiveProxy в base64-файлы в html-корне NGINX-маски. Shadowrocket автоматически получает совместимый HTTP/2-формат NaiveProxy по тому же URL. AmneziaWG добавляется отдельной галочкой ниже; сама панель остаётся недостижимой.",
   "subscription_enable": "Включить функционал подписки",
   "subscription_include_awg": "Добавлять AmneziaWG в подписки",
   "subscription_include_awg_hint": "Ссылки AmneziaWG понимают не все клиенты — работает, например, в YPtun.",

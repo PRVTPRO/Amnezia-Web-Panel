@@ -109,7 +109,7 @@
   "xray_vless_enc_install": "VLESS Encryption + Vision (recommandé)",
   "xray_vless_enc_install_hint": "Activé par défaut pour les nouvelles instances XHTTP afin de rendre les négociations TLS encapsulées moins prévisibles. Nécessite un client Xray-core à jour ; désactivez cette option pour les clients incompatibles.",
   "subscription_title": "Abonnements (Xray / NaiveProxy / AmneziaWG)",
-  "subscription_desc": "Pousse les liens Xray et NaiveProxy en fichiers base64 dans la racine html du serveur masque NGINX. Shadowrocket reçoit automatiquement le format HTTPS NaiveProxy compatible à la même URL. AmneziaWG peut être ajouté ci-dessous ; le panneau reste inaccessible.",
+  "subscription_desc": "Pousse les liens Xray et NaiveProxy en fichiers base64 dans la racine html du serveur masque NGINX. Shadowrocket reçoit automatiquement le format HTTP/2 NaiveProxy compatible à la même URL. AmneziaWG peut être ajouté ci-dessous ; le panneau reste inaccessible.",
   "subscription_enable": "Activer la fonctionnalité d'abonnement",
   "subscription_include_awg": "Inclure AmneziaWG dans les abonnements",
   "subscription_include_awg_hint": "Tous les clients ne comprennent pas les liens AmneziaWG : cela fonctionne, par exemple, avec YPtun.",
