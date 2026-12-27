@@ -115,6 +115,27 @@ class GoldenBuilderTests(unittest.TestCase):
         self.assertNotIn('disable_ipv6', AWGManager._docker_run_cmd('amnezia-awg', 'amnezia-awg', '55424', False))
 
     @unittest.skipUnless(shutil.which('bash'), 'bash not available')
+    def test_tc_apply_body_succeeds_for_an_ipv4_only_limit_row(self):
+        """An IPv4-only row must not turn a successful apply into an error."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = tmp.replace('\\', '/')
+            bw = tmp + '/bwlimits'
+            with open(bw, 'w', encoding='utf-8') as f:
+                f.write('10.8.1.9 - 8\n')
+            calls = tmp + '/tc.calls'
+            body = AWGManager._tc_apply_body(bw, tmp + '/awg0.conf')
+            script = (
+                "tc() { printf '%s\\n' \"$*\" >> " + calls + "; return 0; }\n"
+                "ip() { return 0; }\n"
+                + body
+            )
+            result = subprocess.run(['bash', '-c', script],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(calls, encoding='utf-8') as f:
+                self.assertEqual(len(f.readlines()), 7)
+
+    @unittest.skipUnless(shutil.which('bash'), 'bash not available')
     def test_start_scripts_parse_as_bash(self):
         for proto in ('awg', 'awg3', 'awg_legacy'):
             with tempfile.NamedTemporaryFile('w', suffix='.sh', delete=False) as f:

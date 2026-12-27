@@ -191,6 +191,9 @@ while read -r ip4 ip6 mbps; do
   tc filter add dev $IFACE parent ffff: protocol ip u32 match ip src $ip4/32 police rate ${kbit}kbit burst 64k drop 2>/dev/null
   [ "$ip6" != "-" ] && [ -n "$ip6" ] && tc filter add dev $IFACE parent ffff: protocol ipv6 u32 match ip6 src $ip6/128 police rate ${kbit}kbit burst 64k drop 2>/dev/null
 done < "$BW"
+# An IPv4-only row leaves the optional IPv6 guard returning 1, so the loop
+# can finish with status 1 even though every limit was applied.
+exit 0
 
 )
 fi

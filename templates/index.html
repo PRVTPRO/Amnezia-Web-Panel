@@ -173,11 +173,11 @@
 
             {% if cheburcheck_enabled %}
             <div class="server-alerts" id="server-alerts-{{ loop.index0 }}" style="margin-top: var(--space-sm);">
-                <div id="chebur-alert-{{ loop.index0 }}" style="display:none;"></div>
+                <div id="chebur-alert-{{ loop.index0 }}"><button type="button" class="btn btn-danger btn-sm alert-slot-placeholder" style="width:100%;" disabled aria-hidden="true" tabindex="-1">&nbsp;</button></div>
             </div>
             {% endif %}
             {% if torrent_plugin_servers and torrent_plugin_servers[loop.index0] %}
-            <div class="server-alerts tp-alert" id="torrent-alert-{{ loop.index0 }}"></div>
+            <div class="server-alerts tp-alert" id="torrent-alert-{{ loop.index0 }}"><button type="button" class="btn btn-danger btn-sm tp-alert__btn alert-slot-placeholder" disabled aria-hidden="true" tabindex="-1">&nbsp;</button></div>
             {% endif %}
 
             <div class="server-actions">
@@ -997,6 +997,10 @@
         }
     }
 
+    // Invisible placeholder with the same box as a real alert button: the
+    // slot height is reserved from first paint and never shifts the card.
+    const ALERT_PLACEHOLDER = '<button type="button" class="btn btn-danger btn-sm alert-slot-placeholder" style="width:100%;" disabled aria-hidden="true" tabindex="-1">&nbsp;</button>';
+
     // Ban badge per server card, fed from the cached cheburcheck flags.
     async function loadCheburcheckFlags() {
         try {
@@ -1015,18 +1019,17 @@
                         : `🚫 ${_('cheburcheck_ban_badge')}${extra}`;
                     el.innerHTML = `<button class="btn btn-danger btn-sm" style="width:100%; font-weight:700"
                         onclick="location.href='/server/${id}'">${label}</button>`;
-                    el.style.display = '';
                 } else if ((f.remarks || 0) > 0) {
                     const remarks = f.remarks;
                     el.innerHTML = `<button class="btn btn-secondary btn-sm" style="width:100%;"
                         onclick="location.href='/server/${id}'">⚠️ ${_('cheburcheck_remarks_badge')} (${remarks})</button>`;
-                    el.style.display = '';
                 } else if (f.scan_mode === 'static_only') {
                     // Без API-токена пробы не идут: честно называем режим,
                     // вместо жёлтого «Неизвестно» (это не поломка).
                     el.innerHTML = `<button class="btn btn-secondary btn-sm" style="width:100%;"
                         onclick="location.href='/server/${id}'">ℹ️ ${_('cheburcheck_static_only')}</button>`;
-                    el.style.display = '';
+                } else {
+                    el.innerHTML = ALERT_PLACEHOLDER;
                 }
             }
         } catch (e) {

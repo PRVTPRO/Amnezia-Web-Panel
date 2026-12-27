@@ -324,15 +324,16 @@ sys.exit(2)
 '''
 
 DOCKER_STUB = '''#!/usr/bin/env bash
+if [ -n "${DOCKER_LOG:-}" ]; then echo "$*" >> "$DOCKER_LOG"; fi
 case "$*" in
     *FirewallBackend.Driver*)
         if [ "${FAKE_DOCKER_RC:-0}" != "0" ]; then exit "${FAKE_DOCKER_RC}"; fi
-        printf '%s\\n' "${FAKE_DOCKER_DRIVER:-}"
+        printf '%s\\n' "${FAKE_DOCKER_DRIVER-iptables}"
         exit 0
         ;;
     *ServerVersion*|*info*)
         if [ "${FAKE_DOCKER_INFO_RC:-0}" != "0" ]; then exit "${FAKE_DOCKER_INFO_RC}"; fi
-        printf '%s\\n' "${FAKE_DOCKER_VERSION:-27.0.0}"
+        printf '%s\\n' "${FAKE_DOCKER_VERSION:-28.1.1}"
         exit 0
         ;;
     *) exit 0 ;;
@@ -390,6 +391,21 @@ exit 0
 '''
 
 CURL_STUB = '''#!/usr/bin/env bash
+if [ -n "${CURL_LOG:-}" ]; then echo "$*" >> "$CURL_LOG"; fi
+case "$*" in
+    *--unix-socket*http://localhost/info*)
+        [ "${CURL_API_ENABLE:-0}" = "1" ] || exit 2
+        if [ -n "${CURL_FAIL_AFTER_FILE:-}" ] && [ -e "$CURL_FAIL_AFTER_FILE" ] \\
+           && [ ! -e "${CURL_FAIL_COUNTER_FILE:-/nonexistent}" ]; then
+            : > "${CURL_FAIL_COUNTER_FILE:-/nonexistent}"
+            exit "${CURL_FAIL_FIRST_RC:-7}"
+        fi
+        rc="${CURL_API_RC:-0}"
+        [ "$rc" = "0" ] || exit "$rc"
+        printf '%s' "${CURL_API_JSON:-}"
+        exit 0
+        ;;
+esac
 out=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -585,6 +601,8 @@ class Sandbox:
             'BASELINE_FILE': str(self.conf / 'baseline'),
             'UPDATE_STATUS_FILE': str(self.conf / 'update_status'),
             'ENSURE_STATUS_FILE': str(self.tmp / 'ensure.status'),
+            'LOGROTATE_FILE': str(self.tmp / 'logrotate-rkn-extra-block'),
+            'DOCKER_CACHE_FILE': str(self.tmp / 'docker-layer.cache'),
             'CACHE_DIR': str(self.cache),
             'SETS_DUMP': str(self.cache / 'sets.dump'),
             'CACHE_MAP': str(self.cache / 'nets.map'),
@@ -710,6 +728,7 @@ esac
             export CONF_DIR="%s" STATE_FILE="%s" LOG_STATE_FILE="%s" LOG_FILE="%s"
             export LOCK_FILE="%s" CONFIG_FILE="%s" LAST_ERROR_FILE="%s" BASELINE_FILE="%s"
             export UPDATE_STATUS_FILE="%s" ENSURE_STATUS_FILE="%s"
+            export LOGROTATE_FILE="%s" DOCKER_CACHE_FILE="%s"
             export CACHE_DIR="%s" SETS_DUMP="%s" CACHE_MAP="%s" MANIFEST="%s"
             export UNIT_SERVICE="%s" UNIT_TIMER="%s" SBIN_DIR="%s" BACKUP_ROOT="%s"
             export SCAN_LOG="%s" DATA_DIR="%s" IPT_STATE="%s" IPSET_STATE="%s"
@@ -719,6 +738,7 @@ esac
             self.bin, self.conf, self.conf / 'state', self.conf / 'log_state', self.log,
             self.tmp / 'rkn.lock', self.conf / 'config', self.conf / 'last_error',
             self.conf / 'baseline', self.conf / 'update_status', self.tmp / 'ensure.status',
+            self.tmp / 'logrotate-rkn-extra-block', self.tmp / 'docker-layer.cache',
             self.cache, self.cache / 'sets.dump', self.cache / 'nets.map', self.cache / 'manifest.json',
             self.units / 'rkn-extra-block.service', self.units / 'rkn-extra-block.timer',
             self.sbin, self.backups, self.tmp / 'rkn-scans.json', self.data,
@@ -819,14 +839,20 @@ class SandboxCase(unittest.TestCase):
 class BackendClassificationTests(SandboxCase):
     def test_docker_driver_values(self):
         cases = [
-            ('', '0', 'iptables', {}),                 # missing field, modern daemon
+            ('', '0', 'unknown', {}),                 # modern daemon: missing field is fail-closed
+            ('', '0', 'iptables', {'FAKE_DOCKER_VERSION': '20.10.24'}),  # old daemon: missing field = iptables
+            ('', '0', 'iptables', {'FAKE_DOCKER_VERSION': '26.1.5+dfsg1'}),  # pre-FirewallBackend Docker 26
             ('nftables', '0', 'unsupported', {}),
             ('nftables+firewalld', '0', 'unsupported', {}),
             ('iptables+firewalld', '0', 'iptables', {}),
             ('iptables-legacy', '0', 'iptables', {}),
             ('iptables', '0', 'iptables', {}),
-            # old Docker: template fails, daemon answers => iptables
-            ('', '1', 'iptables', {'FAKE_DOCKER_INFO_RC': '0'}),
+            # old Docker (<28): template fails, daemon answers with old version => iptables
+            ('', '1', 'iptables', {'FAKE_DOCKER_INFO_RC': '0', 'FAKE_DOCKER_VERSION': '20.10.24'}),
+            ('', '1', 'iptables', {'FAKE_DOCKER_INFO_RC': '0', 'FAKE_DOCKER_VERSION': '26.1.5+dfsg1'}),
+            # modern Docker (>=28): fail-closed unknown, not legacy iptables
+            ('', '1', 'unknown', {'FAKE_DOCKER_INFO_RC': '0'}),
+            ('', '1', 'unknown', {'FAKE_DOCKER_INFO_RC': '0', 'FAKE_DOCKER_VERSION': ''}),
             # daemon really down
             ('', '1', 'unknown', {'FAKE_DOCKER_INFO_RC': '1'}),
         ]
@@ -837,8 +863,93 @@ class BackendClassificationTests(SandboxCase):
                 proc = self.sb.driver('docker_layer', env=env)
                 self.assertEqual(proc.stdout.strip(), expected, proc.stderr)
 
+    def _api_layer(self, payload, extra=None):
+        env = {'CURL_API_ENABLE': '1', 'CURL_API_JSON': payload}
+        if extra:
+            env.update(extra)
+        return self.sb.driver('docker_layer', env=env)
+
+    def test_api_info_classification_matrix(self):
+        def info(ver, driver=None, api='1.48', extra=None):
+            d = {'ServerVersion': ver, 'ApiVersion': api, 'Driver': 'overlay2'}
+            if driver is not None:
+                d['FirewallBackend'] = {'Driver': driver}
+            if extra:
+                d.update(extra)
+            return json.dumps(d)
+
+        cases = [
+            (info('20.10.24', api='1.41'), 'iptables'),
+            (info('20.10.24', None, api='1.41'), 'iptables'),
+            (info('20.10.24', '', api='1.41'), 'iptables'),
+            (info('26.1.5+dfsg1', None, api='1.45'), 'iptables'),
+            (info('28.1.1', None), 'unknown'),
+            (info('28.1.1', ''), 'unknown'),
+            (info('28.1.1', 'iptables'), 'iptables'),
+            (info('28.1.1', 'iptables-legacy'), 'iptables'),
+            (info('28.1.1', 'iptables+firewalld'), 'iptables'),
+            (info('28.1.1', 'nftables'), 'unsupported'),
+            (info('28.1.1', 'nftables+firewalld'), 'unsupported'),
+            (info('28.1.1', 'weird'), 'unknown'),
+            (json.dumps({'ServerVersion': '28.1.1', 'ApiVersion': '1.48', 'FirewallBackend': None}), 'unknown'),
+            (json.dumps({'ServerVersion': '28.1.1', 'ApiVersion': '1.48', 'FirewallBackend': {'Driver': None}}), 'unknown'),
+            ('{not json', 'unknown'),
+            ('', 'unknown'),
+        ]
+        for payload, expected in cases:
+            with self.subTest(payload=payload):
+                proc = self._api_layer(payload)
+                self.assertEqual(proc.stdout.strip(), expected, proc.stderr)
+
+    def test_api_failure_is_unknown_without_cli_fallback(self):
+        dlog = self.sb.tmp / 'docker.log'
+        clog = self.sb.tmp / 'curl.log'
+        for rc in ('7', '22', '28'):
+            if dlog.exists(): dlog.unlink()
+            if clog.exists(): clog.unlink()
+            proc = self._api_layer('{}', {'CURL_API_RC': rc,
+                                          'DOCKER_LOG': str(dlog), 'CURL_LOG': str(clog)})
+            self.assertEqual(proc.stdout.strip(), 'unknown', proc.stderr)
+            self.assertFalse(dlog.exists() and dlog.read_text(encoding='utf-8').strip(),
+                             'CLI fallback must not run after definitive API failure')
+            self.assertIn('--noproxy *', clog.read_text(encoding='utf-8'))
+
+    def test_old_curl_falls_back_to_cli(self):
+        # CURL_API_ENABLE=0 имитирует старый curl без --unix-socket (rc=2) → CLI.
+        dlog = self.sb.tmp / 'docker.log'
+        env = {'CURL_API_ENABLE': '0', 'FAKE_DOCKER_DRIVER': 'nftables',
+               'DOCKER_LOG': str(dlog)}
+        proc = self.sb.driver('docker_layer', env=env)
+        self.assertEqual(proc.stdout.strip(), 'unsupported', proc.stderr)
+        self.assertTrue(dlog.read_text(encoding='utf-8').strip())
+
+    def test_docker_host_and_context_handling(self):
+        dlog = self.sb.tmp / 'docker.log'
+        clog = self.sb.tmp / 'curl.log'
+        env = {'CURL_API_ENABLE': '1',
+               'CURL_API_JSON': json.dumps({'ServerVersion': '28.1.1', 'ApiVersion': '1.48',
+                                            'FirewallBackend': {'Driver': 'iptables'}}),
+               'DOCKER_HOST': 'unix:///custom/docker.sock',
+               'CURL_LOG': str(clog), 'DOCKER_LOG': str(dlog)}
+        proc = self.sb.driver('docker_layer', env=env)
+        self.assertEqual(proc.stdout.strip(), 'iptables', proc.stderr)
+        self.assertIn('--unix-socket /custom/docker.sock', clog.read_text(encoding='utf-8'))
+        self.assertFalse(dlog.exists() and dlog.read_text(encoding='utf-8').strip())
+        for extra in ({'DOCKER_HOST': 'tcp://192.0.2.1:2375'},
+                      {'DOCKER_CONTEXT': 'remote'}):
+            if dlog.exists(): dlog.unlink()
+            if clog.exists(): clog.unlink()
+            e = {'CURL_API_ENABLE': '1', 'FAKE_DOCKER_DRIVER': 'iptables',
+                 'DOCKER_LOG': str(dlog), 'CURL_LOG': str(clog)}
+            e.update(extra)
+            proc = self.sb.driver('docker_layer', env=e)
+            self.assertEqual(proc.stdout.strip(), 'iptables', proc.stderr)
+            self.assertTrue(dlog.read_text(encoding='utf-8').strip(),
+                            'non-unix DOCKER_HOST/DOCKER_CONTEXT must use CLI')
+            self.assertFalse(clog.exists() and clog.read_text(encoding='utf-8').strip())
+
     def test_no_docker_is_absent(self):
-        proc = self.sb.run_code('PATH="$SANDBOX/empty"; docker_layer')
+        proc = self.sb.run_code('reset_backend_cache; PATH="$SANDBOX/empty"; docker_layer')
         self.assertEqual(proc.stdout.strip(), 'absent', proc.stderr)
 
 
@@ -937,7 +1048,8 @@ class TopologyTests(SandboxCase):
 
     def test_old_docker_without_firewallbackend_is_iptables(self):
         self._docker_host()
-        env = {'FAKE_DOCKER_RC': '1', 'FAKE_DOCKER_INFO_RC': '0'}
+        env = {'FAKE_DOCKER_RC': '1', 'FAKE_DOCKER_INFO_RC': '0',
+               'FAKE_DOCKER_VERSION': '20.10.24'}
         self.assert_rc(self.sb.driver('cmd_on', env=env), 0)
         self.assert_rc(self.sb.driver('cmd_verify', env=env), 0)
         status = self.sb.driver('cmd_status', env=env)
@@ -1295,6 +1407,19 @@ class UnitsTests(unittest.TestCase):
         service = ENSURE_SERVICE.read_text(encoding='utf-8')
         self.assertIn('ensure-jumps', service)
         self.assertNotIn('Restart=', service)
+        self.assertIn('After=rkn-extra-block.service', service)
+        self.assertNotIn('[Install]', service)
+        self.assertNotIn('WantedBy=multi-user.target', service)
+
+    def test_installer_and_repair_do_not_enable_ensure_service(self):
+        installer = INSTALL.read_text(encoding='utf-8')
+        self.assertNotIn('systemctl enable rkn-extra-block-ensure.service', installer)
+        self.assertIn('systemctl disable rkn-extra-block-ensure.service', installer)
+        script = SCRIPT.read_text(encoding='utf-8')
+        self.assertNotIn('systemctl enable rkn-extra-block-ensure.service', script)
+        self.assertIn('systemctl disable rkn-extra-block-ensure.service', script)
+        self.assertIn('flock -w "$wait" 9', script)
+        self.assertIn('lock_try || exit 0', script)
 
     def test_base_units_still_match_embedded_copies(self):
         self.assertEqual(
@@ -1340,6 +1465,25 @@ class BootTests(SandboxCase):
         self.assertIn('rc=0', proc.stdout, proc.stderr)
         self.assertIn('in4=2', proc.stdout)
 
+    def test_boot_probes_docker_once_despite_list_update(self):
+        self.assertIn('cache_rc=0', self.sb.run_code(SEED_CACHE).stdout)
+        self.sb.set_sets({})
+        (self.sb.conf / 'state').write_text('on', encoding='utf-8')
+        self.sb.set_ipt({'INPUT': [], 'OUTPUT': [],
+                         'FORWARD': [['-j', 'DOCKER-USER']], 'DOCKER-USER': []})
+        clog = self.sb.tmp / 'curl.log'
+        env = {'CURL_API_ENABLE': '1',
+               'CURL_API_JSON': json.dumps({'ServerVersion': '28.1.1', 'ApiVersion': '1.48',
+                                            'FirewallBackend': {'Driver': 'iptables'}}),
+               'CURL_LOG': str(clog), 'CURL_FAIL': '1'}
+        proc = self.sb.run_code(
+            'rm -f "$CURL_LOG"; reset_backend_cache; cmd_boot >/dev/null 2>&1; echo "rc=$?"',
+            env=env)
+        self.assertEqual(proc.stdout.strip(), 'rc=0', proc.stdout + proc.stderr)
+        info = [l for l in clog.read_text(encoding='utf-8').splitlines()
+                if l.strip() and '--unix-socket' in l and 'localhost/info' in l]
+        self.assertEqual(len(info), 1, info)
+
 
 class EnsureTests(SandboxCase):
     def test_ensure_returns_zero_and_records_missing_lists(self):
@@ -1352,6 +1496,7 @@ class EnsureTests(SandboxCase):
         self.assertIn('lists_missing', proc.stdout)
 
     def test_ensure_returns_zero_on_backend_error(self):
+        (self.sb.conf / 'state').write_text('on', encoding='utf-8')
         self.sb.add_legacy()
         chains = {'INPUT': [], 'OUTPUT': [],
                   'FORWARD': [['-j', 'DOCKER-USER']], 'DOCKER-USER': []}
@@ -1362,6 +1507,139 @@ class EnsureTests(SandboxCase):
             env={'FAKE_DOCKER_DRIVER': 'iptables'})
         self.assertIn('rc=0', proc.stdout, proc.stderr)
         self.assertIn('backend_ambiguous', proc.stdout)
+
+    def _ready_docker_host(self):
+        self.sb.set_ipt({'INPUT': [], 'OUTPUT': [],
+                         'FORWARD': [['-j', 'DOCKER-USER']], 'DOCKER-USER': []})
+        self.sb.set_sets(sets_payload())
+
+    def _api_env(self, clog, dlog):
+        return {'CURL_API_ENABLE': '1',
+                'CURL_API_JSON': json.dumps({'ServerVersion': '28.1.1', 'ApiVersion': '1.48',
+                                             'FirewallBackend': {'Driver': 'iptables'}}),
+                'CURL_LOG': str(clog), 'DOCKER_LOG': str(dlog)}
+
+    def test_ensure_fast_path_does_not_probe_docker(self):
+        self._ready_docker_host()
+        clog = self.sb.tmp / 'curl.log'; dlog = self.sb.tmp / 'docker.log'
+        env = self._api_env(clog, dlog)
+        self.assert_rc(self.sb.driver('cmd_on', env=env), 0)
+        proc = self.sb.run_code(
+            'rm -f "$CURL_LOG" "$DOCKER_LOG"; reset_backend_cache; '
+            'cmd_ensure_jumps; echo "rc=$?"; cat "$ENSURE_STATUS_FILE"', env=env)
+        self.assertIn('rc=0', proc.stdout, proc.stderr)
+        self.assertIn('rc=0 ok', proc.stdout)
+        self.assertFalse(clog.exists() and clog.read_text(encoding='utf-8').strip(),
+                         'fast path must not call curl')
+        self.assertFalse(dlog.exists() and dlog.read_text(encoding='utf-8').strip(),
+                         'fast path must not call docker CLI')
+
+    def test_ensure_one_probe_and_restores_missing_jump(self):
+        self._ready_docker_host()
+        clog = self.sb.tmp / 'curl.log'; dlog = self.sb.tmp / 'docker.log'
+        env = self._api_env(clog, dlog)
+        self.assert_rc(self.sb.driver('cmd_on', env=env), 0)
+        chains = self.sb.get_ipt()['chains']
+        chains['DOCKER-USER'] = []
+        self.sb.set_ipt(chains)
+        proc = self.sb.run_code(
+            'rm -f "$CURL_LOG" "$DOCKER_LOG"; reset_backend_cache; '
+            'cmd_ensure_jumps; echo "rc=$?"; cat "$ENSURE_STATUS_FILE"', env=env)
+        self.assertIn('rc=0 ok', proc.stdout, proc.stderr)
+        self.assertIn(['-j', 'RKN_EXTRA_DOCKER'],
+                      self.sb.get_ipt()['chains']['DOCKER-USER'])
+        curl_lines = [l for l in clog.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual(len(curl_lines), 1, curl_lines)
+        self.assertFalse(dlog.exists() and dlog.read_text(encoding='utf-8').strip())
+
+    def test_ensure_state_off_skips_docker_probe(self):
+        (self.sb.conf / 'state').write_text('off', encoding='utf-8')
+        self.sb.set_ipt({'INPUT': [], 'OUTPUT': [], 'FORWARD': []})
+        clog = self.sb.tmp / 'curl.log'; dlog = self.sb.tmp / 'docker.log'
+        env = self._api_env(clog, dlog)
+        proc = self.sb.run_code(
+            'rm -f "$CURL_LOG" "$DOCKER_LOG"; reset_backend_cache; '
+            'cmd_ensure_jumps; echo "rc=$?"; cat "$ENSURE_STATUS_FILE"', env=env)
+        self.assertIn('rc=0 ok', proc.stdout, proc.stderr)
+        self.assertFalse(clog.exists() and clog.read_text(encoding='utf-8').strip())
+        self.assertFalse(dlog.exists() and dlog.read_text(encoding='utf-8').strip())
+
+    def test_transient_unknown_is_not_cached(self):
+        # In-process: first probe fails (rc 7) -> unknown (not cached),
+        # second succeeds -> iptables (cached), third reuses cache (no curl).
+        self._ready_docker_host()
+        clog = self.sb.tmp / 'curl.log'; dlog = self.sb.tmp / 'docker.log'
+        env = self._api_env(clog, dlog)
+        env.update({'CURL_FAIL_AFTER_FILE': str(self.sb.tmp / 'curl_arm'),
+                    'CURL_FAIL_COUNTER_FILE': str(self.sb.tmp / 'curl_once.done')})
+        proc = self.sb.run_code(
+            'rm -f "$CURL_LOG" "$DOCKER_LOG" "$SANDBOX/curl_once.done" "$SANDBOX/curl_arm"; '
+            'reset_backend_cache; touch "$SANDBOX/curl_arm"; '
+            'docker_layer > "$SANDBOX/d1"; docker_layer > "$SANDBOX/d2"; docker_layer > "$SANDBOX/d3"; '
+            'echo "d1=$(cat "$SANDBOX/d1") d2=$(cat "$SANDBOX/d2") d3=$(cat "$SANDBOX/d3")"',
+            env=env)
+        self.assertIn('d1=unknown d2=iptables d3=iptables', proc.stdout, proc.stderr)
+        curl_lines = [l for l in clog.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual(len(curl_lines), 2, curl_lines)
+        self.assertFalse(dlog.exists() and dlog.read_text(encoding='utf-8').strip())
+
+    def test_fast_path_rechecks_stale_cache_after_layer_switch(self):
+        self._ready_docker_host()
+        clog = self.sb.tmp / 'curl.log'; dlog = self.sb.tmp / 'docker.log'
+        env = self._api_env(clog, dlog)
+        self.assert_rc(self.sb.driver('cmd_on', env=env), 0)
+        nft_env = dict(env, CURL_API_JSON=json.dumps({
+            'ServerVersion': '28.1.1', 'ApiVersion': '1.48',
+            'FirewallBackend': {'Driver': 'nftables'}}))
+        proc = self.sb.run_code(
+            'printf "iptables 1\\n" > "$DOCKER_CACHE_FILE"; '
+            'rm -f "$CURL_LOG" "$DOCKER_LOG"; reset_backend_cache; '
+            'cmd_ensure_jumps; echo "rc=$?"; cat "$ENSURE_STATUS_FILE"', env=nft_env)
+        self.assertIn('rc=0', proc.stdout, proc.stderr)
+        self.assertNotIn('rc=0 ok', proc.stdout)
+        self.assertIn('verify_failed', proc.stdout)
+        curl_lines = [l for l in clog.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertTrue(curl_lines, 'stale cache must force a new Docker probe')
+        chains = self.sb.get_ipt()['chains']
+        self.assertNotIn(['-j', 'RKN_EXTRA_DOCKER'], chains.get('DOCKER-USER', []))
+        for rule in chains.get('FORWARD', []):
+            self.assertNotIn('RKN_EXTRA_DOCKER', rule)
+            self.assertNotIn('RKN_EXTRA_IN', rule)
+            self.assertNotIn('RKN_EXTRA_OUT', rule)
+
+    def test_repeated_detect_backend_reuses_docker_probe(self):
+        self._ready_docker_host()
+        clog = self.sb.tmp / 'curl.log'; dlog = self.sb.tmp / 'docker.log'
+        env = self._api_env(clog, dlog)
+        proc = self.sb.run_code(
+            'rm -f "$CURL_LOG" "$DOCKER_LOG"; reset_backend_cache; '
+            'detect_backend; detect_backend; detect_backend', env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # 3 вызова detect_backend — один Docker API-запрос, CLI не вызывается.
+        curl_lines = [l for l in clog.read_text(encoding='utf-8').splitlines() if l.strip()]
+        self.assertEqual(len(curl_lines), 1, curl_lines)
+        self.assertFalse(dlog.exists() and dlog.read_text(encoding='utf-8').strip())
+
+
+class LogrotateTests(SandboxCase):
+    def test_write_units_creates_and_backs_up_logrotate(self):
+        path = self.sb.tmp / 'logrotate-rkn-extra-block'
+        proc = self.sb.run_code('write_units; echo "rc=$?"; cat "$LOGROTATE_FILE"')
+        self.assertIn('rc=0', proc.stdout, proc.stderr)
+        self.assertIn('/var/log/rkn-extra-block.log', proc.stdout)
+        self.assertIn('copytruncate', proc.stdout)
+        self.assertTrue(path.exists())
+        self.assertFalse(list(self.sb.tmp.glob('logrotate-rkn-extra-block.bak.*')))
+        # unchanged content is idempotent (no backups)
+        proc = self.sb.run_code('write_units; echo "rc=$?"')
+        self.assertIn('rc=0', proc.stdout, proc.stderr)
+        self.assertFalse(list(self.sb.tmp.glob('logrotate-rkn-extra-block.bak.*')))
+        # changed existing config is backed up before replacement
+        path.write_text('# old config\n', encoding='utf-8')
+        proc = self.sb.run_code('write_units; echo "rc=$?"')
+        self.assertIn('rc=0', proc.stdout, proc.stderr)
+        self.assertIn('/var/log/rkn-extra-block.log', path.read_text(encoding='utf-8'))
+        self.assertEqual(len(list(self.sb.tmp.glob('logrotate-rkn-extra-block.bak.*'))), 1)
 
 
 TAR_OK_STUB = '''#!/usr/bin/env bash
@@ -1426,6 +1704,7 @@ class UninstallArchiveTests(SandboxCase):
         (self.sb.sbin / 'rkn-agent-collect').write_text('x', encoding='utf-8')
         (self.sb.tmp / 'rkn-scans.json').write_text('[]', encoding='utf-8')
         self.sb.log.write_text('log line\n', encoding='utf-8')
+        (self.sb.tmp / 'logrotate-rkn-extra-block').write_text('# logrotate\n', encoding='utf-8')
 
         proc = self.sb.driver('cmd_uninstall', env={'FAKE_DOCKER_DRIVER': 'iptables'})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -1443,6 +1722,7 @@ class UninstallArchiveTests(SandboxCase):
                          archive_member(self.sb.units / 'rkn-extra-block.timer'),
                          archive_member(self.sb.units / 'rkn-agent.service'),
                          archive_member(self.sb.units / 'rkn-agent.timer'),
+                         archive_member(self.sb.tmp / 'logrotate-rkn-extra-block'),
                          'diagnostics/nft.ruleset',
                          'diagnostics/units.txt',
                          'MANIFEST.tsv'):
@@ -1492,6 +1772,7 @@ class RestoreTests(SandboxCase):
                                                       encoding='utf-8')
         (self.sb.sbin / 'rkn-agent-collect').write_text('x', encoding='utf-8')
         (self.sb.tmp / 'rkn-scans.json').write_text('[]', encoding='utf-8')
+        (self.sb.tmp / 'logrotate-rkn-extra-block').write_text('# sentinel\n', encoding='utf-8')
         for name in ('rkn-extra-block.service', 'rkn-extra-block.timer',
                      'rkn-extra-block-ensure.service', 'rkn-extra-block-ensure.timer',
                      'rkn-agent.service', 'rkn-agent.timer'):
@@ -1521,6 +1802,9 @@ class RestoreTests(SandboxCase):
         self.assertTrue((self.sb.cache / 'nets.map').exists())
         self.assertTrue((self.sb.data / 'marker').exists())
         self.assertTrue((self.sb.tmp / 'rkn-scans.json').exists())
+        self.assertTrue((self.sb.tmp / 'logrotate-rkn-extra-block').exists())
+        self.assertIn('/var/log/rkn-extra-block.log',
+                      (self.sb.tmp / 'logrotate-rkn-extra-block').read_text(encoding='utf-8'))
         self.assertTrue((self.sb.units / 'rkn-extra-block.service').exists())
         self.assertTrue((self.sb.units / 'rkn-agent.service').exists())
 
@@ -1768,7 +2052,8 @@ class AtomicChainApplyTests(SandboxCase):
         self.assertFalse([l for l in lines if l.startswith('[iptables-restore]')], lines)
         self.assertFalse([l for l in lines if l.startswith('-F ')], lines)
         self.assertFalse([l for l in lines if l.startswith('-A RKN_EXTRA')], lines)
-        self.assertIn('CHAIN-CURRENT', self._log_text())
+        # CHAIN-CURRENT подавлен: частый одинаковый лог не пишется на каждом ensure
+        self.assertNotIn('CHAIN-CURRENT', self._log_text())
         self.assertEqual(self.sb.get_ipt()['chains'], before)
 
     def test_legacy_backend_uses_legacy_restore(self):

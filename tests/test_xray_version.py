@@ -39,9 +39,9 @@ class XrayVersionTests(unittest.TestCase):
     def test_version_format(self):
         self.assertRegex(XRAY_CORE_VERSION, r'^v\d+\.\d+\.\d+$')
 
-    def test_version_not_older_than_mptcp_fix(self):
+    def test_version_not_older_than_duplicate_get_panic_fix(self):
         parsed = tuple(int(p) for p in XRAY_CORE_VERSION.lstrip('v').split('.'))
-        self.assertGreaterEqual(parsed, (26, 11, 9))
+        self.assertGreaterEqual(parsed, (26, 12, 22))
 
     def test_dockerfile_uses_arg_and_latest_pin(self):
         mgr = XrayManager.__new__(XrayManager)
@@ -51,7 +51,7 @@ class XrayVersionTests(unittest.TestCase):
         mgr.container_name = 'amnezia-xray'
         mgr.image_name = 'amneziavpn/amnezia-xray'
         text = mgr._dockerfile_content()
-        self.assertIn('ARG XRAY_RELEASE="v26.11.9"', text)
+        self.assertIn('ARG XRAY_RELEASE="v26.12.22"', text)
         self.assertIn('ARG XRAY_ARCH="64"', text)
         self.assertIn('releases/download/${XRAY_RELEASE}/Xray-linux-${XRAY_ARCH}.zip', text)
         self.assertNotIn('v26.3.27', text)

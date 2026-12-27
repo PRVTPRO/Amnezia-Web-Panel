@@ -47,6 +47,9 @@ vm.runInContext(FUNCTION,ctx);
  console.log('PASS');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''.replace('FUNCTION', json.dumps(function))
-        result = subprocess.run([shutil.which('node'), '-e', script], capture_output=True, text=True, timeout=20)
+        # stdin avoids the Windows command-line length limit as the real
+        # handler grows; the executed JavaScript remains exactly the same.
+        result = subprocess.run([shutil.which('node'), '-'], input=script,
+                                capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('PASS', result.stdout)

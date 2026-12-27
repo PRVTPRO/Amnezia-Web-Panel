@@ -178,7 +178,7 @@
             const result = await api()(`/api/servers/${context.serverId}/ssh_cooldown`, 'POST', {seconds});
             context.sshCooldown = result.ssh_cooldown_base;
             if (typeof context.onCooldownChange === 'function') context.onCooldownChange(result.ssh_cooldown_base);
-            notify(icon('check', 14), 'success');
+            notify(_('saved'), 'success');
         } catch (error) {
             notify(_('error') + ': ' + error.message, 'error');
         } finally {
@@ -199,7 +199,7 @@
             const result = await api()(`/api/servers/${context.serverId}/peer_poll_interval`, 'POST', {seconds});
             context.peerPollInterval = result.peer_poll_interval;
             if (typeof context.onPollChange === 'function') context.onPollChange(result.peer_poll_interval);
-            notify(icon('check', 14), 'success');
+            notify(_('saved'), 'success');
         } catch (error) {
             notify(_('error') + ': ' + error.message, 'error');
         } finally {

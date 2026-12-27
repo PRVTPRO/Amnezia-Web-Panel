@@ -54,6 +54,65 @@ class ConnectionSortingTests(unittest.TestCase):
         self.assertIn('sensitivity: \'base\'', body)
         self.assertNotIn('localStorage', body)
 
+    def test_handshake_generation_marks_missing_separately_from_now(self):
+        self.assertIn("handshakeAge === null ? ''", self.template)
+        self.assertIn('data-sort-handshake="${handshakeSort}"', self.template)
+        self.assertIn('data-sort-handshake=""', self.template)
+        self.assertNotIn('data-sort-handshake="0"', self.template)
+        self.assertNotIn('handshakeTimestamp', self.template)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node.js required')
+    def test_handshake_missing_zone_sorts_last_in_both_directions(self):
+        start = self.template.index('function parseHandshakeAgo(')
+        end = self.template.index('function formatHandshakeCompact(', start)
+        script = 'const sorting = ' + json.dumps(self.template[start:end]) + ';\n' + '''
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const field = { value: 'handshake', options: [{ value: 'handshake' }] };
+const direction = { value: 'asc' };
+let rows = [];
+const list = {
+    querySelectorAll: () => rows,
+    appendChild: row => { rows = rows.filter(item => item !== row).concat(row); },
+};
+const elements = { connSortField: field, connSortDirection: direction, entityListInner: list };
+const document = {
+    body: { dataset: {} },
+    getElementById: id => elements[id],
+    addEventListener() {},
+    querySelector() {},
+};
+const ctx = vm.createContext({ document, window: {}, protoBase: key => key });
+vm.runInContext(sorting, ctx);
+
+assert.equal(ctx.parseHandshakeAgo(''), null);
+assert.equal(ctx.parseHandshakeAgo('Now'), 0);
+assert.equal(ctx.parseHandshakeAgo('0 seconds ago'), 0);
+assert.equal(ctx.parseHandshakeAgo('1 minute, 20 seconds ago'), 80);
+assert.equal(ctx.parseHandshakeAgo('garbage'), null);
+
+function sortedNames(order) {
+    rows = [
+        { dataset: { sortName: 'two-hours', sortHandshake: '7200' } },
+        { dataset: { sortName: 'peer-10', sortHandshake: '' } },
+        { dataset: { sortName: 'now-peer', sortHandshake: '0' } },
+        { dataset: { sortName: 'peer-2' } },
+        { dataset: { sortName: 'one-minute', sortHandshake: '60' } },
+        { dataset: { sortName: 'alpha-missing', sortHandshake: 'garbage' } },
+    ];
+    direction.value = order;
+    ctx.applyConnectionSort();
+    return rows.map(row => row.dataset.sortName);
+}
+
+assert.deepEqual(sortedNames('asc'),
+    ['now-peer', 'one-minute', 'two-hours', 'alpha-missing', 'peer-2', 'peer-10']);
+assert.deepEqual(sortedNames('desc'),
+    ['two-hours', 'one-minute', 'now-peer', 'alpha-missing', 'peer-2', 'peer-10']);
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     @unittest.skipUnless(shutil.which('node'), 'Node.js required')
     def test_sort_preference_is_restored_per_connection_list(self):
         self.assertEqual(self.template.count('onchange="onConnectionSortChange()"'), 2)

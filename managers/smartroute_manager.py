@@ -47,8 +47,10 @@ SMARTR_INSTANCES = f'{SMARTR_DIR}/instances'
 SMARTR_MIN_PREFIXES = 1000
 # Bumped whenever the generated host payload changes shape; ensure_updater()
 # compares this exact marker, so a new ASNS list only reaches installed hosts
-# after the version moves (v9: the updater now renders all 155 curated ASNs).
-SMARTR_SCRIPT_VERSION = 9
+# after the version moves (v9: the updater now renders all 155 curated ASNs;
+# v10: status.json always ends with a newline and a successful --apply-only
+# refreshes counts and clears a stale apply error).
+SMARTR_SCRIPT_VERSION = 10
 # Автоматический список не должен незаметно потерять заметную часть адресов.
 SMARTR_MIN_COVERAGE = 0.95
 
@@ -2446,9 +2448,10 @@ build_merged() {{
 }}
 
 write_status() {{
-python3 - "$SRC4" "$SRC6" "$ERR" <<'PYEOF'
+python3 - "$SRC4" "$SRC6" "$ERR" "${{1:-}}" <<'PYEOF'
 import json, sys, os, time
 src4, src6, err = sys.argv[1:4]
+mode = sys.argv[4] if len(sys.argv) > 4 else ""
 def count(path):
     try:
         with open(path, encoding="utf-8") as fh:
@@ -2466,20 +2469,26 @@ except Exception:
     doc = {{}}
 # Merge, never replace: nightly aggregate_error/source_warnings must survive
 # a manual "update now" that only refreshes the legacy lists.
-doc.update({{
+update = {{
     "prefixes_v4": merged or base,
     "prefixes_v6": count("{SMARTR_V6}"),
     "base_prefixes_v4": base,
     "asn_prefixes_v4": count("{SMARTR_ASN}"),
     "merged_v4": merged,
     "forced_exit_v4": count("{SMARTR_FORCED}"),
-    "source_v4": src4 or "cached union",
-    "source_v6": src6 or "cached",
-    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     "error": err or None,
-}})
+}}
+if mode != "apply":
+    # apply-only does not fetch a list: keep the last list update timestamp.
+    update.update({{
+        "source_v4": src4 or "cached union",
+        "source_v6": src6 or "cached",
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }})
+doc.update(update)
 with open("{SMARTR_STATUS}", "w", encoding="utf-8") as fh:
     json.dump(doc, fh)
+    fh.write("\\n")
 PYEOF
 }}
 
@@ -2541,10 +2550,11 @@ case "${{1:-}}" in
     # Не трогаем own/exit: touch сделал бы их новее merged и валил бы
     # freshness guard на каждом штатном применении.
     if apply_lists; then
+      write_status apply
       exit 0
     fi
     ERR="apply-only failed"
-    write_status
+    write_status apply
     log "$ERR"
     exit 1
     ;;
@@ -2922,7 +2932,8 @@ def build_host_status_script(marker):
         'echo "${TS:-0}"; date +%s')
     return (
         f'p="{marker}"; '
-        f'cat {SMARTR_STATUS} 2>/dev/null; echo "$p!STATUS $?"; '
+        f'cat {SMARTR_STATUS} 2>/dev/null; rc=$?; '
+        'printf "\\n%s!STATUS %s\\n" "$p" "$rc"; '
         "systemctl list-timers smartroute.timer --no-legend 2>/dev/null | "
         # rc снимаем у systemctl (PIPESTATUS[0]), а не у awk в конце pipeline.
         "awk '{print $2, $3}'; rc=${PIPESTATUS[0]}; echo \"$p!NEXT $rc\"; "
@@ -2931,16 +2942,22 @@ def build_host_status_script(marker):
         f'for f in {SMARTR_V4} {SMARTR_MERGED} {SMARTR_FORCED} {SMARTR_ASN}; do '
         'if [ -r "$f" ]; then wc -l < "$f" || echo ERROR; else echo ERROR; fi; '
         'done; echo "$p!COUNTS $?"; '
-        f'cat {SMARTR_SOURCE_STATUS} 2>/dev/null; echo "$p!SOURCE $?"; '
+        f'cat {SMARTR_SOURCE_STATUS} 2>/dev/null; rc=$?; '
+        'printf "\\n%s!SOURCE %s\\n" "$p" "$rc"; '
         f'test -f {SMARTR_BIN} && echo yes; echo "$p!INSTALLED $?"')
 
 
 def _parse_marked_sections(out, marker):
     """Разбор размеченного вывода; секция без терминатора не появляется."""
+    token = marker + '!'
     sections, codes, buffer = {}, {}, []
     for line in (out or '').splitlines():
-        if line.startswith(marker + '!'):
-            name, _, raw_code = line[len(marker) + 1:].partition(' ')
+        pos = line.find(token)
+        if pos >= 0:
+            prefix = line[:pos]
+            if prefix:
+                buffer.append(prefix)
+            name, _, raw_code = line[pos + len(token):].partition(' ')
             name = name.strip()
             if name:
                 sections[name] = '\n'.join(buffer)
@@ -3084,9 +3101,17 @@ class SmartRouteManager:
         return {'state': state, 'detail': detail.strip(), 'log': (out or '').strip()}
 
     def list_ready(self):
-        """Есть ли базовый RU-список достаточного размера для включения split."""
+        """Есть ли RU-список достаточного размера для включения split.
+
+        v3-хосты применяют merged_v4.cidr; легаси ru_v4.cidr на свежей
+        установке может отсутствовать. Годится любой из двух файлов.
+        """
         out, _, code = self.ssh.run_sudo_command(
-            f'if [ -f {SMARTR_V4} ]; then wc -l < {SMARTR_V4}; else echo 0; fi')
+            f'best=0; for f in {SMARTR_V4} {SMARTR_MERGED}; do '
+            '[ -f "$f" ] || continue; '
+            'n=$(wc -l < "$f" 2>/dev/null || echo 0); '
+            'case "$n" in ""|*[!0-9]*) n=0;; esac; '
+            'if [ "$n" -gt "$best" ]; then best=$n; fi; done; echo "$best"')
         try:
             count = int(out.strip())
         except (TypeError, ValueError):
@@ -3235,8 +3260,8 @@ class SmartRouteManager:
         # Фактические файлы важнее status.json: панель могла только что
         # пересобрать merged/forced через --build-only.
         if 'COUNTS' not in sections:
+            raw_counts = []
             counts = [None, None, None, None]
-            counts_error = True
         else:
             raw_counts = sections['COUNTS'].splitlines()
             counts = []
@@ -3246,15 +3271,21 @@ class SmartRouteManager:
                     counts.append(int(value))
                 except ValueError:
                     counts.append(None)
-            counts_error = (codes.get('COUNTS') != 0 or len(raw_counts) != 4
-                            or any(n is None for n in counts))
         base_count, merged_count, forced_count, asn_count = counts
+        # На v3-хосте свежей установки ru_v4.cidr/asn_v4.cidr (легаси-файлы
+        # старого updater'а) отсутствуют; активный список — merged_v4.cidr.
+        # Ошибка счётчиков — только когда неизвестны активный список или
+        # forced-exit; отсутствие легаси-файлов деградацией не считается.
+        active_count = merged_count if merged_count is not None else base_count
+        counts_error = (codes.get('COUNTS') != 0 or len(raw_counts) != 4
+                        or active_count is None or forced_count is None)
         status['base_prefixes_v4'] = base_count
         status['merged_v4'] = merged_count
         status['forced_exit_v4'] = forced_count
         status['asn_prefixes_v4'] = asn_count
         status['counts_error'] = counts_error
-        status['base_ready'] = base_count is not None and base_count >= SMARTR_MIN_PREFIXES
+        status['base_ready'] = (active_count is not None
+                                and active_count >= SMARTR_MIN_PREFIXES)
         # Ночной агрегатор: provenance всех источников и warnings. Битый файл
         # не должен ронять status — он сам становится degraded-причиной.
         aggregator = {'available': False}

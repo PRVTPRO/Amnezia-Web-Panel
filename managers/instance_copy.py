@@ -1,7 +1,10 @@
 """Copy a running AmneziaWG instance from one server to another.
 
-The copy keeps peers, keys and panel settings "as is": only the ListenPort and
-the container/instance identifiers change. The source server is never modified.
+The copy keeps peers, keys, panel settings and the configured public endpoint
+as is: only the ListenPort and the container/instance identifiers change. The
+source server is never modified. The copied container does not inherit the
+source exit-link key/config; the worker relinks the copy to the same exit node
+as a fresh peer (new key, peer id and transit IP).
 
 The transfer is deliberately independent from ``BackupManager``: a backup
 archive is tied to its protocol key (``Backup protocol mismatch``) and would
@@ -407,7 +410,7 @@ class InstanceCopier:
         quoted_tmp = shlex.quote(remote_tmp)
         exclude = (
             "--exclude='awg0.conf.bak.*' --exclude='awg/warp' "
-            "--exclude='awg/warp-link-*'"
+            "--exclude='awg/warp-link-*' --exclude='awg/exit'"
         )
         inner = (
             'docker exec %s tar -C /opt/amnezia %s -cf - awg start.sh > %s'

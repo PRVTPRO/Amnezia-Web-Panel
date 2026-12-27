@@ -1,3 +1,4 @@
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -119,6 +120,44 @@ class TelemtManagerClientTest(unittest.TestCase):
 
         self.assertEqual(first['client_id'], 'hello_1')
         self.assertEqual(second['client_id'], 'hello_2')
+
+    def test_add_client_replaces_dots_in_every_section(self):
+        ssh, manager = self.make_manager()
+        result = manager.add_client(
+            'telemt', 'john.doe', host='vpn.example.test', port='443',
+            telemt_quota='1024', telemt_max_ips='3',
+            telemt_expiry='2030-01-01T00:00:00Z',
+            user_ad_tag='a' * 32, max_tcp_conns='5')
+
+        self.assertEqual(result['client_id'], 'john_doe')
+        access = tomllib.loads(ssh.config)['access']
+        self.assertIsInstance(access['users']['john_doe'], str)
+        for section, users in access.items():
+            self.assertIn('john_doe', users, section)
+            self.assertNotIn('john', users, section)
+
+    def test_add_client_keeps_dotted_and_underscored_names_apart(self):
+        ssh, manager = self.make_manager()
+        first = manager.add_client('telemt', 'john_doe', host='h', port='443')
+        second = manager.add_client('telemt', 'john.doe', host='h', port='443')
+
+        self.assertEqual((first['client_id'], second['client_id']), ('john_doe', 'john_doe_1'))
+        self.assertEqual(set(tomllib.loads(ssh.config)['access']['users']),
+                         {'hello', 'john_doe', 'john_doe_1'})
+
+    def test_rename_client_replaces_dots(self):
+        ssh, manager = self.make_manager()
+        result = manager.rename_client('telemt', 'hello', 'john.doe')
+
+        self.assertEqual(result['client_id'], 'john_doe')
+        self.assertEqual(tomllib.loads(ssh.config)['access']['users'], {'john_doe': '0' * 32})
+
+    def test_rename_client_repairs_an_existing_dotted_name(self):
+        ssh, manager = self.make_manager(BASE_CONFIG.replace('hello =', 'john.doe ='))
+        result = manager.rename_client('telemt', 'john.doe', 'john.doe')
+
+        self.assertEqual(result['client_id'], 'john_doe')
+        self.assertEqual(tomllib.loads(ssh.config)['access']['users'], {'john_doe': '0' * 32})
 
     def test_add_client_faketls_fallback_keeps_raw_secret_in_config(self):
         ssh, manager = self.make_manager()

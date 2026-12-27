@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from managers.instance_copy import (
     CopyCancelled,
@@ -541,6 +541,19 @@ class CopyRollbackTests(unittest.TestCase):
         self.assertTrue(any(command.startswith('rm -rf ')
                             for command in commands), commands)
 
+    def test_export_excludes_exit_peer_key_and_state(self):
+        source = FakeSSH()
+        copier = InstanceCopier(source, FakeSSH())
+        commands = []
+        copier._sudo = lambda ssh, command, timeout=120: (
+            commands.append(command) or ('', '', 0))
+        copier._sftp_get = lambda ssh, remote, local: Path(local).write_bytes(b'x')
+        with tempfile.TemporaryDirectory() as tmp:
+            copier._export_state(
+                {'source_container': 'amnezia-awg3'}, os.path.join(tmp, 'state.tar'))
+        self.assertTrue(any('--exclude' in command and 'awg/exit' in command
+                            for command in commands), commands)
+
 
 class PanelMergeTests(unittest.TestCase):
     def setUp(self):
@@ -605,8 +618,8 @@ class PanelMergeTests(unittest.TestCase):
         # to the install-time default after I1 was edited (see
         # tests/test_awg_i1_persist.py for the write-back itself).
         self.assertEqual(entry['awg_params']['i1'], '<r 2><b 0xDEADBEEF>')
-        self.assertIsNone(entry['public_host'])
-        self.assertIsNone(entry['public_port'])
+        self.assertEqual(entry['public_host'], 'old.example.org')
+        self.assertEqual(entry['public_port'], '443')
         self.assertEqual(entry['display_name'], 'AmneziaWG 3.1 #2')
 
         new_connections = [c for c in data['user_connections']
@@ -620,6 +633,67 @@ class PanelMergeTests(unittest.TestCase):
             self.assertEqual(connection['last_tx_bytes'], 0)
             self.assertTrue(connection['accounting_unowned'])
             self.assertNotIn(connection['id'], ('c1', 'c2'))
+
+    def test_apply_strips_exit_link_and_keeps_unset_public_address_absent(self):
+        data = json.loads(Path(self.data_path).read_text(encoding='utf-8'))
+        source_entry = data['servers'][0]['protocols']['awg3']
+        source_entry.pop('public_host', None)
+        source_entry.pop('public_port', None)
+        source_entry['exit_link'] = {
+            'exit_uid': 'exit-a', 'exit_name': 'host-c', 'transit_ip': '10.9.0.2',
+            'psk': 'old-source-psk', 'smart_route': True,
+        }
+        Path(self.data_path).write_text(json.dumps(data), encoding='utf-8')
+
+        self.app._instance_copy_apply(self.plan(), 0, 1, 'awg3')
+
+        data = json.loads(Path(self.data_path).read_text(encoding='utf-8'))
+        entry = data['servers'][1]['protocols']['awg3__2']
+        self.assertNotIn('exit_link', entry)
+        self.assertNotIn('public_host', entry)
+        self.assertNotIn('public_port', entry)
+
+    def test_restore_smart_route_prev_dns_only(self):
+        data = json.loads(Path(self.data_path).read_text(encoding='utf-8'))
+        data['servers'][1]['protocols']['awg3__2'] = {
+            'exit_link': {'exit_uid': 'exit-a', 'smart_route': True},
+        }
+        Path(self.data_path).write_text(json.dumps(data), encoding='utf-8')
+        source_link = {
+            'exit_uid': 'exit-a', 'transit_ip': '10.9.0.99', 'psk': 'old',
+            'smart_route_lost': True, 'smart_route_prev_dns': '192.0.2.53',
+        }
+        self.assertTrue(self.app._instance_copy_restore_smart_route_prev_dns(
+            source_link, 1, 'awg3__2'))
+        data = json.loads(Path(self.data_path).read_text(encoding='utf-8'))
+        link = data['servers'][1]['protocols']['awg3__2']['exit_link']
+        self.assertEqual(link['smart_route_prev_dns'], '192.0.2.53')
+        self.assertEqual(link['exit_uid'], 'exit-a')
+        self.assertNotIn('psk', link)
+        self.assertNotIn('smart_route_lost', link)
+
+    def test_public_forward_is_applied_for_copied_public_port(self):
+        self.app._instance_copy_apply(self.plan(), 0, 1, 'awg3')
+        with patch.object(self.app, '_apply_public_port_forward',
+                          return_value='forward warning') as forward:
+            warning = self.app._instance_copy_apply_public_forward(
+                'target-ssh', 1, 'awg3__2')
+        self.assertEqual(warning, 'forward warning')
+        args = forward.call_args.args
+        self.assertEqual(args[0], 'target-ssh')
+        self.assertEqual(args[1]['name'], 'host-b')
+        self.assertEqual(args[2:], ('awg3__2', '443', '6000'))
+
+    def test_public_forward_is_not_called_without_a_custom_public_port(self):
+        data = json.loads(Path(self.data_path).read_text(encoding='utf-8'))
+        data['servers'][1]['protocols']['awg3__2'] = {
+            'installed': True, 'port': '6000', 'public_host': 'old.example.org',
+        }
+        Path(self.data_path).write_text(json.dumps(data), encoding='utf-8')
+        with patch.object(self.app, '_apply_public_port_forward') as forward:
+            self.assertEqual(self.app._instance_copy_apply_public_forward(
+                'target-ssh', 1, 'awg3__2'), '')
+        forward.assert_not_called()
 
     def test_apply_refuses_a_taken_instance_name(self):
         data = json.loads(Path(self.data_path).read_text(encoding='utf-8'))
@@ -820,6 +894,100 @@ class CopyWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(op['state'], 'failed')
         self.assertEqual(self.FakeCopier.destroyed, ['amnezia-awg3-2'])
         rollback.assert_called_once()
+
+    async def test_copy_relinks_exit_as_a_new_independent_peer(self):
+        source_entry = {'exit_link': {
+            'exit_uid': 'exit-a', 'exit_name': 'Exit A',
+            'dns_via_exit': False, 'smart_route': True,
+        }}
+        panel_data = {'servers': [
+            {'name': 'SRC', 'host': '192.0.2.1'},
+            {'name': 'DST', 'host': '192.0.2.2',
+             'smartroute': {'installed': True, 'enabled': True}},
+        ], 'user_connections': []}
+        link = AsyncMock(return_value={'status': 'success', 'warnings': []})
+        split = AsyncMock(return_value={'status': 'success', 'smart_route': True})
+        with patch.object(self.app, 'load_data', return_value=panel_data), \
+                patch.object(self.app, '_instance_copy_source',
+                          return_value=({'name': 'SRC'}, source_entry, 'amnezia-awg3')), \
+                patch.object(self.app.exit_link_svc, 'link', new=link), \
+                patch.object(self.app.smartroute_svc, 'set_split', new=split):
+            op = await self.run_worker()
+        self.assertEqual(op['state'], 'success')
+        link.assert_awaited_once_with(
+            1, 'awg3__2', 'exit-a', dns_via_exit=False)
+        split.assert_awaited_once_with(1, 'awg3__2', True)
+        self.assertEqual(op['result']['exit_link'], {
+            'status': 'linked', 'exit_uid': 'exit-a', 'exit_name': 'Exit A',
+            'warnings': [],
+        })
+        self.assertEqual(op['result']['smart_route'], {'status': 'enabled'})
+        self.assertTrue(any('exit link restored: Exit A' in line['text']
+                            for line in op['lines']), op['lines'])
+
+    async def test_smart_route_is_not_enabled_on_target_without_it(self):
+        source_entry = {'exit_link': {
+            'exit_uid': 'exit-a', 'exit_name': 'Exit A',
+            'dns_via_exit': False, 'smart_route': True,
+        }}
+        link = AsyncMock(return_value={'status': 'success', 'warnings': []})
+        split = AsyncMock()
+        with patch.object(self.app, '_instance_copy_source',
+                          return_value=({'name': 'SRC'}, source_entry, 'amnezia-awg3')), \
+                patch.object(self.app.exit_link_svc, 'link', new=link), \
+                patch.object(self.app.smartroute_svc, 'set_split', new=split):
+            op = await self.run_worker()
+        self.assertEqual(op['state'], 'success')
+        self.assertEqual(op['result']['exit_link']['status'], 'linked')
+        self.assertEqual(op['result']['smart_route']['status'], 'skipped')
+        self.assertIn('not installed', op['result']['smart_route']['warning'])
+        split.assert_not_awaited()
+        self.assertTrue(any('Smart Route warning:' in line['text']
+                            for line in op['lines']), op['lines'])
+
+    async def test_smart_route_failure_does_not_mark_the_exit_link_failed(self):
+        source_entry = {'exit_link': {
+            'exit_uid': 'exit-a', 'exit_name': 'Exit A',
+            'dns_via_exit': False, 'smart_route': True,
+        }}
+        panel_data = {'servers': [
+            {'name': 'SRC', 'host': '192.0.2.1'},
+            {'name': 'DST', 'host': '192.0.2.2',
+             'smartroute': {'installed': True, 'enabled': True}},
+        ], 'user_connections': []}
+        link = AsyncMock(return_value={'status': 'success', 'warnings': []})
+        split = AsyncMock(side_effect=RuntimeError('list not ready'))
+        with patch.object(self.app, 'load_data', return_value=panel_data), \
+                patch.object(self.app, '_instance_copy_source',
+                          return_value=({'name': 'SRC'}, source_entry, 'amnezia-awg3')), \
+                patch.object(self.app.exit_link_svc, 'link', new=link), \
+                patch.object(self.app.smartroute_svc, 'set_split', new=split), \
+                patch.object(self.app, '_instance_copy_disable_failover') as disable:
+            op = await self.run_worker()
+        self.assertEqual(op['state'], 'success')
+        self.assertEqual(op['result']['exit_link']['status'], 'linked')
+        self.assertEqual(op['result']['smart_route']['status'], 'failed')
+        self.assertIn('list not ready', op['result']['smart_route']['error'])
+        disable.assert_not_called()
+
+    async def test_exit_relink_failure_keeps_the_copy_and_reports_warning(self):
+        source_entry = {'exit_link': {
+            'exit_uid': 'exit-a', 'exit_name': 'Exit A', 'dns_via_exit': False,
+        }}
+        link = AsyncMock(side_effect=RuntimeError('No handshake from the exit node'))
+        with patch.object(self.app, '_instance_copy_source',
+                          return_value=({'name': 'SRC'}, source_entry, 'amnezia-awg3')), \
+                patch.object(self.app.exit_link_svc, 'link', new=link), \
+                patch.object(self.app, '_instance_copy_disable_failover',
+                             return_value=True) as disable:
+            op = await self.run_worker()
+        self.assertEqual(op['state'], 'success')
+        self.assertEqual(op['result']['exit_link']['status'], 'failed')
+        self.assertEqual(op['result']['exit_link']['exit_name'], 'Exit A')
+        self.assertIn('No handshake', op['result']['exit_link']['error'])
+        disable.assert_called_once_with(1, 'awg3__2')
+        self.assertTrue(any('exit link relink failed' in line['text']
+                            for line in op['lines']), op['lines'])
 
     async def test_missing_target_server_is_reported_with_a_code(self):
         """A server removed after start must not crash the worker."""

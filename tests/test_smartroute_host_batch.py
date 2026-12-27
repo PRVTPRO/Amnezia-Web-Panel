@@ -1,12 +1,17 @@
 """T009: host_status — один SSH-вызов, секции с маркерами, усечение = unknown."""
 import json
+import os
 import re
 import shlex
 import subprocess
+import tempfile
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
 
-from managers.smartroute_manager import SmartRouteManager
+from managers import smartroute_manager as srm
+from managers.smartroute_manager import SmartRouteManager, _parse_marked_sections
 
 STATUS_JSON = ('{"prefixes_v4": 8000, "prefixes_v6": 300, '
                '"base_prefixes_v4": 8000, "updated_at": "2026-10-14T10:00:00", '
@@ -337,6 +342,150 @@ class NextRunRcTests(unittest.TestCase):
             'echo "x 2026-10-14 11:00:00 UTC"\n')
         self.assertEqual(rc, '0')
         self.assertIn('2026-10-14 11:00:00', out)
+
+
+class GluedMarkerBatchSSH(BatchSSH):
+    """Эмуляция cat без завершающего newline: маркер приклеен к JSON."""
+
+    def _reply(self, cmd):
+        match = re.search(r'p="(@@[^"]+@@)"', cmd)
+        if not match:
+            return '', '', 0
+        marker = match.group(1)
+        out = []
+        for name, (text, rc) in self.sections.items():
+            if name in self.omit:
+                continue
+            if name in ('STATUS', 'SOURCE') and text:
+                out.append(f'{text}{marker}!{name} {rc}')
+            else:
+                if text:
+                    out.append(text)
+                out.append(f'{marker}!{name} {rc}')
+        return '\n'.join(out) + '\n', '', 0
+
+
+class MarkedSectionNewlineTests(unittest.TestCase):
+    def test_parser_accepts_marker_mid_line(self):
+        marker = '@@M@@'
+        out = ('{"prefixes_v4": 8000}@@M@@!STATUS 0\n'
+               '2026-12-21 21:15:47@@M@@!NEXT 0\n')
+        sections, codes = _parse_marked_sections(out, marker)
+        self.assertEqual(sections['STATUS'], '{"prefixes_v4": 8000}')
+        self.assertEqual(sections['NEXT'], '2026-12-21 21:15:47')
+        self.assertEqual(codes['STATUS'], 0)
+        self.assertEqual(codes['NEXT'], 0)
+
+    def test_status_without_trailing_newline_keeps_status_and_timer(self):
+        status = SmartRouteManager(GluedMarkerBatchSSH()).host_status()
+        self.assertIsNone(status.get('error'))
+        self.assertEqual(status['prefixes_v4'], 8000)
+        self.assertEqual(status['next_run'], '2026-10-14 11:00:00')
+        self.assertTrue(status['timer_armed'])
+        self.assertFalse(status['timer_stale'])
+        self.assertTrue(status['aggregator']['available'])
+
+    def test_generated_probe_survives_files_without_trailing_newline(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            status_path = root / 'status.json'
+            status_path.write_text(
+                '{"prefixes_v4": 12084, "prefixes_v6": 0, '
+                '"updated_at": "2026-12-21T20:11:03", "error": null}',
+                encoding='utf-8', newline='')
+            sources_dir = root / 'sources'
+            sources_dir.mkdir()
+            source_path = sources_dir / 'source-status.json'
+            source_path.write_text(json.dumps({
+                'version': 1, 'fetched_at': '2026-12-21T14:44:20Z',
+                'sources': {'a': {'status': 'ok'}}}),
+                encoding='utf-8', newline='')
+            instances_dir = root / 'instances'
+            instances_dir.mkdir()
+            merged = root / 'merged_v4.cidr'
+            merged.write_text('10.0.0.0/8\n' * 1001, encoding='utf-8')
+            forced = root / 'forced_exit_v4.cidr'
+            forced.write_text('', encoding='utf-8')
+            bin_path = root / 'smartroute-update.sh'
+            bin_path.write_text('#!/bin/sh\n', encoding='utf-8')
+            stub_dir = root / 'bin'
+            stub_dir.mkdir()
+            systemctl = stub_dir / 'systemctl'
+            systemctl.write_text(
+                '#!/bin/bash\n'
+                'if [ "$1" = list-timers ]; then\n'
+                '  echo "Mon 2026-12-21 21:15:47 IST 2h left"\n'
+                'elif [ "$1" = show ]; then\n'
+                '  echo ""\n'
+                'fi\n'
+                'exit 0\n', encoding='utf-8', newline='\n')
+            systemctl.chmod(0o755)
+            env = {**os.environ,
+                   'PATH': stub_dir.as_posix() + os.pathsep + os.environ.get('PATH', '')}
+
+            class ExecSSH:
+                def run_sudo_command(self, cmd, timeout=60):
+                    parts = shlex.split(cmd)
+                    if parts[:2] != ['bash', '-c']:
+                        raise AssertionError(cmd)
+                    proc = subprocess.run(
+                        ['bash', '-c', parts[2]], capture_output=True, text=True,
+                        env=env, timeout=timeout, check=False)
+                    return proc.stdout, proc.stderr, proc.returncode
+
+            patchers = [
+                mock.patch.object(srm, 'SMARTR_STATUS', status_path.as_posix()),
+                mock.patch.object(srm, 'SMARTR_SOURCE_STATUS', source_path.as_posix()),
+                mock.patch.object(srm, 'SMARTR_INSTANCES', instances_dir.as_posix()),
+                mock.patch.object(srm, 'SMARTR_V4', (root / 'ru_v4.cidr').as_posix()),
+                mock.patch.object(srm, 'SMARTR_MERGED', merged.as_posix()),
+                mock.patch.object(srm, 'SMARTR_FORCED', forced.as_posix()),
+                mock.patch.object(srm, 'SMARTR_ASN', (root / 'asn_v4.cidr').as_posix()),
+                mock.patch.object(srm, 'SMARTR_BIN', bin_path.as_posix()),
+            ]
+            for patcher in patchers:
+                patcher.start()
+            try:
+                status = SmartRouteManager(ExecSSH()).host_status()
+            finally:
+                for patcher in patchers:
+                    patcher.stop()
+
+        self.assertIsNone(status.get('error'))
+        self.assertEqual(status['prefixes_v4'], 12084)
+        self.assertEqual(status['merged_v4'], 1001)
+        self.assertIsNone(status['base_prefixes_v4'])
+        self.assertIsNone(status['asn_prefixes_v4'])
+        self.assertFalse(status['counts_error'])
+        self.assertTrue(status['base_ready'])
+        self.assertEqual(status['next_run'], '2026-12-21 21:15:47')
+        self.assertTrue(status['timer_armed'])
+        self.assertFalse(status['timer_stale'])
+        self.assertTrue(status['aggregator']['available'])
+        self.assertEqual(status['degraded_reasons'], [])
+
+    def test_v3_counts_without_legacy_files_are_ready(self):
+        ssh = BatchSSH()
+        ssh.sections['COUNTS'] = ('ERROR\n12084\n0\nERROR', 0)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertIsNone(status['base_prefixes_v4'])
+        self.assertEqual(status['merged_v4'], 12084)
+        self.assertEqual(status['forced_exit_v4'], 0)
+        self.assertIsNone(status['asn_prefixes_v4'])
+        self.assertFalse(status['counts_error'])
+        self.assertTrue(status['base_ready'])
+        self.assertNotIn('prefix list counts are unavailable',
+                         status['degraded_reasons'])
+        self.assertNotIn('base RU list is not ready',
+                         status['degraded_reasons'])
+
+    def test_forced_count_missing_is_still_counts_error(self):
+        ssh = BatchSSH()
+        ssh.sections['COUNTS'] = ('ERROR\n12084\nERROR\nERROR', 0)
+        status = SmartRouteManager(ssh).host_status()
+        self.assertTrue(status['counts_error'])
+        self.assertIn('prefix list counts are unavailable',
+                      status['degraded_reasons'])
 
 
 if __name__ == '__main__':

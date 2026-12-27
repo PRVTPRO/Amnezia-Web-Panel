@@ -51,6 +51,7 @@ class FakeSSH:
         self.arch = arch
         self.container_running = True
         self.fail_new_start = False
+        self.networks = {'bridge': {}}
         self.run_count = 0
         self.commands = []
         self.scripts = []
@@ -111,6 +112,8 @@ class FakeSSH:
             return version_output(self.container_version), '', 0
         if 'docker ps --filter' in cmd:
             return ('Up 2 minutes', '', 0) if self.container_running else ('', '', 0)
+        if 'docker inspect' in cmd and '.NetworkSettings.Networks' in cmd:
+            return json.dumps(self.networks), '', 0
         if 'docker build' in cmd:
             match = re.search(r'XRAY_RELEASE=(\S+)', cmd)
             if match:
@@ -176,6 +179,60 @@ class UpdateCoreTests(unittest.TestCase):
         self.assertIn('-v /opt/amnezia/xray:/opt/amnezia/xray', runs[0])
         self.assertIn('--name amnezia-xray', runs[0])
         self.assertIn(self.image, runs[0])
+
+    def test_update_restores_custom_container_networks(self):
+        self.ssh.networks = {
+            'bridge': {},
+            'host': {},
+            'none': {},
+            'amnezia-selfsteal-net': {},
+            'amnezia-dns-net': {},
+        }
+
+        result = self.update()
+
+        self.assertEqual(result['status'], 'success')
+        connects = [c for c in self.ssh.commands
+                    if c.startswith('docker network connect')]
+        self.assertEqual(connects, [
+            'docker network connect amnezia-dns-net amnezia-xray',
+            'docker network connect amnezia-selfsteal-net amnezia-xray',
+        ])
+        run_index = next(i for i, c in enumerate(self.ssh.commands)
+                         if c.startswith('docker run -d'))
+        for command in connects:
+            self.assertGreater(self.ssh.commands.index(command), run_index)
+
+    def test_rollback_restores_custom_container_networks(self):
+        self.ssh.networks = {
+            'bridge': {},
+            'amnezia-selfsteal-net': {},
+        }
+        self.ssh.fail_new_start = True
+
+        result = self.update()
+
+        self.assertEqual(result['status'], 'error')
+        connects = [c for c in self.ssh.commands
+                    if c == ('docker network connect '
+                             'amnezia-selfsteal-net amnezia-xray')]
+        self.assertEqual(len(connects), 2,
+                         'both the new and rollback containers need the network')
+        self.assertEqual(self.ssh.run_count, 2)
+
+    def test_network_snapshot_failure_happens_before_the_container_swap(self):
+        original = self.ssh.run_sudo_command
+
+        def fail_network_inspect(command, **kwargs):
+            if '.NetworkSettings.Networks' in command:
+                return '', 'inspect failed', 1
+            return original(command, **kwargs)
+
+        self.ssh.run_sudo_command = fail_network_inspect
+        with self.assertRaisesRegex(RuntimeError, 'container networks'):
+            self.update()
+        self.assertFalse(any(c.startswith('docker stop ')
+                             for c in self.ssh.commands))
 
     def test_update_applies_host_bbr_tuning(self):
         # Installs from before the BBR change never tuned the host: the

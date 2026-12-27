@@ -243,9 +243,11 @@ class AwgPluginProgressTests(unittest.TestCase):
 
         op = panel._awg_plugin_ops[op_id]
         self.assertEqual(op['state'], 'success')
+        # Mid-flight snapshots cap at 99% while running (100% is terminal-only);
+        # the terminal 100% is asserted on the final op below.
         self.assertEqual(
             out_of_order.snapshots,
-            [(7, 12, 58), (12, 12, 100), (12, 12, 100)],
+            [(7, 12, 58), (12, 12, 99), (12, 12, 99)],
         )
         self.assertEqual((op['step'], op['total'], op['percent']), (12, 12, 100))
 
