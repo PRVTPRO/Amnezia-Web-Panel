@@ -103,6 +103,7 @@ class NaiveManager:
             'email': email,
             'port': int(port),
             'bootstrap_password': secrets.token_urlsafe(32),
+            'stats_direction_version': 2,
             'clients': {},
         }
 
@@ -594,6 +595,18 @@ http://{domain} {{
         if stats is None:
             return False
         changed = False
+        if state.get('stats_direction_version') != 2:
+            # Before direction version 2, raw and cumulative downlink/uplink
+            # values were stored under the opposite panel direction. Swap both
+            # pairs once so historical totals and the next delta stay correct.
+            for client in (state.get('clients') or {}).values():
+                for received_key, sent_key in (
+                        ('dataReceivedBytes', 'dataSentBytes'),
+                        ('rawReceivedBytes', 'rawSentBytes')):
+                    client[received_key], client[sent_key] = (
+                        client.get(sent_key), client.get(received_key))
+            state['stats_direction_version'] = 2
+            changed = True
         now = datetime.now(timezone.utc).isoformat()
         for client_id, client in (state.get('clients') or {}).items():
             # Disabled users are still present in the old core until the

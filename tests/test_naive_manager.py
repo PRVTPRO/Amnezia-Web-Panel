@@ -321,8 +321,14 @@ class UsageTests(unittest.TestCase):
             'rawSentBytes': 150,
         }, stats=[stat('alice', 'downlink', 20), stat('alice', 'uplink', 5)])
         data = manager.get_clients()[0]['userData']
-        self.assertEqual(data['dataReceivedBytes'], 505)
-        self.assertEqual(data['dataSentBytes'], 220)
+        self.assertEqual(data['dataReceivedBytes'], 205)
+        self.assertEqual(data['dataSentBytes'], 520)
+        saved = json.loads(manager.ssh.files[NaiveManager.STATE_PATH])
+        self.assertEqual(saved['stats_direction_version'], 2)
+        # The one-time migration must not swap the totals again on the next poll.
+        data = manager.get_clients()[0]['userData']
+        self.assertEqual(data['dataReceivedBytes'], 205)
+        self.assertEqual(data['dataSentBytes'], 520)
 
     def test_stats_failure_retains_totals_and_marks_sample_invalid(self):
         manager, _ = self.manager(client_overrides={
@@ -344,8 +350,8 @@ class UsageTests(unittest.TestCase):
         with patch.object(manager, 'check_container_running', return_value=False):
             manager._restart_core()
         saved = json.loads(manager.ssh.files[NaiveManager.STATE_PATH])['clients']['alice']
-        self.assertEqual(saved['dataReceivedBytes'], 145)
-        self.assertEqual(saved['dataSentBytes'], 105)
+        self.assertEqual(saved['dataReceivedBytes'], 55)
+        self.assertEqual(saved['dataSentBytes'], 115)
         stats_index = next(i for i, cmd in enumerate(manager.ssh.commands)
                            if 'StatsService/QueryStats' in cmd)
         restart_index = manager.ssh.commands.index('docker restart amnezia-naive')
