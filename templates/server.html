@@ -7000,10 +7000,12 @@
                 `;
             } else if (protoBase(proto) === 'naive') {
                 actionsEl.innerHTML = `
-                    <button class="btn btn-secondary btn-sm" onclick="showEntityList('vpn', '${proto}')" style="flex:1">${_('connections')}</button>
-                    <button class="btn btn-secondary btn-sm" onclick="showNginxSite('${proto}')" style="flex:1">${_('site')}</button>
-                    <button class="btn btn-secondary btn-sm" onclick="showProtocolBackups('${proto}')">${_('backup')}</button>
-                    <button class="btn btn-danger btn-sm" onclick="uninstallProtocol('${proto}')">${_('uninstall')}</button>
+                    <div class="proxy-actions-grid">
+                        <button class="btn btn-secondary btn-sm" onclick="showEntityList('vpn', '${proto}')">${_('connections')}</button>
+                        <button class="btn btn-secondary btn-sm" onclick="showNginxSite('${proto}')">${_('site')}</button>
+                        <button class="btn btn-secondary btn-sm" onclick="showProtocolBackups('${proto}')">${_('backup')}</button>
+                        <button class="btn btn-danger btn-sm" onclick="uninstallProtocol('${proto}')">${_('uninstall')}</button>
+                    </div>
                 `;
                 showConnectionsSection();
             } else if (protoBase(proto) === 'xray') {

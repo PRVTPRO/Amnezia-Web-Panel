@@ -1,5 +1,6 @@
 import json
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from managers.backup_manager import BackupManager
@@ -398,6 +399,18 @@ class SiteTests(unittest.TestCase):
         manager.save_site_index(html='<h1>Fallback</h1>')
         self.assertEqual(ssh.files[NaiveManager.INDEX_PATH], '<h1>Fallback</h1>')
         self.assertEqual(manager.get_site_index(), '<h1>Fallback</h1>')
+
+
+class NaiveTemplateTests(unittest.TestCase):
+    def test_action_buttons_use_the_same_two_by_two_grid_as_the_proxy_card(self):
+        page = (Path(__file__).resolve().parents[1]
+                / 'templates' / 'server.html').read_text(encoding='utf-8')
+        start = page.index("} else if (protoBase(proto) === 'naive') {")
+        end = page.index("} else if (protoBase(proto) === 'xray') {", start)
+        block = page[start:end]
+        self.assertEqual(block.count('class="proxy-actions-grid"'), 1)
+        self.assertEqual(block.count('<button class='), 4)
+        self.assertNotIn('style="flex:1"', block)
 
 
 if __name__ == '__main__':
