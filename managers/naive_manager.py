@@ -190,6 +190,12 @@ class NaiveManager:
         _, _, code = self.ssh.run_sudo_command(script)
         return code == 0
 
+    def get_port_usage(self):
+        """Running state and client count for the server header IP chips."""
+        running = self.check_container_running()
+        clients = len(self._read_state(required=True).get('clients') or {}) if running else 0
+        return {'running': running, 'clients': clients}
+
     def _invalidate_snapshot(self):
         fn = getattr(self.ssh, 'docker_ps_invalidate', None)
         if fn:
@@ -284,6 +290,9 @@ http://{domain} {{
         # Caddy strips hop-by-hop Proxy-Authorization before proxying.
         # Restore it from the original request for sing-box authentication.
         header_up Proxy-Authorization {{http.request.header.Proxy-Authorization}}
+        # Do not advertise the reverse-proxy hop to either side.
+        header_up -Via
+        header_down -Via
         flush_interval -1
     }}
     root * /srv
@@ -298,6 +307,8 @@ http://{domain} {{
     handle @naive {{
         reverse_proxy h2c://127.0.0.1:8080 {{
             header_up Proxy-Authorization {{http.request.header.Proxy-Authorization}}
+            header_up -Via
+            header_down -Via
             flush_interval -1
         }}
     }}
@@ -566,7 +577,9 @@ http://{domain} {{
                 if value < 0:
                     return None
                 bucket = stats.setdefault(match.group(1), {'rx': 0, 'tx': 0})
-                bucket['rx' if match.group(2) == 'downlink' else 'tx'] = value
+                # Panel rx/tx are from the server's perspective: a client's
+                # uplink is server-received traffic; its downlink is server-sent.
+                bucket['rx' if match.group(2) == 'uplink' else 'tx'] = value
             return stats
         except (TypeError, ValueError, AttributeError):
             logger.warning('NaiveProxy statistics response is malformed')

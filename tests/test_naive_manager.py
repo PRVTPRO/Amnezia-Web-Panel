@@ -120,6 +120,17 @@ class GeneratedConfigTests(unittest.TestCase):
             config.count(
                 'header_up Proxy-Authorization {http.request.header.Proxy-Authorization}'),
             2)
+        self.assertEqual(config.count('header_up -Via'), 2)
+        self.assertEqual(config.count('header_down -Via'), 2)
+
+    def test_port_usage_reports_running_core_and_real_clients(self):
+        state = state_with_client()
+        manager = NaiveManager(FakeSSH(files={
+            NaiveManager.STATE_PATH: json.dumps(state)}))
+        with patch.object(manager, 'check_container_running', return_value=True), \
+                patch.object(manager, '_query_stats') as query_stats:
+            self.assertEqual(manager.get_port_usage(), {'running': True, 'clients': 1})
+        query_stats.assert_not_called()
 
     def test_bootstrap_user_is_not_counted_or_visible(self):
         manager = NaiveManager(FakeSSH())
@@ -289,8 +300,8 @@ class UsageTests(unittest.TestCase):
             stat('alice', 'downlink', '100'), stat('alice', 'uplink', '25')])
         clients = manager.get_clients()
         data = clients[0]['userData']
-        self.assertEqual(data['dataReceivedBytes'], 100)
-        self.assertEqual(data['dataSentBytes'], 25)
+        self.assertEqual(data['dataReceivedBytes'], 25)
+        self.assertEqual(data['dataSentBytes'], 100)
         self.assertTrue(data['traffic_valid'])
 
     def test_second_poll_adds_only_delta(self):
@@ -299,8 +310,8 @@ class UsageTests(unittest.TestCase):
         manager.get_clients()
         manager.ssh.stats = [stat('alice', 'downlink', 160), stat('alice', 'uplink', 35)]
         data = manager.get_clients()[0]['userData']
-        self.assertEqual(data['dataReceivedBytes'], 160)
-        self.assertEqual(data['dataSentBytes'], 35)
+        self.assertEqual(data['dataReceivedBytes'], 35)
+        self.assertEqual(data['dataSentBytes'], 160)
 
     def test_core_restart_does_not_reset_total(self):
         manager, _ = self.manager(client_overrides={
@@ -310,8 +321,8 @@ class UsageTests(unittest.TestCase):
             'rawSentBytes': 150,
         }, stats=[stat('alice', 'downlink', 20), stat('alice', 'uplink', 5)])
         data = manager.get_clients()[0]['userData']
-        self.assertEqual(data['dataReceivedBytes'], 520)
-        self.assertEqual(data['dataSentBytes'], 205)
+        self.assertEqual(data['dataReceivedBytes'], 505)
+        self.assertEqual(data['dataSentBytes'], 220)
 
     def test_stats_failure_retains_totals_and_marks_sample_invalid(self):
         manager, _ = self.manager(client_overrides={
@@ -333,8 +344,8 @@ class UsageTests(unittest.TestCase):
         with patch.object(manager, 'check_container_running', return_value=False):
             manager._restart_core()
         saved = json.loads(manager.ssh.files[NaiveManager.STATE_PATH])['clients']['alice']
-        self.assertEqual(saved['dataReceivedBytes'], 115)
-        self.assertEqual(saved['dataSentBytes'], 55)
+        self.assertEqual(saved['dataReceivedBytes'], 145)
+        self.assertEqual(saved['dataSentBytes'], 105)
         stats_index = next(i for i, cmd in enumerate(manager.ssh.commands)
                            if 'StatsService/QueryStats' in cmd)
         restart_index = manager.ssh.commands.index('docker restart amnezia-naive')
@@ -350,8 +361,8 @@ class UsageTests(unittest.TestCase):
         self.assertFalse(clients[0]['enabled'])
         state = apply.call_args.args[0]
         self.assertFalse(state['clients']['alice']['enabled'])
-        self.assertEqual(state['clients']['alice']['dataReceivedBytes'], 100)
-        self.assertEqual(state['clients']['alice']['dataSentBytes'], 25)
+        self.assertEqual(state['clients']['alice']['dataReceivedBytes'], 25)
+        self.assertEqual(state['clients']['alice']['dataSentBytes'], 100)
 
 
 class BackupTests(unittest.TestCase):

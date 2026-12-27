@@ -13492,20 +13492,20 @@ def _xray_latest_release():
     if tag:
         _XRAY_RELEASE_CACHE.update(ts=now, tag=tag)
     return _XRAY_RELEASE_CACHE['tag']
-def _xray_port_usage(ssh, server):
-    """Running/client info of every xray connection, for the header IP chips.
+def _host_port_usage(ssh, server):
+    """Running/client info of host-IP protocols, for the header IP chips.
 
     A failure on one connection is skipped, not fatal: the AWG part of the
     payload stays valid and the chip simply undercounts.
     """
     usage = []
     for proto in (server.get('protocols') or {}):
-        if protocol_base(proto) != 'xray':
+        if protocol_base(proto) not in {'xray', 'naive'}:
             continue
         try:
-            usage.append(XrayManager(ssh, proto).get_port_usage())
+            usage.append(get_protocol_manager(ssh, proto).get_port_usage())
         except Exception:
-            logger.warning("Xray port usage failed for %s", proto, exc_info=True)
+            logger.warning("Host port usage failed for %s", proto, exc_info=True)
     return usage
 
 
@@ -13613,7 +13613,7 @@ def _ipv6_error(exc, default='state_unreadable'):
 @app.get('/api/servers/{server_id}/ip-status', tags=["Protocols"])
 def api_ip_status(request: Request, server_id: int):
     """IPv4/IPv6 state of the host, Docker, every AWG instance and the
-    xray connections (as port usage: a running instance uses the host IP).
+    Xray/NaiveProxy connections (running instances use the host IPv4).
 
     Cached for 75 s per server (one poll interval plus headroom): the page
     polls it every 60 s and every miss costs several SSH round-trips.
@@ -13634,7 +13634,7 @@ def api_ip_status(request: Request, server_id: int):
             ssh.connect()
             try:
                 status = AWGManager(ssh).get_ip_status(
-                    _awg_protocols(server), port_usage=_xray_port_usage(ssh, server))
+                    _awg_protocols(server), port_usage=_host_port_usage(ssh, server))
             finally:
                 ssh.disconnect()
             _ip_status_cache_put(uid, status)

@@ -199,9 +199,9 @@ class IpStatusTests(Ipv6ApiBase):
                        'role': 'admin', 'enabled': True}],
             'user_connections': []})
         with mock.patch.object(panel, 'AWGManager') as awg_cls, \
-                mock.patch.object(panel, 'XrayManager') as xray_cls:
+                mock.patch.object(panel, 'get_protocol_manager') as manager_factory:
             awg_cls.return_value.get_ip_status.return_value = self._status(True)
-            xray_cls.return_value.get_port_usage.return_value = \
+            manager_factory.return_value.get_port_usage.return_value = \
                 {'running': True, 'clients': 4}
             res = self.admin().get('/api/servers/0/ip-status')
         self.assertEqual(res.status_code, 200, res.text)
@@ -217,9 +217,43 @@ class IpStatusTests(Ipv6ApiBase):
                        'role': 'admin', 'enabled': True}],
             'user_connections': []})
         with mock.patch.object(panel, 'AWGManager') as awg_cls, \
-                mock.patch.object(panel, 'XrayManager') as xray_cls:
+                mock.patch.object(panel, 'get_protocol_manager') as manager_factory:
             awg_cls.return_value.get_ip_status.return_value = self._status(True)
-            xray_cls.return_value.get_port_usage.side_effect = RuntimeError('ssh down')
+            manager_factory.return_value.get_port_usage.side_effect = RuntimeError('ssh down')
+            res = self.admin().get('/api/servers/0/ip-status')
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()['host']['ipv6_state'], 'in_use')
+
+    def test_naive_connections_are_passed_as_port_usage(self):
+        self.write_data({'servers': [base_server(
+            protocols={'naive': {'installed': True, 'port': 443}})],
+            'users': [{'id': 'admin-id', 'username': 'admin',
+                       'password_hash': panel.hash_password('admin'),
+                       'role': 'admin', 'enabled': True}],
+            'user_connections': []})
+        with mock.patch.object(panel, 'AWGManager') as awg_cls, \
+                mock.patch.object(panel, 'get_protocol_manager') as manager_factory:
+            awg_cls.return_value.get_ip_status.return_value = self._status(True)
+            manager_factory.return_value.get_port_usage.return_value = \
+                {'running': True, 'clients': 1}
+            res = self.admin().get('/api/servers/0/ip-status')
+        self.assertEqual(res.status_code, 200, res.text)
+        manager_factory.assert_called_once_with(mock.ANY, 'naive')
+        self.assertEqual(
+            awg_cls.return_value.get_ip_status.call_args.kwargs['port_usage'],
+            [{'running': True, 'clients': 1}])
+
+    def test_failing_naive_probe_does_not_break_the_payload(self):
+        self.write_data({'servers': [base_server(
+            protocols={'naive': {'installed': True, 'port': 443}})],
+            'users': [{'id': 'admin-id', 'username': 'admin',
+                       'password_hash': panel.hash_password('admin'),
+                       'role': 'admin', 'enabled': True}],
+            'user_connections': []})
+        with mock.patch.object(panel, 'AWGManager') as awg_cls, \
+                mock.patch.object(panel, 'get_protocol_manager') as manager_factory:
+            awg_cls.return_value.get_ip_status.return_value = self._status(True)
+            manager_factory.return_value.get_port_usage.side_effect = RuntimeError('ssh down')
             res = self.admin().get('/api/servers/0/ip-status')
         self.assertEqual(res.status_code, 200, res.text)
         self.assertEqual(res.json()['host']['ipv6_state'], 'in_use')
