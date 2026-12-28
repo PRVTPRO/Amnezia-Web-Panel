@@ -35,7 +35,8 @@ def _default_eol(text):
 
 def sync_saved_client_config(config_text, *, endpoint=None,
                              server_pub_key=None, psk=None,
-                             awg_fields=None, awg_managed_keys=None):
+                             awg_fields=None, awg_managed_keys=None,
+                             preserve_awg_keys=(), preserve_endpoint_port=False):
     """Вернуть копию ``config_text`` с актуальными серверными полями.
 
     ``awg_fields`` — упорядоченный список ``(ConfigKey, value)`` из живого
@@ -44,12 +45,16 @@ def sync_saved_client_config(config_text, *, endpoint=None,
     таких полей нет (например, legacy AWG), поэтому устаревшие строки
     удаляются.  ``psk is None`` — ключ сервера прочитать не удалось;
     ``psk == ''`` — у сервера PSK нет, старую строку надо убрать.
+    ``preserve_awg_keys`` сохраняет заданные клиентом значения, заполняя
+    отсутствующие из настроек инстанса. ``preserve_endpoint_port`` обновляет
+    адрес, сохраняя валидный порт из исходного Endpoint.
     """
     text = config_text or ''
     if not text:
         return text
     eol = _default_eol(text)
     managed = {str(k).lower() for k in (awg_managed_keys or ())}
+    preserved = {key.lower() for key in preserve_awg_keys}
     fields = None
     processed = []
     if awg_fields is not None:
@@ -81,7 +86,8 @@ def sync_saved_client_config(config_text, *, endpoint=None,
             indent, key, op, value, tail = match.groups()
             key_l = key.lower()
             if section == 'interface' and key_l in managed:
-                if fields is None:
+                if fields is None or key_l in preserved:
+                    iface_present.add(key_l)
                     out.append(raw)
                     continue
                 if key_l in fields:
@@ -92,7 +98,14 @@ def sync_saved_client_config(config_text, *, endpoint=None,
                 continue
             if section == 'peer':
                 if key_l == 'endpoint' and endpoint:
-                    out.append(f'{indent}{key}{op}{endpoint}{ending}')
+                    updated_endpoint = endpoint
+                    if preserve_endpoint_port:
+                        saved = value.partition('#')[0].partition(';')[0].rstrip()
+                        saved_host, _, saved_port = saved.rpartition(':')
+                        if (saved_host and re.fullmatch(r'[0-9]{1,5}', saved_port)
+                                and 0 < int(saved_port) <= 65535):
+                            updated_endpoint = f"{endpoint.rsplit(':', 1)[0]}:{saved_port}"
+                    out.append(f'{indent}{key}{op}{updated_endpoint}{ending}')
                     continue
                 if key_l == 'publickey' and server_pub_key:
                     out.append(f'{indent}{key}{op}{server_pub_key}{ending}')
