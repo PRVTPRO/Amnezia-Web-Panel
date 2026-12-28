@@ -5,15 +5,15 @@
     templates/_ui_icons.html (монохромные, currentColor, без эмодзи). -#}
 {% from "_ui_icons.html" import ui_icon, ui_icon_json %}
 <div class="modal-backdrop" id="serverManagementModal">
-    <div class="modal">
+    <div class="modal modal--form" role="dialog" aria-modal="true" aria-labelledby="serverManagementTitle">
         <div class="modal-header">
             <div>
-                <h2 class="modal-title">
-                    <span class="btn-text-with-icon">{{ ui_icon('settings', 18) }} {{ _('server_management') }}</span>
+                <h2 class="modal-title" id="serverManagementTitle">
+                    <span class="btn-text-with-icon">{{ ui_icon('settings', 16) }} {{ _('server_management') }}</span>
                 </h2>
                 <div class="text-muted text-sm">{{ _('server_management_desc') }}</div>
             </div>
-            <button class="modal-close" onclick="closeModal('serverManagementModal')" title="{{ _('close') }}">×</button>
+            <button type="button" class="modal-close" onclick="closeModal('serverManagementModal')" title="{{ _('close') }}" aria-label="{{ _('close') }}">×</button>
         </div>
         <div id="serverManagementContent"></div>
     </div>

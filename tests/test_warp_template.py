@@ -331,7 +331,7 @@ class WarpStoreInstallTemplateTests(unittest.TestCase):
                       self.page)
         self.assertIn('renderInstallOpProgress(res.operation_id, \'warp\')',
                       self.page)
-        self.assertIn("installOp.flow === 'warp'", self.page)
+        self.assertIn("flow === 'warp' || flow === 'warp_import'", self.page)
         self.assertIn("install/progress?operation_id=", self.page)
 
     def test_only_installed_warp_is_counted(self):
