@@ -162,6 +162,33 @@ class SmartRouteCardBrowserTests(unittest.TestCase):
         # a probe answers, as it was before the skeleton.
         self.assertEqual(self.settle(page), (False, None))
 
+    def test_installed_card_shows_host_versions_and_unknown_without_data(self):
+        answer = {'status': 'success', 'installed': True, 'enabled': True,
+                  'host': {'timer_stale': False, 'prefixes_v4': 60000,
+                           'script_version': 10, 'aggregator_version': 4},
+                  'split_instances': []}
+        page = self.open(True)
+        self.probe(page)
+        skeleton = page.locator('#smartroute-info-grid').inner_text()
+        page.evaluate('answer => pending[0].resolve(answer)', answer)
+        self.settle(page)
+        shown = page.locator('#smartroute-info-grid').inner_text()
+
+        legacy_page = self.open(True)
+        self.probe(legacy_page)
+        legacy_page.evaluate('answer => pending[0].resolve(answer)', {
+            'status': 'success', 'installed': True, 'enabled': True,
+            'host': {'timer_stale': False, 'prefixes_v4': 60000},
+            'split_instances': []})
+        self.settle(legacy_page)
+        legacy = legacy_page.locator('#smartroute-info-grid').inner_text()
+
+        self.assertIn('smartroute_card_version', skeleton)
+        self.assertIn('smartroute_card_version_updater 10', shown)
+        self.assertIn('smartroute_card_version_aggregator 4', shown)
+        self.assertIn('smartroute_card_version: smartroute_version_unknown', legacy)
+        self.assertNotIn('smartroute_card_version_updater', legacy)
+
 
 if __name__ == '__main__':
     unittest.main()

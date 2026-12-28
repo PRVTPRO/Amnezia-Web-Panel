@@ -1673,7 +1673,7 @@ class AggregatorSyncBehaviorTests(unittest.TestCase):
             wrapper = (root / 'bin' / 'agg.sh').read_text()
             timer = (root / 'systemd' / 'agg.timer').read_text()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        self.assertIn('SMARTR_AGG_VERSION=3', wrapper)
+        self.assertIn('SMARTR_AGG_VERSION=4', wrapper)
         self.assertIn('OnCalendar=*-*-* 23:00:00 UTC', timer)
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertIn('smartroute-aggregator: unchanged', second.stdout)
