@@ -1029,10 +1029,6 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
         # the key itself: root-only from the moment they land.
         self.ssh.upload_file_sudo(json.dumps(server_json, indent=2),
                                   f"{config_dir}/server.json", mode=CONFIG_MODE)
-        if vless_pair:
-            self.ssh.upload_file_sudo(
-                json.dumps({'decryption': vless_pair[0], 'encryption': vless_pair[1]}, indent=2),
-                f"{config_dir}/{VLESS_ENC_KEY_FILE}", mode=CONFIG_MODE)
         # Native layout — separate key files matching the official Amnezia client install.
         # Everything lands in THIS instance's config_dir: a second instance
         # (xray__2 -> /opt/amnezia/xray-2) must not share the base keys.
@@ -1736,9 +1732,10 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
                 if uid not in results:
                     results[uid] = {'rx': 0, 'tx': 0}
                 
-                if t_type == 'downlink':
+                # The panel shows client upload as received and download as sent.
+                if t_type == 'uplink':
                     results[uid]['rx'] = val
-                elif t_type == 'uplink':
+                elif t_type == 'downlink':
                     results[uid]['tx'] = val
                     
         return results

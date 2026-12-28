@@ -1118,9 +1118,16 @@ def is_warp_outbound(outbound):
 
 
 def config_warp_bound(config):
-    """Whether a configuration egresses through the panel's warp-out."""
-    return any(is_warp_outbound(outbound)
-               for outbound in (config or {}).get('outbounds') or [])
+    """Whether a configuration egresses through the panel's warp-out.
+
+    Xray uses a WireGuard outbound; current sing-box uses a WireGuard endpoint.
+    Accepting both also lets an existing panel migrate its obsolete sing-box
+    binding without temporarily reporting WARP as unlinked.
+    """
+    config = config or {}
+    return any(is_warp_outbound(item)
+               for key in ('outbounds', 'endpoints')
+               for item in config.get(key) or [])
 
 
 def config_warp_managed(config):

@@ -1420,7 +1420,7 @@ class XrayRuntimeTests(unittest.TestCase):
 
     def test_xray_instances_are_targets_and_their_manager_serves_one(self):
         server = {'protocols': {'xray': {}, 'xray__2': {}, 'awg': {}, 'awg_legacy': {}}}
-        self.assertEqual(WARP_CONSUMER_BASES, ('awg', 'awg2', 'awg3', 'xray'))
+        self.assertEqual(WARP_CONSUMER_BASES, ('awg', 'awg2', 'awg3', 'xray', 'naive'))
         self.assertEqual(self.runtime._consumer_protocols(server), ['xray', 'xray__2', 'awg'])
         self.assertEqual(self.runtime._targets(server, None), ['xray', 'xray__2', 'awg'])
         self.assertEqual(self.runtime._targets(server, 'xray__2'), ['xray__2'])

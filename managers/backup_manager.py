@@ -141,6 +141,11 @@ class BackupManager:
             http_config_dir = inst_path('/opt/amnezia/httpproxy')
             paths['host'] = [config_dir, http_config_dir]
             paths['container'] = []
+        elif base == 'naive':
+            # Host files are authoritative for both sing-box and Caddy. The
+            # second container only shares the core network namespace.
+            paths['host'] = ['/opt/amnezia/naive']
+            paths['container'] = []
         elif base == 'nginx':
             paths['host'] = ['/opt/amnezia/nginx']
             paths['container'] = ['/etc/nginx/conf.d', '/usr/share/nginx/html']
@@ -267,11 +272,11 @@ for c in {containers_words}; do
   for p in {container_paths}; do copy_container_path "$c" "$p"; done
 done
 for root in "$work_dir/host" "$work_dir/container"; do
-  rm -rf "$root/opt/amnezia/awg/warp" "$root/opt/amnezia/exit/warp" "$root"/opt/amnezia/xray*/warp
+  rm -rf "$root/opt/amnezia/awg/warp" "$root/opt/amnezia/exit/warp" "$root"/opt/amnezia/xray*/warp "$root/opt/amnezia/naive/warp"
   rm -f "$root/opt/amnezia/awg/"warp-link-*
 done
-# The WARP tunnel an Xray instance egresses through lives in its server.json,
-# private key included, while the identity itself (warp/) is never archived.
+# The WARP tunnel lives in a core's JSON configuration, private key included,
+# while the identity itself (warp/) is never archived.
 # The key must not be either: it is replaced with a syntactically valid
 # throwaway, so the restored instance keeps the outbound and stays cut off
 # until the panel binds it to a fresh identity.
@@ -280,7 +285,7 @@ scrub_file() {{
   sed "$1" "$2" > "$2.awp-scrub" && cat "$2.awp-scrub" > "$2"
   rm -f "$2.awp-scrub"
 }}
-for f in "$work_dir"/host/opt/amnezia/xray*/server.json; do
+for f in "$work_dir"/host/opt/amnezia/xray*/server.json "$work_dir"/host/opt/amnezia/naive/config.json; do
   [ -f "$f" ] || continue
   grep -q '"warp-out"' "$f" || continue
   account="$(dirname "${{f#"$work_dir/host"}}")/warp/account.toml"
@@ -321,13 +326,17 @@ try:
 except (OSError, ValueError) as exc:
     sys.exit('WARP: cannot read %s to take the key out: %s' % (source, exc))
 scrubbed = False
-for outbound in (config.get('outbounds') if isinstance(config, dict) else None) or []:
-    if not isinstance(outbound, dict) or outbound.get('tag') != 'warp-out':
-        continue
-    settings = outbound.get('settings')
-    if isinstance(settings, dict) and 'secretKey' in settings:
-        settings['secretKey'] = throwaway
-        scrubbed = True
+for key in ('outbounds', 'endpoints'):
+    for outbound in (config.get(key) if isinstance(config, dict) else None) or []:
+        if not isinstance(outbound, dict) or outbound.get('tag') != 'warp-out':
+            continue
+        settings = outbound.get('settings')
+        if isinstance(settings, dict) and 'secretKey' in settings:
+            settings['secretKey'] = throwaway
+            scrubbed = True
+        elif 'private_key' in outbound:
+            outbound['private_key'] = throwaway
+            scrubbed = True
 if not scrubbed:
     sys.exit(0)
 with open(sibling, 'w', encoding='utf-8') as handle:
@@ -548,7 +557,7 @@ printf '%s\n' "$archive"
             if str(info.get('protocol') or '') != str(protocol):
                 return {'status': 'error', 'message': 'Backup protocol mismatch'}
             warp_outbound = (self._archive_warp_bound(local_path)
-                             if self.proto_base(protocol) == 'xray' else False)
+                             if self.proto_base(protocol) in ('xray', 'naive') else False)
         finally:
             try:
                 os.remove(local_path)
@@ -616,6 +625,12 @@ fi
                 http_q = shlex.quote(http_name)
                 extra_restart_cmds = f"""if docker inspect {http_q} >/dev/null 2>&1; then
   docker restart {http_q} >/dev/null 2>&1 || true
+fi
+"""
+        elif self.proto_base(protocol) == 'naive':
+            # The core restart alone does not reload a restored Caddyfile.
+            extra_restart_cmds = """if docker inspect amnezia-naive-caddy >/dev/null 2>&1; then
+  docker restart amnezia-naive-caddy >/dev/null 2>&1 || true
 fi
 """
 
@@ -710,7 +725,7 @@ echo "restore_success"
 
     @staticmethod
     def _archive_warp_bound(path):
-        """Whether an archived Xray configuration carries the WARP outbound
+        """Whether an archived core configuration carries the WARP outbound
         (create_backup leaves it in, with a key that belongs to nobody)."""
         import warp_service as ws
         try:
@@ -719,7 +734,9 @@ echo "restore_success"
                     name = BackupManager.normalize_member_name(member.name)
                     if not member.isfile() or member.size > 8 * 1024 * 1024:
                         continue
-                    if not re.fullmatch(r'(host|container)/opt/amnezia/xray[^/]*/server\.json', name):
+                    if not re.fullmatch(
+                            r'(host|container)/opt/amnezia/(?:xray[^/]*/server|naive/config)\.json',
+                            name):
                         continue
                     raw = archive.extractfile(member)
                     if raw is None:
@@ -728,5 +745,5 @@ echo "restore_success"
                     if isinstance(config, dict) and ws.config_warp_bound(config):
                         return True
         except Exception:
-            logger.exception('Could not inspect the archived Xray configuration for a WARP outbound')
+            logger.exception('Could not inspect the archived core configuration for a WARP outbound')
         return False

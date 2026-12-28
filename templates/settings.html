@@ -1081,6 +1081,7 @@
     // серверов содержат SSH-секреты и не должны сериализоваться в эту страницу.
     const serversData = {{ servers_public | tojson }};
     const protocolLabels = {{ server_protocol_labels | tojson }};
+    const userConnectionProtocolBases = {{ user_connection_protocols | tojson }};
     let botEnabled = {{ 'true' if telegram_settings.enabled else 'false' }};
 
     function updateProtocolsForSync() {
@@ -1094,7 +1095,7 @@
         let count = 0;
 
         for (const [key, info] of Object.entries(protocols)) {
-            if (info.installed && key !== 'exit') {  // exit node has no client connections
+            if (info.installed && userConnectionProtocolBases.includes(key.split('__', 1)[0])) {
                 const opt = document.createElement('option');
                 opt.value = key;
                 opt.textContent = (protocolLabels[serverIdx] || {})[key] || key;
@@ -2297,6 +2298,12 @@ function renderSubscriptionStatus(res) {
         p.textContent = row.url ? `${row.username}: ${row.url}`
             : `${row.username}: /${res.path}/${row.token} — ${row.links || 0}`;
         box.appendChild(p);
+        if (row.shadowrocket_url) {
+            const shadow = document.createElement('div');
+            shadow.className = 'text-muted text-sm';
+            shadow.textContent = `Shadowrocket: ${row.shadowrocket_url}`;
+            box.appendChild(shadow);
+        }
     });
     (res.errors || []).forEach(text => {
         const p = document.createElement('div');
@@ -2347,7 +2354,8 @@ async function pushSubscriptions() {
     try {
         const res = await apiCall('/api/subscription/status', 'GET');
         renderSubscriptionStatus({path: res.path,
-            pushed: (res.urls || []).map(u => ({username: u.username, url: u.url})),
+            pushed: (res.urls || []).map(u => ({username: u.username, url: u.url,
+                shadowrocket_url: u.shadowrocket_url})),
             errors: []});
     } catch (e) { /* the block is optional; stay quiet */ }
 })();

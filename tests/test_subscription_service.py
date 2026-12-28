@@ -170,6 +170,10 @@ class UserinfoTests(unittest.TestCase):
         self.assertIn('subscription-userinfo "upload=0; download=450; total=700"',
                       block)
         self.assertIn('profile-title "My VPN"', block)
+        self.assertNotIn('if ($http_user_agent', block)
+        self.assertIn('try_files $uri$panel_subscription_suffix =404;', block)
+        self.assertIn('add_header Cache-Control "no-store" always;', block)
+        self.assertIn('add_header Vary "User-Agent" always;', block)
         # generic fallback location still present for unknown tokens
         self.assertIn('location /sub/', block)
         # exactly one exact-match location per entry
@@ -242,6 +246,68 @@ class SubscriptionPushTests(unittest.TestCase):
         self.assertEqual(base, 'vless://peer-1@entry:443?type=tcp')
         self.assertEqual(urllib.parse.unquote(fragment), '198.51.100.1 · Xray')
         self.assertTrue(any('mkdir -p' in cmd for cmd in self.sudo))
+        self.assertEqual(len(self.uploads), 2)
+        shadow_content, shadow_path = self.uploads[1]
+        self.assertEqual(shadow_path, f"{NginxManager.HTML_DIR}/sub/{token}.shadowrocket")
+        self.assertEqual(base64.b64decode(shadow_content).decode(), decoded)
+
+    def test_push_gives_shadowrocket_a_base64_http2_naive_link(self):
+        user = self.data['users'][0]
+        self.data['servers'][1]['protocols']['naive'] = {
+            'public_host': 'public.example'}
+        self.data['user_connections'].append(
+            dict(id='c2', user_id='u1', server_id=1,
+                 protocol='naive', client_id='peer-naive'))
+        ssh = self._ssh()
+        manager = Mock()
+
+        def config(protocol, client_id, host, port, **kwargs):
+            if protocol == 'naive':
+                return ('naive+https://alice:p%3Aa%2Fss%40word'
+                        '@entry.example:443#old-note')
+            return 'vless://peer-1@entry:443?type=tcp#old-note'
+
+        manager.get_client_config = Mock(side_effect=config)
+        with patch.object(panel, 'get_ssh', return_value=ssh), \
+             patch.object(panel, 'get_protocol_manager', return_value=manager), \
+             patch.object(panel, 'protocol_public_endpoint',
+                          return_value=('entry.example', None)), \
+             patch.object(panel, 'xray_fp_kwargs', return_value={}):
+            token, links, errors, unchanged = panel.push_user_subscription(
+                self.data, user,
+                {'enabled': True, 'server_uid': 'mask', 'path': 'sub'},
+                self.data['servers'][0])
+
+        self.assertEqual((links, errors, unchanged), (2, [], False))
+        self.assertEqual(len(self.uploads), 2)
+        generic = base64.b64decode(self.uploads[0][0]).decode().split('\n')
+        shadowrocket = base64.b64decode(self.uploads[1][0]).decode().split('\n')
+        self.assertTrue(generic[0].startswith('vless://'))
+        self.assertEqual(shadowrocket[0], generic[0])
+        self.assertTrue(generic[1].startswith(
+            'naive+https://alice:p%3Aa%2Fss%40word@entry.example:443#'))
+        generic_naive = urllib.parse.urlsplit(generic[1])
+        shadow_naive = urllib.parse.urlsplit(shadowrocket[1])
+        self.assertEqual(shadow_naive.scheme, 'http2')
+        self.assertNotIn('@', shadow_naive.netloc)
+        encoded_authority = shadow_naive.netloc
+        decoded_authority = base64.b64decode(
+            encoded_authority + '=' * (-len(encoded_authority) % 4)).decode()
+        self.assertEqual(decoded_authority, generic_naive.netloc)
+        self.assertEqual(shadow_naive.fragment, generic_naive.fragment)
+        shadow_query = urllib.parse.parse_qs(shadow_naive.query)
+        self.assertEqual(shadow_query['padding'], ['1'])
+        self.assertEqual(shadow_query['peer'], ['entry.example'])
+        self.assertEqual(shadow_query['alpn'], ['h2,http/1.1'])
+        self.assertEqual(generic_naive.query, '')
+        self.assertEqual(self.uploads[0][1],
+                         f"{NginxManager.HTML_DIR}/sub/{token}")
+        self.assertEqual(self.uploads[1][1],
+                         f"{NginxManager.HTML_DIR}/sub/{token}.shadowrocket")
+        naive_call = manager.get_client_config.call_args_list[1]
+        self.assertEqual(naive_call.args,
+                         ('naive', 'peer-naive', 'entry.example', 443))
+        self.assertEqual(naive_call.kwargs['public_host'], 'public.example')
 
     def test_push_uses_named_server_and_instance(self):
         user = self.data['users'][0]
@@ -474,11 +540,20 @@ class SubscriptionConfigTests(unittest.TestCase):
         base = self._base_config()
         injected = panel._apply_subscription_config_text(base, 'sub', 'My VPN')
         self.assertIn('location /sub/', injected)
+        self.assertIn('map $http_user_agent $panel_subscription_suffix {', injected)
+        self.assertIn('~*Shadowrocket ".shadowrocket";', injected)
+        self.assertLess(injected.index('map $http_user_agent'),
+                        injected.index('server {'))
+        self.assertNotIn('if ($http_user_agent', injected)
         self.assertIn('add_header profile-title "My VPN" always;', injected)
         self.assertIn('profile-update-interval "6"', injected)
+        self.assertEqual(panel._apply_subscription_config_text(
+            injected, 'sub', 'My VPN'), injected)
 
         replaced = panel._apply_subscription_config_text(
             injected, 'sub2', panel._subscription_profile_title('Другое имя'))
+        self.assertEqual(replaced.count(
+            'map $http_user_agent $panel_subscription_suffix {'), 1)
         self.assertNotIn('location /sub/', replaced)
         self.assertIn('location /sub2/', replaced)
         title = 'profile-title "base64:'
@@ -489,8 +564,9 @@ class SubscriptionConfigTests(unittest.TestCase):
 
         removed = panel._apply_subscription_config_text(replaced, remove=True)
         self.assertNotIn('panel subscription (managed)', removed)
-        normalize = lambda text: re.sub(r'\n{2,}', '\n', text).strip()
-        self.assertEqual(normalize(removed), normalize(base))
+        self.assertNotIn('panel subscription client map (managed)', removed)
+        self.assertNotIn('$panel_subscription_suffix', removed)
+        self.assertEqual(removed, base)
 
     def test_injection_targets_the_last_server_block(self):
         injected = panel._apply_subscription_config_text(
@@ -562,6 +638,20 @@ class AutoPushTests(unittest.TestCase):
         self.assertIsNone(self.data['users'][0].get('sub_url'))
 
 
+    def test_manual_push_does_not_hide_an_nginx_config_failure(self):
+        self.data = opt_in(self.data)
+        manager = Mock()
+        manager.get_client_config.return_value = 'vless://peer-1@entry:443'
+        with patch.object(panel, 'get_ssh', return_value=self.ssh), \
+             patch.object(panel, 'get_protocol_manager', return_value=manager), \
+             patch.object(panel, '_subscription_mask_domain',
+                          return_value='mask.example'), \
+             patch.object(panel, '_apply_subscription_config',
+                          side_effect=RuntimeError('nginx rejected the config')):
+            with self.assertRaisesRegex(RuntimeError,
+                                        'nginx rejected the config'):
+                panel.push_all_subscriptions(self.data)
+
     def test_auto_push_is_silent_when_disabled(self):
         self.data['settings'] = {'subscription': {
             'enabled': False, 'server_uid': 'mask', 'path': 'sub'}}
@@ -600,7 +690,7 @@ class AutoPushTests(unittest.TestCase):
                           return_value='mask.example'), \
              patch.object(panel, 'save_data', Mock()):
             panel.auto_push_subscriptions(self.data, ['u1'])
-        self.assertEqual(len(self.uploads), 1)
+        self.assertEqual(len(self.uploads), 2)
         self.assertTrue(self.data['users'][0]['sub_url']
                         .startswith('https://mask.example/sub/'))
         self.assertIn('amneziawg://', base64.b64decode(self.uploads[0][0]).decode())
@@ -627,13 +717,46 @@ class AutoPushTests(unittest.TestCase):
         with patch.object(panel, 'get_ssh', return_value=self.ssh), \
              patch.object(panel, 'get_protocol_manager', return_value=fake_manager()), \
              patch.object(panel, '_subscription_mask_domain',
-                          return_value='mask.example'):
+                          return_value='mask.example'), \
+             patch.object(panel, '_apply_subscription_config', return_value=True):
             outcome = panel.push_all_subscriptions(self.data)
 
         self.assertEqual(outcome['pushed'], [])
         self.assertEqual(self.uploads, [])
         self.assertIsNone(user.get('sub_url'))
         self.assertTrue(any('rm -f' in cmd and token in cmd for cmd in self.sudo))
+
+    def test_prune_removes_only_stale_generic_and_shadowrocket_files(self):
+        valid = 'a' * 32
+        stale = 'b' * 32
+        names = [valid, valid + '.shadowrocket', stale,
+                 stale + '.shadowrocket', 'index.html']
+
+        def ls(command, **kwargs):
+            if command.startswith('ls -1'):
+                return ('\n'.join(names), '', 0)
+            return ('', '', 0)
+
+        self.ssh.run_sudo_command = lambda *a, **k: (
+            self.sudo.append(a[0] if a else '') or ls(*a, **k))
+        with patch.object(panel, 'get_ssh', return_value=self.ssh):
+            panel._subscription_prune_stale_files(
+                self.data, self.data['servers'][0], {'path': 'sub'}, {valid})
+        removed = [cmd for cmd in self.sudo if cmd.startswith('rm -f')]
+        self.assertEqual(len(removed), 2)
+        self.assertTrue(any(cmd.endswith('/' + stale) for cmd in removed))
+        self.assertTrue(any(cmd.endswith('/' + stale + '.shadowrocket')
+                            for cmd in removed))
+        self.assertFalse(any(valid in cmd for cmd in removed))
+
+    def test_token_reset_cleanup_removes_both_representations(self):
+        token = 'c' * 32
+        with patch.object(panel, 'get_ssh', return_value=self.ssh):
+            panel._remove_subscription_files(
+                self.data['servers'][0], {'path': 'sub'}, token)
+        remove = next(cmd for cmd in self.sudo if cmd.startswith('rm -f'))
+        self.assertIn('/' + token + ' ', remove)
+        self.assertIn('/' + token + '.shadowrocket', remove)
 
 
 class SubscriptionEndpointsTests(unittest.TestCase):
@@ -775,6 +898,19 @@ class SubscriptionEndpointsTests(unittest.TestCase):
              patch.object(panel, '_check_admin', lambda request: True):
             self.assertTrue(panel.api_subscription_status(self.request())['include_awg'])
 
+    def test_status_offers_an_explicit_shadowrocket_url(self):
+        data = opt_in(state())
+        data['users'][0]['sub_token'] = 'a' * 32
+        with patch.object(panel, 'load_data', return_value=data), \
+             patch.object(panel, '_check_admin', lambda request: True), \
+             patch.object(panel, '_subscription_mask_domain',
+                          return_value='mask.example'):
+            result = panel.api_subscription_status(self.request())
+        entry = result['urls'][0]
+        self.assertEqual(entry['url'], 'https://mask.example/sub/' + 'a' * 32)
+        self.assertEqual(entry['shadowrocket_url'],
+                         entry['url'] + '.shadowrocket')
+
     def test_endpoints_require_admin(self):
         data = state()
         with patch.object(panel, 'load_data', return_value=data), \
@@ -831,9 +967,12 @@ class AmneziawgLinkTests(unittest.TestCase):
 
     def test_targets_are_xray_only_until_the_admin_opts_in(self):
         data = mixed_state()
-        data['user_connections'].append(
+        data['user_connections'].extend([
             dict(id='c3', user_id='u1', server_id=1,
-                 protocol='wireguard', client_id='w'))
+                 protocol='wireguard', client_id='w'),
+            dict(id='c4', user_id='u1', server_id=1,
+                 protocol='naive', client_id='n'),
+        ])
 
         def carried(subscription):
             data['settings'] = {'subscription': subscription}
@@ -843,11 +982,11 @@ class AmneziawgLinkTests(unittest.TestCase):
 
         on = {'enabled': True, 'server_uid': 'mask', 'path': 'sub',
               'include_awg': True}
-        self.assertEqual(carried(on), ['xray', 'awg'])
-        # plain WireGuard is not AmneziaWG, opted in or not
+        self.assertEqual(carried(on), ['xray', 'awg', 'naive'])
+        # Plain WireGuard is not AmneziaWG; NaiveProxy needs no opt-in.
         on['include_awg'] = False
-        self.assertEqual(carried(on), ['xray'])
-        self.assertEqual(carried({}), ['xray'])
+        self.assertEqual(carried(on), ['xray', 'naive'])
+        self.assertEqual(carried({}), ['xray', 'naive'])
 
     def test_every_amneziawg_instance_family_is_carried_when_opted_in(self):
         families = panel.AWG_PROTOCOLS + ('awg__2', 'awg3__3')
@@ -880,6 +1019,8 @@ class SubscriptionSettingsTemplateTests(unittest.TestCase):
         # and it is what the save request sends
         self.assertIn("include_awg: document.getElementById('sub_include_awg').checked",
                       source)
+        self.assertIn('Shadowrocket: ${row.shadowrocket_url}', source)
+        self.assertIn('shadowrocket_url: u.shadowrocket_url', source)
 
 
 class SettingsPageRenderTests(unittest.TestCase):
@@ -918,7 +1059,7 @@ class SettingsPageRenderTests(unittest.TestCase):
             page = client.get('/settings')
         self.assertEqual(page.status_code, 200)
         html = page.text
-        self.assertIn('Subscriptions (Xray / AmneziaWG)', html)
+        self.assertIn('Subscriptions (Xray / NaiveProxy / AmneziaWG)', html)
         block = html[html.index('id="subFields"'):]
         return block[:block.index('id="subName"')]
 

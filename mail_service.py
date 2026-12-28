@@ -53,7 +53,7 @@ SECURITY_CHOICES = ('none', 'starttls', 'ssl')
 
 # Protocols whose "config" is already a link: nothing to attach, and wrapping
 # them in a .conf file would only give the user a file no client can import.
-LINK_ONLY_PROTOCOLS = ('xray', 'telemt')
+LINK_ONLY_PROTOCOLS = ('xray', 'naive', 'telemt')
 
 # Enough for a user with a peer on every server; a bulk run that tried to
 # attach more than this hit something other than a normal account.
