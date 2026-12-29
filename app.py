@@ -18406,9 +18406,9 @@ def _subscription_config_entries(data):
 
 def _subscription_config_block(sub_path, profile_title, entries=(),
                                update_interval_hours=6):
-    """Only the two exact public URLs of each valid token identify a
-    subscription. Unknown tokens and ordinary site paths get NGINX's plain
-    404 without profile headers or a User-Agent-dependent response."""
+    """Only exact valid-token URLs identify a subscription. The ordinary URL
+    selects Shadowrocket's converted payload by User-Agent; unknown tokens and
+    site paths always get a plain 404 without subscription headers."""
     nl = chr(10)
     update_interval_hours = normalize_subscription_update_interval(
         update_interval_hours)
@@ -18423,7 +18423,13 @@ def _subscription_config_block(sub_path, profile_title, entries=(),
             lines.append('        add_header profile-update-interval "'
                          + str(update_interval_hours) + '" always;')
             lines.append('        add_header Cache-Control "no-store" always;')
-            lines.append('        try_files $uri =404;')
+            if not suffix:
+                # Keep the public URL stable: Shadowrocket needs the converted
+                # NaiveProxy links, while other clients receive naive+https.
+                lines.append('        add_header Vary "User-Agent" always;')
+                lines.append('        try_files $uri$panel_subscription_suffix =404;')
+            else:
+                lines.append('        try_files $uri =404;')
             lines.append('    ' + chr(125))
     lines.append(f'    location /{sub_path}/ ' + chr(123))
     lines.append('        try_files $uri =404;')
@@ -18495,6 +18501,13 @@ def _apply_subscription_config_text(config, sub_path='sub', profile_title='',
     """Inject/replace/remove managed exact token locations in the last
     server block. Site hardening stays in place even when subscriptions are
     disabled; the administrator's index.html is never read or rewritten."""
+    client_map = (
+        '# === panel subscription client map (managed) ===\n'
+        'map $http_user_agent $panel_subscription_suffix {\n'
+        '    default "";\n'
+        '    ~*Shadowrocket ".shadowrocket";\n'
+        '}\n'
+        '# === end panel subscription client map ===\n\n')
     config = _nginx_mask_privacy_defaults(config)
     # Remove the current and the pre-exact-location managed variants.
     cleaned = re.sub(r"\n[ \t]*# === panel subscription \(managed\) ===.*?"
@@ -18509,7 +18522,7 @@ def _apply_subscription_config_text(config, sub_path='sub', profile_title='',
     index = cleaned.rstrip().rfind('}')
     if index == -1:
         raise RuntimeError('unexpected NGINX config shape')
-    return (cleaned[:index]
+    return (client_map + cleaned[:index]
             + _subscription_config_block(
                 sub_path, profile_title, entries,
                 update_interval_hours=update_interval_hours)

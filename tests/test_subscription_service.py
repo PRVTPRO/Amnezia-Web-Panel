@@ -185,9 +185,10 @@ class UserinfoTests(unittest.TestCase):
         self.assertIn('profile-title "My VPN"', block)
         self.assertNotIn('if ($http_user_agent', block)
         self.assertIn('location = /sub/' + 't' * 32 + '.shadowrocket', block)
-        self.assertEqual(block.count('try_files $uri =404;'), 3)
+        self.assertEqual(block.count('try_files $uri =404;'), 2)
+        self.assertIn('try_files $uri$panel_subscription_suffix =404;', block)
         self.assertIn('add_header Cache-Control "no-store" always;', block)
-        self.assertNotIn('Vary "User-Agent"', block)
+        self.assertEqual(block.count('add_header Vary "User-Agent" always;'), 1)
         # Unknown tokens use the same bare 404 as ordinary unknown pages.
         generic = block.split('location /sub/ {', 1)[1]
         self.assertNotIn('add_header', generic)
@@ -570,7 +571,10 @@ class SubscriptionConfigTests(unittest.TestCase):
         injected = panel._apply_subscription_config_text(
             base, 'sub', 'My VPN', entries=entries)
         self.assertIn('location /sub/', injected)
-        self.assertNotIn('panel_subscription_suffix', injected)
+        self.assertIn('map $http_user_agent $panel_subscription_suffix {', injected)
+        self.assertIn('~*Shadowrocket ".shadowrocket";', injected)
+        self.assertLess(injected.index('map $http_user_agent'),
+                        injected.index('server {'))
         self.assertNotIn('if ($http_user_agent', injected)
         self.assertIn('add_header profile-title "My VPN" always;', injected)
         self.assertIn('profile-update-interval "6"', injected)
@@ -594,6 +598,23 @@ class SubscriptionConfigTests(unittest.TestCase):
         self.assertNotIn('panel subscription client map (managed)', removed)
         self.assertNotIn('$panel_subscription_suffix', removed)
         self.assertEqual(removed, base)
+
+    def test_ordinary_url_selects_the_shadowrocket_naive_payload(self):
+        token = 'a' * 32
+        injected = panel._apply_subscription_config_text(
+            self._base_config(), 'sub', 'My VPN',
+            entries=[(token, 'upload=0')])
+        ordinary = injected.split(
+            f'location = /sub/{token} ' + '{', 1)[1].split('}', 1)[0]
+        shadowrocket = injected.split(
+            f'location = /sub/{token}.shadowrocket ' + '{', 1)[1].split('}', 1)[0]
+        generic = injected.split('location /sub/ {', 1)[1]
+        self.assertIn('try_files $uri$panel_subscription_suffix =404;', ordinary)
+        self.assertIn('add_header Vary "User-Agent" always;', ordinary)
+        self.assertIn('try_files $uri =404;', shadowrocket)
+        self.assertNotIn('$panel_subscription_suffix', shadowrocket)
+        self.assertNotIn('$panel_subscription_suffix', generic)
+        self.assertNotIn('add_header', generic)
 
     def test_injection_replaces_the_update_interval(self):
         entries = [('t' * 32, 'upload=0')]
