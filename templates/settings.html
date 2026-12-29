@@ -963,6 +963,12 @@
                     <div class="form-hint">{{ _('subscription_name_hint') }}</div>
                 </div>
                 <div class="form-group">
+                    <label class="form-label" for="subUpdateInterval">{{ _('subscription_update_interval_label') }}</label>
+                    <input type="number" class="form-input" id="subUpdateInterval" min="0" max="8760" step="1"
+                        value="{{ subscription_settings.update_interval_hours }}">
+                    <div class="form-hint">{{ _('subscription_update_interval_hint') }}</div>
+                </div>
+                <div class="form-group">
                     <label class="form-label">{{ _('subscription_server_label') }}</label>
                     <select class="form-input" id="subServer">
                         <option value="">—</option>
@@ -2324,6 +2330,7 @@ async function saveSubscription() {
                 path: document.getElementById('subPath').value.trim() || 'sub',
                 name: document.getElementById('subName').value.trim(),
                 include_awg: document.getElementById('sub_include_awg').checked,
+                update_interval_hours: parseInt(document.getElementById('subUpdateInterval').value || '6', 10),
             });
         renderSubscriptionStatus(res);
         showToast(_('saved') || 'Saved', 'success');
@@ -2334,12 +2341,22 @@ async function saveSubscription() {
     }
 }
 
+async function waitForSubscriptionPush(jobId) {
+    while (true) {
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        const res = await apiCall('/api/subscription/push/' + encodeURIComponent(jobId), 'GET');
+        if (res.status === 'success') return res;
+        if (res.status === 'failed') throw new Error(res.error || 'Subscription rebuild failed');
+    }
+}
+
 async function pushSubscriptions() {
     if (typeof panelBlockAdminWrite === 'function' && panelBlockAdminWrite()) return;
     const btn = document.getElementById('subPushBtn');
     btn.disabled = true;
     try {
-        const res = await apiCall('/api/subscription/push', 'POST', {});
+        const job = await apiCall('/api/subscription/push', 'POST', {background: true});
+        const res = await waitForSubscriptionPush(job.job_id);
         renderSubscriptionStatus(res);
         showToast(_('saved') || 'OK', 'success');
     } catch (err) {

@@ -113,6 +113,8 @@
   "subscription_enable": "Activer la fonctionnalité d'abonnement",
   "subscription_include_awg": "Inclure AmneziaWG dans les abonnements",
   "subscription_include_awg_hint": "Tous les clients ne comprennent pas les liens AmneziaWG : cela fonctionne, par exemple, avec YPtun.",
+  "subscription_update_interval_label": "Intervalle de mise à jour automatique, heures",
+  "subscription_update_interval_hint": "Fréquence à laquelle les clients doivent actualiser l'abonnement. 0 désactive la mise à jour automatique ; l'actualisation manuelle reste disponible.",
   "subscription_server_label": "Serveur NGINX (hébergeur d'abonnements)",
   "subscription_server_hint": "Les fichiers sont placés dans la racine html du NGINX de ce serveur ; les clients les récupèrent via son domaine.",
   "subscription_path_label": "Chemin d'abonnement",

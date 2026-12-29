@@ -113,6 +113,8 @@
   "subscription_enable": "启用订阅功能",
   "subscription_include_awg": "在订阅中包含 AmneziaWG",
   "subscription_include_awg_hint": "并非所有客户端都支持 AmneziaWG 链接，例如 YPtun 支持。",
+  "subscription_update_interval_label": "自动更新间隔（小时）",
+  "subscription_update_interval_hint": "客户端刷新订阅的频率。0 表示禁用自动更新，仍可手动刷新。",
   "subscription_server_label": "NGINX 服务器（订阅存放处）",
   "subscription_server_hint": "文件放置在该服务器 NGINX 的 html 根目录中；客户端通过其域名获取。",
   "subscription_path_label": "订阅路径",
