@@ -6,7 +6,8 @@ then carries `AllowedIPs = 0.0.0.0/0 minus those networks minus local ranges`,
 so traffic to them leaves through the user's own ISP and everything else goes
 into the tunnel. Nothing changes on the server: a peer's server-side
 AllowedIPs is its tunnel address, so configs issued before keep working next
-to regenerated ones. IPv6 parts of the line (`::/0`) are left as they are.
+to regenerated ones. A full IPv6 route is split into two /1s so AmneziaVPN
+on Windows does not enable LAN route capture on seeing a /0 (issue #471).
 
 Size matters on Windows: every AllowedIPs entry becomes an on-link route plus
 a broadcast /32 Windows adds by itself. With the full Russian list (~8.7k
@@ -46,6 +47,8 @@ LOCAL_V4 = tuple(ipaddress.IPv4Network(n) for n in (
     '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/3'))
 
 FULL_TUNNEL_V4 = '0.0.0.0/0'
+FULL_TUNNEL_V6 = '::/0'
+SPLIT_TUNNEL_V6 = ('::/1', '8000::/1')
 MAX_NETWORKS = 100000
 # Above this many AllowedIPs entries Windows clients slow down noticeably.
 LARGE_ALLOWED_IPS = 3000
@@ -159,9 +162,11 @@ def parse_networks(text):
 
 
 def normalize(networks):
-    """Collapse, sort and stringify; drops ranges the client never routes anyway."""
-    collapsed = ipaddress.collapse_addresses(networks)
-    return [str(n) for n in collapsed if not any(n.subnet_of(local) for local in LOCAL_V4)]
+    """Keep explicit LAN entries: an empty list would disable the policy.
+
+    tunnel_entries merges them with LOCAL_V4 when calculating routes.
+    """
+    return [str(n) for n in ipaddress.collapse_addresses(networks)]
 
 
 # ======================== AllowedIPs ========================
@@ -212,7 +217,8 @@ def rewrite_allowed_ips(config_text, entries):
     """Replace 0.0.0.0/0 in the [Peer] AllowedIPs line with `entries`.
 
     Lines without 0.0.0.0/0 were narrowed on purpose (a hand-edited config)
-    and are left alone, as is every other part of the line (::/0 included).
+    and are left alone. Split an existing ::/0 without adding IPv6 to
+    IPv4-only configs or widening custom IPv6 routes.
     """
     if not entries or not config_text:
         return config_text
@@ -220,7 +226,13 @@ def rewrite_allowed_ips(config_text, entries):
     def expand(parts):
         if FULL_TUNNEL_V4 not in parts:
             return None
-        return list(entries) + [p for p in parts if p != FULL_TUNNEL_V4]
+        expanded = list(entries)
+        for part in parts:
+            if part == FULL_TUNNEL_V6:
+                expanded.extend(SPLIT_TUNNEL_V6)
+            elif part != FULL_TUNNEL_V4:
+                expanded.append(part)
+        return expanded
 
     return _map_allowed_ips(config_text, expand)
 
@@ -238,7 +250,10 @@ def fold_allowed_ips(config_text, entries):
         v4 = [p for p in parts if ':' not in p]
         if set(v4) != wanted:
             return None
-        return [FULL_TUNNEL_V4] + [p for p in parts if ':' in p]
+        v6 = [p for p in parts if ':' in p]
+        if all(prefix in v6 for prefix in SPLIT_TUNNEL_V6):
+            v6 = [FULL_TUNNEL_V6] + [p for p in v6 if p not in SPLIT_TUNNEL_V6]
+        return [FULL_TUNNEL_V4] + v6
 
     return _map_allowed_ips(config_text, fold)
 

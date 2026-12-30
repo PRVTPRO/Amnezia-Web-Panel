@@ -64,10 +64,10 @@ class ParseNetworksTests(unittest.TestCase):
                 split_tunnel.parse_networks('\n'.join(f'1.1.{i}.0/24' for i in range(5)))
         self.assertEqual(ctx.exception.code, 'too_many')
 
-    def test_normalize_collapses_and_drops_local_ranges(self):
+    def test_normalize_collapses_and_keeps_explicit_local_ranges(self):
         nets = [ipaddress.IPv4Network(n) for n in
                 ('10.0.0.0/8', '192.168.1.0/24', '5.0.0.0/9', '5.128.0.0/9', '5.1.0.0/16')]
-        self.assertEqual(split_tunnel.normalize(nets), ['5.0.0.0/8'])
+        self.assertEqual(split_tunnel.normalize(nets), ['5.0.0.0/8', '10.0.0.0/8', '192.168.1.0/24'])
 
 
 class AllowedIpsTests(unittest.TestCase):
@@ -90,15 +90,23 @@ class AllowedIpsTests(unittest.TestCase):
         config = ('[Interface]\nAddress = 10.8.1.2/32\nPrivateKey = abc=\n\n'
                   '[Peer]\nPublicKey = def=\nAllowedIPs = 0.0.0.0/0, ::/0\r\nEndpoint = 203.0.113.1:1\n')
         out = split_tunnel.rewrite_allowed_ips(config, ['1.0.0.0/8', '2.0.0.0/7'])
-        self.assertIn('AllowedIPs = 1.0.0.0/8, 2.0.0.0/7, ::/0\r\n', out)
+        self.assertIn('AllowedIPs = 1.0.0.0/8, 2.0.0.0/7, ::/1, 8000::/1\r\n', out)
         self.assertIn('PrivateKey = abc=\n', out)
         self.assertEqual(split_tunnel.fold_allowed_ips(out, ['2.0.0.0/7', '1.0.0.0/8']), config)
 
     def test_rewrite_leaves_narrowed_and_interface_lines_alone(self):
-        narrowed = '[Peer]\nAllowedIPs = 10.8.0.0/24\n'
+        narrowed = '[Peer]\nAllowedIPs = 10.8.0.0/24, ::/0\n'
         self.assertEqual(split_tunnel.rewrite_allowed_ips(narrowed, ['1.0.0.0/8']), narrowed)
         interface_only = '[Interface]\nAllowedIPs = 0.0.0.0/0\n'
         self.assertEqual(split_tunnel.rewrite_allowed_ips(interface_only, ['1.0.0.0/8']), interface_only)
+
+    def test_rewrite_does_not_add_or_widen_ipv6_routes(self):
+        for suffix in ('', ', fd00::/8', ', ::/1', ', 8000::/1'):
+            with self.subTest(suffix=suffix):
+                config = '[Peer]\nAllowedIPs = 0.0.0.0/0' + suffix
+                out = split_tunnel.rewrite_allowed_ips(config, ['1.0.0.0/8'])
+                self.assertEqual(out, '[Peer]\nAllowedIPs = 1.0.0.0/8' + suffix)
+                self.assertEqual(split_tunnel.fold_allowed_ips(out, ['1.0.0.0/8']), config)
 
     def test_fold_ignores_lists_that_do_not_match(self):
         config = '[Peer]\nAllowedIPs = 1.0.0.0/8, ::/0\n'
@@ -224,7 +232,10 @@ class GeneratedConfigTests(unittest.TestCase):
         self.store(True, ['77.88.0.0/18'])
         config = awg_manager().get_client_config('awg3', 'peer', '203.0.113.9', '55424')
         entries = split_tunnel.tunnel_entries(['77.88.0.0/18'])
-        self.assertEqual(allowed_line(config), 'AllowedIPs = ' + ', '.join(entries + ['::/0']))
+        self.assertEqual(allowed_line(config), 'AllowedIPs = ' + ', '.join(entries + ['::/1', '8000::/1']))
+        routes = [ipaddress.ip_network(n) for n in allowed_line(config).split(' = ')[1].split(', ')]
+        self.assertFalse(any(n.prefixlen == 0 for n in routes))
+        self.assertEqual(covered(n for n in routes if n.version == 6), 2 ** 128)
         self.assertIn('Endpoint = 203.0.113.9:55424', config)
         self.assertIn('Address = 10.8.1.6/32', config)
 
@@ -247,7 +258,7 @@ class GeneratedConfigTests(unittest.TestCase):
         mgr._get_server_psk = lambda: 'serverpsk'
         mgr._get_dns = lambda ud: '1.1.1.1'
         config = mgr.get_client_config('peer', '203.0.113.9', port='51820')
-        self.assertTrue(allowed_line(config).endswith(', ::/0'))
+        self.assertTrue(allowed_line(config).endswith(', ::/1, 8000::/1'))
         self.assertNotIn('0.0.0.0/0', config)
 
     def test_list_changes_are_picked_up_without_restart(self):
@@ -330,6 +341,24 @@ class SplitTunnelApiTests(unittest.TestCase):
         everything = self.client.post('/api/settings/split-tunnel', headers=self.auth,
                                       json={'enabled': True, 'networks': '0.0.0.0/0'})
         self.assertEqual(everything.json()['code'], 'covers_all')
+
+    def test_local_only_list_stays_active_until_cleared(self):
+        url = '/api/settings/split-tunnel'
+        res = self.client.post(url, headers=self.auth,
+                               json={'enabled': True, 'networks': '192.168.0.0/16'})
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertTrue(res.json()['active'])
+        self.assertEqual(self.stored()['networks'], ['192.168.0.0/16'])
+        config = awg_manager().get_client_config('awg2', 'peer', '203.0.113.9', '55424')
+        routes = [ipaddress.ip_network(n) for n in allowed_line(config).split(' = ')[1].split(', ')]
+        self.assertFalse(any(n.prefixlen == 0 for n in routes))
+        self.assertFalse(any(ipaddress.ip_address('192.168.0.16') in n for n in routes))
+        self.assertTrue(any(ipaddress.ip_address('1.1.1.1') in n for n in routes))
+
+        cleared = self.client.post(url, headers=self.auth, json={'enabled': True, 'networks': ''})
+        self.assertFalse(cleared.json()['active'])
+        config = awg_manager().get_client_config('awg2', 'peer', '203.0.113.9', '55424')
+        self.assertEqual(allowed_line(config), 'AllowedIPs = 0.0.0.0/0, ::/0')
 
     def test_public_list_is_stored_and_switched_on_in_one_call(self):
         result = {'networks': ['77.88.0.0/18', '95.163.0.0/16'], 'source': 'public:RU',
