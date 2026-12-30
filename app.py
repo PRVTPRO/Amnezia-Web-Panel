@@ -10446,7 +10446,7 @@ def _docker_subnets(ssh):
 
 def _egress_probe_containers(server):
     """VPN containers whose traffic the egress IP must serve."""
-    vpn_bases = ('xray', 'awg', 'awg2', 'awg3', 'awg_legacy', 'wireguard')
+    vpn_bases = ('xray', 'naive', 'awg', 'awg2', 'awg3', 'awg_legacy', 'wireguard')
     names = []
     for key, info in (server.get('protocols') or {}).items():
         if protocol_base(key) in vpn_bases \
@@ -10756,8 +10756,8 @@ async def api_ipv4_ingress(request: Request, server_id: int,
 
 @app.post('/api/servers/{server_id}/ipv4/ingress/recreate', tags=["Servers"])
 async def api_ipv4_ingress_recreate(request: Request, server_id: int):
-    """Recreate the xray containers now, publishing their ports on the
-    saved ingress address. Brief downtime."""
+    """Recreate the supported VPN containers now, publishing their ports on
+    the saved ingress address. Brief downtime."""
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     recreate_token = None
@@ -10785,7 +10785,7 @@ async def api_ipv4_ingress_recreate(request: Request, server_id: int):
             awg_bases = ('awg', 'awg2', 'awg3', 'awg_legacy')
             for key in (server.get('protocols') or {}):
                 base = protocol_base(key)
-                if base == 'xray':
+                if base in ('xray', 'naive'):
                     manager = get_protocol_manager(ssh, key)
                     await asyncio.to_thread(manager.recreate_container,
                                             ingress_ip=ingress_ip)
@@ -11557,6 +11557,7 @@ async def api_install_protocol(request: Request, server_id: int, req: InstallPro
                 port=req.port,
                 domain=req.naive_domain,
                 email=req.naive_email,
+                ingress_ip=(server.get('ingress_ip') or None),
             )
         elif install_base == 'nginx':
             install_args = ()

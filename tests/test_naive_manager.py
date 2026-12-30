@@ -1,7 +1,7 @@
 import json
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from managers.backup_manager import BackupManager
 from managers.naive_manager import NaiveManager
@@ -171,7 +171,7 @@ class GeneratedConfigTests(unittest.TestCase):
                 patch.object(manager, '_apply_state',
                              side_effect=lambda state, restart=True: events.append('apply')), \
                 patch.object(manager, '_start_containers',
-                             side_effect=lambda port: events.append('start')):
+                             side_effect=lambda port, ingress_ip=None: events.append('start')):
             manager.install_protocol(
                 domain='vpn.example.com', email='admin@example.com', port=443)
         self.assertEqual(events, ['validate', 'build', 'apply', 'start'])
@@ -191,6 +191,70 @@ class GeneratedConfigTests(unittest.TestCase):
                     domain='vpn.example.com', email='admin@example.com', port=443)
         apply.assert_not_called()
         start.assert_not_called()
+
+
+class ContainerLifecycleTests(unittest.TestCase):
+    def test_start_binds_both_public_ports_to_the_ingress_ip(self):
+        manager = NaiveManager(FakeSSH())
+        manager._start_containers(8443, ingress_ip='192.0.2.10')
+        core = next(command for command in manager.ssh.commands
+                    if 'docker run -d' in command
+                    and '--name amnezia-naive ' in command)
+        self.assertIn('-p 192.0.2.10:80:80/tcp', core)
+        self.assertIn('-p 192.0.2.10:8443:443/tcp', core)
+
+        plain = NaiveManager(FakeSSH())
+        plain._start_containers(443)
+        core = next(command for command in plain.ssh.commands
+                    if 'docker run -d' in command
+                    and '--name amnezia-naive ' in command)
+        self.assertIn('-p 80:80/tcp -p 443:443/tcp', core)
+
+    def test_install_forwards_the_ingress_ip(self):
+        manager = NaiveManager(FakeSSH())
+        with patch.object(manager, '_validate_caddyfile'), \
+                patch.object(manager, '_build_core_image'), \
+                patch.object(manager, '_apply_state'), \
+                patch.object(manager, '_start_containers') as start:
+            manager.install_protocol(
+                domain='vpn.example.com', email='admin@example.com', port=443,
+                ingress_ip='192.0.2.10')
+        start.assert_called_once_with(443, ingress_ip='192.0.2.10')
+
+    def test_recreate_collects_stats_and_uses_the_saved_port(self):
+        state = state_with_client()
+        state['port'] = 8443
+        manager = NaiveManager(FakeSSH(files={
+            NaiveManager.STATE_PATH: json.dumps(state)}))
+        with patch.object(manager, '_collect_stats') as collect, \
+                patch.object(manager, '_start_containers') as start:
+            result = manager.recreate_container(ingress_ip='192.0.2.10')
+        self.assertEqual(result, {'port': 8443})
+        collect.assert_called_once()
+        start.assert_called_once_with(8443, ingress_ip='192.0.2.10')
+
+    def test_failed_bound_recreate_restores_both_containers(self):
+        manager = NaiveManager(FakeSSH(files={
+            NaiveManager.STATE_PATH: json.dumps(state_with_client())}))
+        with patch.object(manager, '_collect_stats'), \
+                patch.object(manager, '_start_containers',
+                             side_effect=[RuntimeError('bind failed'), None]) as start:
+            with self.assertRaisesRegex(RuntimeError, 'restored without the binding'):
+                manager.recreate_container(ingress_ip='192.0.2.10')
+        self.assertEqual(start.call_args_list, [
+            call(443, ingress_ip='192.0.2.10'),
+            call(443),
+        ])
+
+    def test_recreate_reports_a_failed_rollback(self):
+        manager = NaiveManager(FakeSSH(files={
+            NaiveManager.STATE_PATH: json.dumps(state_with_client())}))
+        with patch.object(manager, '_collect_stats'), \
+                patch.object(manager, '_start_containers',
+                             side_effect=[RuntimeError('bind failed'),
+                                          RuntimeError('disk full')]):
+            with self.assertRaisesRegex(RuntimeError, 'unbound restore also failed'):
+                manager.recreate_container(ingress_ip='192.0.2.10')
 
 
 class ServerConfigTests(unittest.TestCase):

@@ -478,12 +478,15 @@ http://{domain} {{
 
     # ---------- installation and fallback site ----------
 
-    def _start_containers(self, port):
+    def _start_containers(self, port, ingress_ip=None):
         self.ssh.run_sudo_command(f'docker rm -fv {self.caddy_container_name} || true')
         self.ssh.run_sudo_command(f'docker rm -fv {self.container_name} || true')
+        bind = f'{ingress_ip}:' if ingress_ip else ''
+        http_mapping = shlex.quote(f'{bind}80:80/tcp')
+        https_mapping = shlex.quote(f'{bind}{int(port)}:443/tcp')
         core_cmd = (
             f'docker run -d --restart always --name {self.container_name} '
-            f'-p 80:80/tcp -p {int(port)}:443/tcp '
+            f'-p {http_mapping} -p {https_mapping} '
             f'-v {self.BASE_DIR}:/etc/sing-box:ro '
             # The WARP contour registers through docker exec at this host path.
             # Keep it identical inside the core container, as for Xray.
@@ -516,7 +519,8 @@ http://{domain} {{
         if code != 0:
             raise RuntimeError(f'Failed to build sing-box with V2Ray Stats API: {err}')
 
-    def install_protocol(self, protocol_type='naive', port=None, domain=None, email=None):
+    def install_protocol(self, protocol_type='naive', port=None, domain=None, email=None,
+                         ingress_ip=None):
         try:
             previous = self._read_state() or self._default_state()
             domain = self._validate_domain(domain or previous.get('domain'))
@@ -541,7 +545,7 @@ http://{domain} {{
                 self._write_file(self.STATS_PROTO_PATH, source.read())
             self._build_core_image()
             self._apply_state(previous, restart=False)
-            self._start_containers(port)
+            self._start_containers(port, ingress_ip=ingress_ip)
             return {
                 'status': 'success',
                 'protocol': self.PROTOCOL,
@@ -562,6 +566,36 @@ http://{domain} {{
                     'HTTP/3/QUIC is disabled in this MVP',
                 ],
             }
+        finally:
+            self._invalidate_snapshot()
+
+    def recreate_container(self, ingress_ip=None):
+        """Recreate both containers with the saved configuration and port binding.
+
+        Caddy shares the core network namespace, so it must be recreated after
+        the core rather than merely restarted. If publishing on the requested
+        address fails, restore both containers without the binding instead of
+        leaving a previously working endpoint down.
+        """
+        state = self._read_state(required=True)
+        port = validate_port(state.get('port') or self.DEFAULT_PORT)
+        self._collect_stats(state)
+        try:
+            try:
+                self._start_containers(port, ingress_ip=ingress_ip)
+            except Exception as exc:
+                if not ingress_ip:
+                    raise
+                try:
+                    self._start_containers(port)
+                except Exception as restore_exc:
+                    raise RuntimeError(
+                        f'Failed to publish NaiveProxy on {ingress_ip} ({exc}); '
+                        f'the unbound restore also failed ({restore_exc})') from exc
+                raise RuntimeError(
+                    f'Failed to publish NaiveProxy on {ingress_ip} ({exc}) - '
+                    'both containers were restored without the binding') from exc
+            return {'port': port}
         finally:
             self._invalidate_snapshot()
 
