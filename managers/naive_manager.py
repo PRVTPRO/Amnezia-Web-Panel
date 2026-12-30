@@ -558,8 +558,9 @@ http://{domain} {{
                                       'protocol_naive', 'stats.proto')
             with open(proto_path, encoding='utf-8') as source:
                 self._write_file(self.STATS_PROTO_PATH, source.read())
-            # Match Xray and AWG: load tcp_bbr, select BBR + fq on the host and
-            # persist both settings across reboots when the kernel supports BBR.
+            # Match Xray and AWG: load tcp_bbr and persist BBR + fq. The shared
+            # routine also applies NaiveProxy's HTTP/2 wmem and slow-start
+            # recommendations when the kernel supports BBR.
             AWGManager(self.ssh).setup_host_tuning()
             self._build_core_image()
             self._apply_state(previous, restart=False)
@@ -581,7 +582,7 @@ http://{domain} {{
                     f'Caddy: {self.CADDY_IMAGE_NAME}',
                     f'NaiveProxy HTTPS endpoint: {domain}:{port}/TCP',
                     'Port 80/TCP is used for ACME HTTP-01 validation',
-                    'Host network tuning: BBR + fq when supported by the kernel',
+                    'Host network tuning: BBR + fq and HTTP/2 TCP tuning',
                     'HTTP/3/QUIC is disabled in this MVP',
                 ],
             }

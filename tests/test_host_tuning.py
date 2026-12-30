@@ -38,6 +38,21 @@ CT_RUNNING=0
 
 
 class HostTuningTests(unittest.TestCase):
+    def test_setup_applies_official_naive_http2_recommendations(self):
+        ssh = FakeSSH()
+        self.assertTrue(AWGManager(ssh).setup_host_tuning())
+
+        self.assertEqual([kind for kind, _ in ssh.calls], ['script'])
+        script = ssh.calls[0][1]
+        self.assertIn("'net.ipv4.tcp_wmem = 4096 131072 67108864'", script)
+        self.assertIn("'net.ipv4.tcp_slow_start_after_idle = 0'", script)
+        self.assertIn("sysctl -w 'net.ipv4.tcp_wmem=4096 131072 67108864'", script)
+        self.assertIn('sysctl -w net.ipv4.tcp_slow_start_after_idle=0', script)
+        # The optional low-water mark needs a workload-specific benchmark, and
+        # the server-side receive window can retain the kernel auto-tuning.
+        self.assertNotIn('tcp_notsent_lowat', script)
+        self.assertNotIn('net.ipv4.tcp_rmem', script)
+
     def test_reads_containers_through_a_privileged_script(self):
         ssh = FakeSSH(script_output=TUNING_OUTPUT)
         info = AWGManager(ssh).get_host_tuning()

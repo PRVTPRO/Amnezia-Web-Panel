@@ -3270,13 +3270,15 @@ fi
         return True
 
     def setup_host_tuning(self):
-        """Enable BBR congestion control on the host (with persistence).
+        """Enable persistent BBR and HTTP/2-friendly host TCP tuning.
 
         BBR is available in all kernels >= 4.9 (any modern Debian/Ubuntu).
         If the tcp_bbr module is not loaded, load it and persist across
         reboots. Falls back silently when the kernel has no BBR support.
-        BBR significantly outperforms cubic on lossy paths, which VPN
-        tunnels often traverse.
+        The 64 MiB wmem ceiling follows NaiveProxy's performance guide: it is
+        an auto-tuning limit, not memory allocated to every connection. Avoid
+        periodic slow-start on persistent HTTP/2 connections as recommended
+        there too; do not set tcp_notsent_lowat without a workload benchmark.
         """
         script = """
 set -e
@@ -3288,9 +3290,13 @@ if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bb
     printf '%s\\n' \\
         'net.core.default_qdisc = fq' \\
         'net.ipv4.tcp_congestion_control = bbr' \\
+        'net.ipv4.tcp_wmem = 4096 131072 67108864' \\
+        'net.ipv4.tcp_slow_start_after_idle = 0' \\
         > /etc/sysctl.d/99-awp-bbr.conf
     sysctl -w net.core.default_qdisc=fq
     sysctl -w net.ipv4.tcp_congestion_control=bbr
+    sysctl -w 'net.ipv4.tcp_wmem=4096 131072 67108864'
+    sysctl -w net.ipv4.tcp_slow_start_after_idle=0
 fi
 """
         try:
