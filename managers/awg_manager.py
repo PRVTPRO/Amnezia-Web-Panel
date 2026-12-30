@@ -5234,37 +5234,40 @@ exit 0
                     ips.append(match.group(1))
         return ips
 
-    def _get_reserved_ips(self, protocol_type):
+    def _get_reserved_ips(self, protocol_type, clients_table=None):
         """IPv4 addresses reserved in clientsTable by ANY client, disabled included.
 
         A disabled client keeps its address, so allocation must never hand it
         to someone else. Raises if the table cannot be read at all — silently
         treating the reservation pool as empty would break that guarantee.
         """
-        container_name = self._container_name(protocol_type)
-        clients_table_path = self._clients_table_path()
-        out, err, code = self.ssh.run_sudo_command(
-            f"docker exec -i {container_name} cat {clients_table_path} 2>/dev/null"
-        )
-        if code != 0:
-            if clients_table_missing(self.ssh, container_name, clients_table_path):
-                return set()
-            raise RuntimeError(f"Cannot read IP reservations from {container_name}")
-        if not out.strip():
-            raise RuntimeError(f"Clients table in {container_name} is empty (expected JSON)")
-        try:
-            data = json.loads(out)
-        except json.JSONDecodeError:
-            raise RuntimeError(f"Clients table in {container_name} is not valid JSON")
-        entries = data if isinstance(data, list) else [
-            {'clientId': k, 'userData': v} for k, v in data.items()]
+        if clients_table is not None:
+            entries = clients_table
+        else:
+            container_name = self._container_name(protocol_type)
+            clients_table_path = self._clients_table_path()
+            out, err, code = self.ssh.run_sudo_command(
+                f"docker exec -i {container_name} cat {clients_table_path} 2>/dev/null"
+            )
+            if code != 0:
+                if clients_table_missing(self.ssh, container_name, clients_table_path):
+                    return set()
+                raise RuntimeError(f"Cannot read IP reservations from {container_name}")
+            if not out.strip():
+                raise RuntimeError(f"Clients table in {container_name} is empty (expected JSON)")
+            try:
+                data = json.loads(out)
+            except json.JSONDecodeError:
+                raise RuntimeError(f"Clients table in {container_name} is not valid JSON")
+            entries = data if isinstance(data, list) else [
+                {'clientId': k, 'userData': v} for k, v in data.items()]
         reserved = set()
         for c in entries:
             ud = c.get('userData') or {}
             reserved.update(self._client_ipv4_addresses(ud))
         return reserved
 
-    def _get_next_ip(self, protocol_type):
+    def _get_next_ip(self, protocol_type, clients_table=None):
         """Return the first free IP in the subnet, filling gaps left by deleted clients.
 
         The old implementation took the last IP in file order and incremented it,
@@ -5274,7 +5277,8 @@ exit 0
         Occupied = active config peers + reservations in clientsTable (disabled
         clients keep their IPs; only deletion releases an address).
         """
-        used_ips = set(self._get_used_ips(protocol_type)) | self._get_reserved_ips(protocol_type)
+        used_ips = set(self._get_used_ips(protocol_type)) | self._get_reserved_ips(
+            protocol_type, clients_table=clients_table)
         base = self._get_subnet_base(protocol_type)
         parts = base.split('.')
         prefix = '.'.join(parts[:3])
@@ -5318,9 +5322,11 @@ exit 0
 
         # Backup current config inside the container before modifying it
         ts = __import__('datetime').datetime.now().strftime('%Y%m%d_%H%M%S')
-        self.ssh.run_sudo_command(
+        _, _, backup_code = self.ssh.run_sudo_command(
             f"docker exec -i {container_name} cp {config_path} {config_path}.bak.{ts}"
         )
+        if backup_code != 0:
+            raise RuntimeError(f"Could not back up {container_name} config (exit {backup_code})")
 
         head, _, rest = config.partition('[Peer]')
         blocks = []
@@ -5335,12 +5341,19 @@ exit 0
 
         new_config = head.rstrip('\n') + '\n\n' + '\n\n'.join(blocks) + '\n'
 
-        self.ssh.upload_file(self._normalize_server_config(new_config), "/tmp/_amnz_add_peer.conf")
-        self.ssh.run_sudo_command(
-            f"docker cp /tmp/_amnz_add_peer.conf {container_name}:{config_path}"
-        )
-        self.ssh.run_command("rm -f /tmp/_amnz_add_peer.conf")
-        self._invalidate_config_cache(protocol_type)
+        try:
+            self.ssh.upload_file(self._normalize_server_config(new_config), "/tmp/_amnz_add_peer.conf")
+            _, _, write_code = self.ssh.run_sudo_command(
+                f"docker cp /tmp/_amnz_add_peer.conf {container_name}:{config_path}"
+            )
+            if write_code != 0:
+                raise RuntimeError(f"Could not write {container_name} config (exit {write_code})")
+        finally:
+            self._invalidate_config_cache(protocol_type)
+            try:
+                self.ssh.run_command("rm -f /tmp/_amnz_add_peer.conf")
+            except Exception:
+                logger.warning("Could not clean up peer config staging")
 
     def _extract_ipv4(self, value):
         """Extract the first IPv4 address from AllowedIPs/clientIp-like values."""
@@ -7182,7 +7195,7 @@ exit 0
             if (public_key in self._parse_peers_from_config(protocol_type)
                     or self.peer_is_active(protocol_type, public_key)):
                 raise RuntimeError('Prepared peer already exists without operation ownership')
-            ip = self._get_next_ip(protocol_type)
+            ip = self._get_next_ip(protocol_type, clients_table=clients)
             ipv6 = self._get_client_ipv6(protocol_type, ip)
             ud = {'clientName': client_name, 'clientPrivateKey': private_key,
                   'clientIp': ip, 'psk': self._get_server_psk(protocol_type),
@@ -7191,10 +7204,15 @@ exit 0
             if ipv6:
                 ud['clientIpv6'] = ipv6
             clients.append({'clientId': public_key, 'userData': ud})
-            self._save_clients_table(protocol_type, clients)
+            # Unlimited reservation on an unlimited table changes no tc rules.
+            # With existing limits, keep applying tc so a failed previous
+            # apply can still be repaired (the table is the only source).
+            apply_limits = bool(self._canonical_bwlimit_lines(clients))
+            self._save_clients_table(
+                protocol_type, clients, apply_bw_limits=apply_limits)
         return {'client_id': public_key, 'config': self.get_client_config(
             protocol_type, public_key, server_host, port, public_port=public_port,
-            warp_ctx=warp_ctx)}
+            warp_ctx=warp_ctx, clients_table=clients)}
 
     @_serialized_table_write
     def add_client(self, protocol_type, client_name, server_host, port, public_port=None,
@@ -7219,14 +7237,36 @@ exit 0
         server_pub_key = self._get_server_public_key(protocol_type)
         psk = self._get_server_psk(protocol_type)
 
+        # Read the table once: _get_next_ip reuses this snapshot for its
+        # reservations and the same table is updated after syncconf.
+        clients_table = self._get_clients_table(protocol_type)
+        self._invalidate_config_cache(protocol_type)
+
         # Get next available IP
-        client_ip = self._get_next_ip(protocol_type)
+        client_ip = self._get_next_ip(protocol_type, clients_table=clients_table)
         # Dual-stack: derive the client's IPv6 when the tunnel has an IPv6 gateway
         client_ipv6 = self._get_client_ipv6(protocol_type, client_ip)
         allowed_ips = f"{client_ip}/32" + (f", {client_ipv6}/128" if client_ipv6 else "")
 
         # Get AWG params from server config
         awg_params = self._get_awg_params_from_config(protocol_type)
+        if awg_params.get('port'):
+            port = awg_params['port']
+        # Read DNS/MTU while the pre-insert config is still cached; inserting
+        # a [Peer] only changes peer blocks, not interface parameters.
+        dns = self._get_dns(protocol_type)
+        mtu = self._get_mtu(protocol_type)
+        dns6 = self._get_dns6(protocol_type) if client_ipv6 else ""
+        if warp_ctx and warp_ctx.get('active'):
+            # The warp budget overrides the server-wide MTU and any per-client
+            # resolver. IPv6 resolvers are unreachable through warp0, and the
+            # DNS toggle decides whether the client keeps direct DNS rules.
+            budget = warp_ctx.get('client_mtu')
+            if budget:
+                mtu = int(budget)
+            if warp_ctx.get('dns_via_warp'):
+                dns = '1.1.1.1'
+            dns6 = ""
 
         # Add peer to server config
         peer_section = f"""
@@ -7240,10 +7280,13 @@ AllowedIPs = {allowed_ips}
         self._insert_peer_sorted(protocol_type, peer_section)
 
         # Sync config without restart
-        self._syncconf_with_heal(protocol_type)
+        _, _, sync_code = self._syncconf_with_heal(protocol_type)
+        if sync_code != 0:
+            raise RuntimeError(
+                f"syncconf failed for {container_name} (exit {sync_code}); "
+                f"the clients table was not updated")
 
         # Update clients table — store keys for config reconstruction
-        clients_table = self._get_clients_table(protocol_type)
         new_client = {
             'clientId': client_pub_key,
             'userData': {
@@ -7258,28 +7301,17 @@ AllowedIPs = {allowed_ips}
         if client_ipv6:
             new_client['userData']['clientIpv6'] = client_ipv6
         clients_table.append(new_client)
-        self._save_clients_table(protocol_type, clients_table)
+        # Skip tc only for an unlimited table. Existing limits keep being
+        # applied so a previously failed tc apply is repaired on the next
+        # write instead of being declared successful.
+        apply_limits = bool(self._canonical_bwlimit_lines(clients_table))
+        self._save_clients_table(
+            protocol_type, clients_table, apply_bw_limits=apply_limits)
 
-        # Build client config
-        awg_params = self._get_awg_params_from_config(protocol_type)
-        if awg_params.get('port'):
-            port = awg_params['port']
-
-        dns = self._get_dns(protocol_type)
-        mtu = self._get_mtu(protocol_type)
-
+        # Build client config (awg_params/dns/mtu were read before the peer
+        # insert; inserting a [Peer] does not change interface parameters)
         # Standard fields (dual-stack when the client has an IPv6 address)
         address_line = f"{client_ip}/32" + (f", {client_ipv6}/128" if client_ipv6 else "")
-        dns6 = self._get_dns6(protocol_type) if client_ipv6 else ""
-        if warp_ctx and warp_ctx.get('active'):
-            # The warp budget overrides the server-wide MTU and any per-client
-            # resolver. IPv6 resolvers are unreachable through warp0, and the
-            # DNS toggle decides whether the client keeps direct DNS rules.
-            budget = warp_ctx.get('client_mtu')
-            mtu = int(budget) if budget else self._get_mtu(protocol_type)
-            dns = '1.1.1.1' if warp_ctx.get('dns_via_warp') \
-                else self._get_dns(protocol_type)
-            dns6 = ""
         # Guard against duplicates: a manually saved client config may
         # already carry the v6 resolver inside userData.dns.
         dns_line = dns + (", " + dns6 if dns6 and dns6 not in dns else "")
@@ -7323,13 +7355,15 @@ PersistentKeepalive = 25
         }
 
     def get_client_config(self, protocol_type, client_id, server_host, port, public_port=None,
-                          warp_ctx=None):
+                          warp_ctx=None, clients_table=None):
         """Reconstruct client config from stored data.
 
         `public_port` overrides the Endpoint port the same way it does in
         add_client, so a reissued config matches the one handed out first.
+        `clients_table` lets a locked mutation reuse the table it just wrote.
         """
-        clients_table = self._get_clients_table(protocol_type)
+        if clients_table is None:
+            clients_table = self._get_clients_table(protocol_type)
         client = None
         for c in clients_table:
             if c.get('clientId') == client_id:
@@ -7509,7 +7543,7 @@ PersistentKeepalive = 25
                         ud.get(k) for k in ('clientIp', 'allowedIps', 'allowed_ip', 'allowed_ips')):
                     raise RuntimeError('Cannot enable client: IP address is unavailable; cannot safely reassign it')
                 # Legacy panel clients can still receive a new configuration.
-                client_ip = self._get_next_ip(protocol_type)
+                client_ip = self._get_next_ip(protocol_type, clients_table=clients_table)
 
             # Validate before any config, metadata, or live-interface mutation.
             # A fresh read reduces stale-cache conflicts, but is not a transaction
@@ -8130,7 +8164,11 @@ PersistentKeepalive = 25
             field = indexed.get(name.strip())
             if field and value.strip():
                 ud[field] = value.strip()
-        self._save_clients_table(protocol_type, clients_table)
+        # No limits to restore -> keep tc untouched. With active limits, keep
+        # applying them so a failed previous apply can still recover.
+        apply_limits = bool(self._canonical_bwlimit_lines(clients_table))
+        self._save_clients_table(
+            protocol_type, clients_table, apply_bw_limits=apply_limits)
         return {'status': 'success'}
 
     @_serialized_table_write

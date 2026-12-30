@@ -5,6 +5,7 @@
     const TIMEOUT_MS = 130000;
     const RETRY_MS = 10000;
     const DONE_MS = 2000;
+    const BATCH_SIZE = 25;
     const STATES = ['queued', 'running', 'done', 'failed', 'uncertain'];
     const TIMEOUT_CODE = 'peer_queue_timeout';
     // A server worker has already accepted the operation. Re-posting it could
@@ -14,7 +15,7 @@
     const tasks = [];
     const states = new Map();
     let running = false;
-    let runningTask = null;
+    let runningTasks = [];
     let seq = 0;
 
     const keyOf = t => `${t.serverId}:${t.protocol}:${t.clientId}`;
@@ -148,6 +149,11 @@
         return Number.isFinite(ms) && ms > 0 ? ms : RETRY_MS;
     }
 
+    function isUncertain(err) {
+        return err && (err.code === TIMEOUT_CODE ||
+            TERMINAL_UNCERTAIN.has(err.payload && err.payload.code));
+    }
+
     async function request(t, path, body, isDelete) {
         let busyRetries = 0;
         for (;;) {
@@ -169,9 +175,6 @@
                     body = Object.assign({}, body, { allow_unverified: true });
                     continue;
                 }
-                if (TERMINAL_UNCERTAIN.has(code) || (err && err.code === TIMEOUT_CODE)) {
-                    t.uncertain = true;
-                }
                 throw err;
             }
         }
@@ -191,57 +194,134 @@
         return request(t, '/connections/toggle', body, false);
     }
 
+    function nextGroup() {
+        const first = tasks.shift();
+        const group = [first];
+        if (first.action === 'rename' ||
+                !/^awg(?:_legacy|2|3)?(?:__\d+)?$/.test(first.protocol)) return group;
+        // Keep FIFO across actions and instances. The first click is sent
+        // immediately; only work already queued when it finishes is grouped.
+        while (tasks.length && group.length < BATCH_SIZE) {
+            const next = tasks[0];
+            if (next.serverId !== first.serverId || next.protocol !== first.protocol ||
+                    next.action !== first.action) break;
+            group.push(tasks.shift());
+        }
+        return group;
+    }
+
+    async function runBatch(group) {
+        const first = group[0];
+        const response = await request(first, '/connections/batch', {
+            protocol: first.protocol,
+            action: first.action,
+            client_ids: group.map(t => t.clientId),
+        }, false);
+        const results = response && response.results;
+        const valid = Array.isArray(results) && results.length === group.length &&
+            results.every((result, index) => result &&
+                result.client_id === group[index].clientId &&
+                ['success', 'failed', 'uncertain'].includes(result.status));
+        if (!valid) {
+            const err = new Error(_('peer_queue_error_network'));
+            err.code = TIMEOUT_CODE;
+            throw err;
+        }
+        return results;
+    }
+
+    async function finish(t, perform) {
+        try {
+            const result = await perform();
+            if (typeof t.onResult === 'function') {
+                try { await t.onResult(result, t); } catch (e) { /* keep the queue usable */ }
+            }
+            if (t.toast) t.toast.remove();
+            t.status = 'done';
+            setState(t, 'done');
+        } catch (err) {
+            t.uncertain = Boolean(isUncertain(err));
+            const state = t.uncertain ? 'uncertain' : 'failed';
+            t.status = state;
+            setState(t, state);
+            if (typeof t.onError === 'function') {
+                try { await t.onError(err, t); } catch (e) { /* keep the queue usable */ }
+            }
+            if (t.toast) {
+                t.toast.classList.add('peer-queue-failed');
+                const errEl = t.toast.querySelector('.peer-queue-error');
+                const code = err && err.payload && err.payload.code;
+                errEl.textContent = (code ? code + ': ' : '') +
+                    ((err && err.message) || _('peer_queue_state_' + state));
+                errEl.hidden = false;
+                const close = t.toast.querySelector('.peer-queue-close');
+                close.hidden = false;
+                close.onclick = () => {
+                    t.toast.remove();
+                    const rec = states.get(keyOf(t));
+                    if (rec && rec.task === t && rec.state === 'failed') setState(t, null);
+                };
+            }
+        }
+    }
+
+    async function finishBatch(group) {
+        let results;
+        try {
+            results = await runBatch(group);
+        } catch (err) {
+            const code = err.payload && err.payload.code;
+            if (code === 'peer_batch_unsupported') {
+                for (const t of group) await finish(t, () => run(t));
+                return;
+            }
+            // A lost response or upstream error could follow a committed batch.
+            if (code !== 'peer_lifecycle_busy' && (!err.status || err.status >= 500)) {
+                err.code = TIMEOUT_CODE;
+            }
+            for (const t of group) await finish(t, () => { throw err; });
+            return;
+        }
+        for (const [index, t] of group.entries()) {
+            const result = results[index];
+            await finish(t, () => {
+                if (result.status === 'success') return result;
+                if (t.action === 'delete' && result.status === 'failed' &&
+                        result.code === 'final_counter_read_failed' && result.can_force &&
+                        confirm(_('delete_unverified_confirm'))) {
+                    return request(t, '/connections/remove', {
+                        protocol: t.protocol, client_id: t.clientId, allow_unverified: true,
+                    }, false);
+                }
+                const err = new Error(result.error || result.code || _('error'));
+                err.payload = result;
+                if (result.status === 'uncertain') err.code = TIMEOUT_CODE;
+                throw err;
+            });
+        }
+    }
+
     async function drain() {
         if (running) return;
         running = true;
         while (tasks.length) {
-            const t = tasks.shift();
-            runningTask = t;
-            t.status = 'running';
-            setState(t, 'running');
-            try {
-                const result = await run(t);
-                if (typeof t.onResult === 'function') {
-                    // The backend succeeded already: a failing hook must not
-                    // turn this row into a failure or stall the queue. Keep the
-                    // row running and the toast visible until owner unlink/add
-                    // in the callback finishes — only then is the action done.
-                    try { await t.onResult(result, t); } catch (e) { /* keep the queue usable */ }
-                }
+            const group = nextGroup().filter(t => {
+                const previous = states.get(keyOf(t));
+                if (!previous || !previous.task.uncertain) return true;
                 if (t.toast) t.toast.remove();
-                t.status = 'done';
-                setState(t, 'done');
-            } catch (err) {
-                // A timeout or an accepted-but-unconfirmed operation is never
-                // a failure we own: keep the row locked as uncertain.
-                const state = t.uncertain ? 'uncertain' : 'failed';
-                t.status = state;
-                setState(t, state);
-                if (typeof t.onError === 'function') {
-                    try { await t.onError(err, t); } catch (e) { /* keep the queue usable */ }
-                }
-                if (t.toast) {
-                    // Danger styling is fine; the state label stays truthful.
-                    t.toast.classList.add('peer-queue-failed');
-                    const errEl = t.toast.querySelector('.peer-queue-error');
-                    const code = err && err.payload && err.payload.code;
-                    errEl.textContent = (code ? code + ': ' : '') +
-                        ((err && err.message) || _('peer_queue_state_' + state));
-                    errEl.hidden = false;
-                    const close = t.toast.querySelector('.peer-queue-close');
-                    close.hidden = false;
-                    close.onclick = () => {
-                        t.toast.remove();
-                        // An accepted-but-unconfirmed operation keeps its row
-                        // locked until an administrator clears the uncertainty.
-                        const rec = states.get(keyOf(t));
-                        if (!t.uncertain && rec && rec.state === 'failed') {
-                            setState(t, null);
-                        }
-                    };
-                }
+                return false;
+            });
+            runningTasks = group;
+            for (const t of group) {
+                t.status = 'running';
+                setState(t, 'running');
             }
-            runningTask = null;
+            if (group.length > 1) {
+                await finishBatch(group);
+            } else if (group.length === 1) {
+                await finish(group[0], () => run(group[0]));
+            }
+            runningTasks = [];
         }
         running = false;
         if (typeof window.peerQueueOnIdle === 'function') {
@@ -278,8 +358,8 @@
         if (known && known.task && known.task.uncertain) return false;
         // One operation per peer key: a rename must never interleave with a
         // toggle, a delete or another rename.
-        if (runningTask && keyOf(runningTask) === key &&
-            (t.action !== 'delete' || runningTask.action === 'delete')) return false;
+        const active = runningTasks.find(task => keyOf(task) === key);
+        if (active && (t.action !== 'delete' || active.action === 'delete')) return false;
         for (let i = tasks.length - 1; i >= 0; i--) {
             if (keyOf(tasks[i]) !== key) continue;
             if (tasks[i].action === t.action) return false;

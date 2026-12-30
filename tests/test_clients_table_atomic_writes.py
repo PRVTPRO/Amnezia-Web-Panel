@@ -38,7 +38,7 @@ class FilesystemSSH:
         return self.root / container / name.lstrip('/')
 
     def run_command(self, command, timeout=60):
-        if command.startswith('chmod ') and self.fail == 'chmod':
+        if command.startswith('mktemp ') and self.fail == 'chmod':
             return '', 'synthetic permission failure', 1
         if command.startswith('mktemp '):
             with self.lock:

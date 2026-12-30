@@ -59,6 +59,11 @@ from managers import split_tunnel
 from managers import worker_client, worker_install
 from managers.awg_manager import (AWGManager, ensure_start_script_executable,
                                   normalize_special_junk)
+from managers.awg_batch import (
+    BATCH_ACTIONS as PEER_BATCH_ACTIONS,
+    BATCH_LIMIT as PEER_BATCH_LIMIT,
+    batch_peer_action,
+)
 from managers.awg_junk import (
     DEVICE_PROFILES as AWG_I1_DEVICE_PROFILES,
     catalog as awg_i1_catalog,
@@ -4781,6 +4786,12 @@ class ToggleConnectionRequest(BaseModel):
     protocol: str = 'awg'
     client_id: str = ''
     enable: bool = True
+
+
+class BatchConnectionActionRequest(BaseModel):
+    protocol: str = 'awg'
+    action: str = ''
+    client_ids: List[str] = Field(default_factory=list)
 
 
 class AddUserRequest(BaseModel):
@@ -18745,6 +18756,233 @@ def subscription_nginx_server(data, sub_settings):
                         for key in (server.get('protocols') or {}))):
             return server
     return None
+
+
+def _matching_connection_rows(data, server_id, protocol, client_id):
+    from peer_accounting import _protocol_scope
+    scope = _protocol_scope(protocol)
+    return [
+        conn for conn in data.get('user_connections', [])
+        if conn.get('server_id') == server_id
+        and _protocol_scope(conn.get('protocol')) == scope
+        and conn.get('client_id') == client_id
+    ]
+
+
+async def _commit_batch_delete_finalization(server_id, server, protocol, client_ids,
+                                             observed, quiescent, expected_links,
+                                             actor):
+    """Commit final usage for successfully deleted linked peers atomically."""
+    from peer_accounting import _protocol_scope
+    outcomes = {}
+    async with DATA_LOCK:
+        peer_lifecycle_lock.check_remote_fence()
+        before = pathlib_read_data_bytes() if os.path.exists(DATA_FILE) else b''
+        current = load_data()
+        if server_id < 0 or server_id >= len(current.get('servers', [])):
+            for cid in client_ids:
+                outcomes[cid] = {'ok': False, 'code': 'ownership_changed',
+                                  'error': 'Server disappeared during removal.'}
+            return outcomes
+        current_server = current['servers'][server_id]
+        if traffic_server_identity(current_server) != traffic_server_identity(server):
+            for cid in client_ids:
+                outcomes[cid] = {'ok': False, 'code': 'ownership_changed',
+                                  'error': 'Server identity changed during removal.'}
+            return outcomes
+        scope = _protocol_scope(protocol)
+        now = time.time()
+        operation_id = uuid.uuid4().hex
+        matches_by_id = {}
+        for cid in client_ids:
+            matches = [
+                conn for conn in current.get('user_connections', [])
+                if conn.get('server_id') == server_id
+                and _protocol_scope(conn.get('protocol')) == scope
+                and conn.get('client_id') == cid
+            ]
+            expected = expected_links.get(cid) or []
+            current_identity = sorted(
+                (str(conn.get('id')), str(conn.get('user_id'))) for conn in matches)
+            expected_identity = sorted(
+                (str(item.get('id')), str(item.get('user_id'))) for item in expected)
+            if (len(matches) != 1 or not expected
+                    or current_identity != expected_identity):
+                outcomes[cid] = {
+                    'ok': False, 'code': 'ownership_changed',
+                    'error': 'Connection ownership changed during removal.',
+                }
+                continue
+            matches_by_id[cid] = matches[0]
+        after = current
+        accepted = {}
+        for cid, conn in matches_by_id.items():
+            observed_bytes = observed.get(cid)
+            mode = 'delete_unverified' if observed_bytes is None else 'delete_finalized'
+            try:
+                accepted[cid] = finalize_connection_record(
+                    after, conn, current_server, observed_bytes, now, mode,
+                    operation_id, bool(quiescent.get(cid)))
+            except Exception:
+                logger.error('Batch peer accounting could not be prepared')
+                for pending in matches_by_id:
+                    outcomes[pending] = {
+                        'ok': False, 'code': 'accounting_commit_failed',
+                        'error': 'Could not finalize usage accounting for this connection.',
+                    }
+                return outcomes
+        if accepted:
+            intent = make_intent({
+                'server_uid': current_server.get('uid'),
+                'protocol': protocol,
+                'client_ids': list(accepted),
+            }, 'batch_remove')
+            try:
+                await asyncio.to_thread(
+                    commit_finalize, DATA_FILE, operation_id, actor,
+                    'peer_batch_remove', intent, before, after)
+            except (TimeoutError, ConnectionError):
+                raise
+            except Exception:
+                logger.error('Batch peer accounting commit failed')
+                for cid in accepted:
+                    outcomes[cid] = {
+                        'ok': False, 'code': 'accounting_commit_failed',
+                        'error': 'Could not persist usage accounting for this connection.',
+                    }
+                return outcomes
+        for cid, accounting in accepted.items():
+            outcomes[cid] = {'ok': True, 'accounting': accounting}
+    return outcomes
+
+
+@app.post('/api/servers/{server_id}/connections/batch', tags=["Connections"])
+@serialize_peer_lifecycle
+async def api_batch_connection_actions(request: Request, server_id: int,
+                                        req: BatchConnectionActionRequest):
+    """Apply one homogeneous action to up to 25 AWG peers as one batch.
+
+    Supported only for AWG/AWG2/AWG3/AWG-legacy instances (including
+    ``protocol__N``). Every response carries one ordered result per client_id;
+    lifecycle admission failures keep their original 503 codes.
+    """
+    admin = _check_admin(request)
+    if not admin:
+        return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    action = (req.action or '').strip()
+    if action not in PEER_BATCH_ACTIONS:
+        return JSONResponse({'error': 'Action must be delete, enable or disable',
+                             'code': 'invalid_batch_action'}, status_code=400)
+    client_ids = list(req.client_ids or [])
+    if not client_ids or len(client_ids) > PEER_BATCH_LIMIT:
+        return JSONResponse({
+            'error': f'client_ids must contain 1..{PEER_BATCH_LIMIT} items',
+            'code': 'invalid_client_ids',
+        }, status_code=400)
+    if any(not isinstance(cid, str) or not cid.strip() or len(cid) > 256
+           for cid in client_ids):
+        return JSONResponse({'error': 'Invalid client ID',
+                             'code': 'invalid_client_ids'}, status_code=400)
+    if len(set(client_ids)) != len(client_ids):
+        return JSONResponse({'error': 'Duplicate client IDs are not allowed',
+                             'code': 'duplicate_client_ids'}, status_code=400)
+    try:
+        async with DATA_LOCK:
+            data = load_data()
+        if server_id < 0 or server_id >= len(data['servers']):
+            return JSONResponse({'error': 'Server not found'}, status_code=404)
+        server = data['servers'][server_id]
+        protocol = req.protocol or 'awg'
+        base = protocol_base(protocol)
+        if base not in AWG_PROTOCOLS:
+            return JSONResponse({
+                'error': 'Batch actions are supported only for AWG protocols; use single connection routes',
+                'code': 'peer_batch_unsupported',
+            }, status_code=400)
+        if (not re.fullmatch(re.escape(base) + r'(?:__[1-9][0-9]*)?', protocol)
+                or protocol not in (server.get('protocols') or {})):
+            return JSONResponse({'error': 'Protocol instance not found',
+                                 'code': 'protocol_not_found'}, status_code=404)
+        actor = _actor_id(request, admin)
+        ssh = None
+        expected_links, ambiguous = {}, {}
+        try:
+            ssh = await asyncio.to_thread(get_ssh, server)
+            await asyncio.to_thread(ssh.connect)
+            async with DATA_LOCK:
+                current = load_data()
+            if (server_id < 0 or server_id >= len(current.get('servers', []))
+                    or traffic_server_identity(current['servers'][server_id])
+                    != traffic_server_identity(server)):
+                return JSONResponse({
+                    'error': 'Server identity changed; refresh the inventory',
+                }, status_code=409)
+            if action == 'delete':
+                for cid in client_ids:
+                    matches = _matching_connection_rows(
+                        current, server_id, protocol, cid)
+                    if len(matches) > 1:
+                        ambiguous[cid] = (
+                            'Several connections or owners reference this peer; '
+                            'resolve the ownership ambiguity manually.')
+                    elif len(matches) == 1:
+                        expected_links[cid] = [{
+                            'id': matches[0].get('id'),
+                            'user_id': matches[0].get('user_id'),
+                        }]
+            manager = get_protocol_manager(ssh, protocol)
+            outcome = await asyncio.to_thread(
+                batch_peer_action, manager, protocol, action, client_ids,
+                accounting_ids=set(expected_links), rejected_ids=ambiguous)
+        finally:
+            if ssh is not None:
+                try:
+                    ssh.disconnect()
+                except Exception:
+                    logger.warning('Batch peer action disconnect failed')
+        results = outcome['results']
+        if action == 'delete':
+            observed = outcome.get('observed') or {}
+            quiescent = outcome.get('quiescent') or {}
+            to_finalize = [
+                item['client_id'] for item in results
+                if item.get('status') == 'success'
+                and item.get('client_id') in expected_links
+            ]
+            final_outcomes = {}
+            if to_finalize:
+                final_outcomes = await _commit_batch_delete_finalization(
+                    server_id, server, protocol, to_finalize, observed,
+                    quiescent, expected_links, actor)
+            for item in results:
+                if item.get('status') != 'success':
+                    continue
+                cid = item.get('client_id')
+                if cid in expected_links:
+                    final = final_outcomes.get(cid) or {
+                        'ok': False, 'code': 'accounting_commit_failed',
+                        'error': 'Usage accounting was not finalized.',
+                    }
+                    if final.get('ok'):
+                        item['finalized'] = True
+                        item['accounting'] = final.get('accounting')
+                    else:
+                        item['status'] = 'uncertain'
+                        item['code'] = final.get('code') or 'accounting_commit_failed'
+                        item['error'] = (final.get('error')
+                                          or 'Could not finalize usage accounting.')
+                else:
+                    item['finalized'] = False
+        _invalidate_ip_status(server.get('uid') or f'#{server_id}')
+        return {'results': results}
+    except (TimeoutError, ConnectionError,
+            peer_lifecycle_lock.PeerLifecycleBusy,
+            peer_lifecycle_lock.PeerLifecycleUncertain):
+        raise
+    except Exception:
+        logger.exception('Error in batch connection action')
+        return JSONResponse({'error': 'Batch connection action failed',
+                             'code': 'peer_batch_failed'}, status_code=500)
 
 
 def ensure_subscription_token(user):
