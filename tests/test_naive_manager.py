@@ -189,15 +189,20 @@ class GeneratedConfigTests(unittest.TestCase):
         events = []
         with patch.object(manager, '_validate_caddyfile',
                           side_effect=lambda: events.append('validate')), \
+                patch('managers.naive_manager.AWGManager') as awg_manager, \
                 patch.object(manager, '_build_core_image',
                              side_effect=lambda: events.append('build')), \
                 patch.object(manager, '_apply_state',
                              side_effect=lambda state, restart=True: events.append('apply')), \
                 patch.object(manager, '_start_containers',
                              side_effect=lambda port, ingress_ip=None: events.append('start')):
+            awg_manager.return_value.setup_host_tuning.side_effect = \
+                lambda: events.append('tune')
             manager.install_protocol(
                 domain='vpn.example.com', email='admin@example.com', port=443)
-        self.assertEqual(events, ['validate', 'build', 'apply', 'start'])
+        self.assertEqual(events, ['validate', 'tune', 'build', 'apply', 'start'])
+        awg_manager.assert_called_once_with(manager.ssh)
+        awg_manager.return_value.setup_host_tuning.assert_called_once_with()
         pulls = [cmd for cmd in manager.ssh.commands if cmd.startswith('docker pull ')]
         self.assertEqual(len(pulls), 2)
         self.assertFalse(any(NaiveManager.IMAGE_NAME in cmd for cmd in pulls))

@@ -19,6 +19,7 @@ import threading
 import urllib.parse
 from datetime import datetime, timezone
 
+from managers.awg_manager import AWGManager
 from managers.port_validation import validate_port
 from managers import singbox_warp
 import warp_service as ws
@@ -557,6 +558,9 @@ http://{domain} {{
                                       'protocol_naive', 'stats.proto')
             with open(proto_path, encoding='utf-8') as source:
                 self._write_file(self.STATS_PROTO_PATH, source.read())
+            # Match Xray and AWG: load tcp_bbr, select BBR + fq on the host and
+            # persist both settings across reboots when the kernel supports BBR.
+            AWGManager(self.ssh).setup_host_tuning()
             self._build_core_image()
             self._apply_state(previous, restart=False)
             self._start_containers(port, ingress_ip=ingress_ip)
@@ -577,6 +581,7 @@ http://{domain} {{
                     f'Caddy: {self.CADDY_IMAGE_NAME}',
                     f'NaiveProxy HTTPS endpoint: {domain}:{port}/TCP',
                     'Port 80/TCP is used for ACME HTTP-01 validation',
+                    'Host network tuning: BBR + fq when supported by the kernel',
                     'HTTP/3/QUIC is disabled in this MVP',
                 ],
             }
