@@ -27,14 +27,31 @@ class ConnectionSortingTests(unittest.TestCase):
                       'maxspeed', 'total', 'ip', 'quota', 'expiry'):
             self.assertIn('<option value="%s">' % field, self.template)
 
+    @unittest.skipUnless(shutil.which('node'), 'Node.js required')
     def test_protocol_availability_is_explicit(self):
         start = self.template.index('function connectionSortAvailable(')
         end = self.template.index('function updateConnectionSortOptions(', start)
-        body = self.template[start:end]
-        for fragment in ("case 'created': return proto !== 'telemt'",
-                         "case 'handshake': return proto !== 'telemt' && proto !== 'xray'",
-                         "case 'maxspeed':", "case 'quota':", "case 'expiry':"):
-            self.assertIn(fragment, body)
+        script = """
+const assert = require('node:assert/strict');
+const protoBase = key => key.split('__')[0];
+""" + self.template[start:end] + """
+for (const proto of ['telemt', 'xray', 'naive', 'proxy']) {
+    assert.equal(connectionSortAvailable('handshake', proto), false, proto);
+}
+for (const proto of ['awg3', 'wireguard__2']) {
+    assert.equal(connectionSortAvailable('handshake', proto), true, proto);
+    assert.equal(connectionSortAvailable('maxspeed', proto), true, proto);
+}
+assert.equal(connectionSortAvailable('created', 'telemt'), false);
+assert.equal(connectionSortAvailable('created', 'naive'), true);
+assert.equal(connectionSortAvailable('quota', 'naive'), true);
+assert.equal(connectionSortAvailable('quota', 'xray'), false);
+assert.equal(connectionSortAvailable('expiry', 'telemt'), true);
+assert.equal(connectionSortAvailable('expiry', 'naive'), false);
+"""
+        result = subprocess.run(['node', '-e', script], capture_output=True, timeout=10,
+                                encoding='utf-8')
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_default_sort_and_refresh_reapplication(self):
         self.assertIn('<option value="name">', self.template)

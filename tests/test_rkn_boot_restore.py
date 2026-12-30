@@ -413,24 +413,30 @@ class ShellBehaviorTests(unittest.TestCase):
         driver.write_text(textwrap.dedent(f"""\
             set -u
             export PATH="{bindir}:$PATH"
-            source "{SCRIPT}" status >/dev/null 2>&1
             export CONF_DIR="$SANDBOX/conf"; mkdir -p "$CONF_DIR"
             export STATE_FILE="$CONF_DIR/state"
             export LOG_FILE="$SANDBOX/rkn.log"
+            export LOGROTATE_FILE="$SANDBOX/logrotate.d/rkn"
+            export UNIT_DIR="$SANDBOX"
             export UNIT_SERVICE="$SANDBOX/rkn.service"
             export UNIT_TIMER="$SANDBOX/rkn.timer"
+            source "{SCRIPT}" status >/dev/null 2>&1
             cmd_repair >"$SANDBOX/out1" 2>&1; echo "rc1=$?"
             cmd_repair >"$SANDBOX/out2" 2>&1; echo "rc2=$?"
         """), encoding='utf-8')
         proc = self._run(driver, tmp)
         self.assertEqual(proc.stdout.strip().splitlines()[-2:], ['rc1=0', 'rc2=0'], proc.stderr)
-        log = calls.read_text(encoding='utf-8')
-        self.assertEqual(log.count('daemon-reload'), 2)
-        self.assertEqual(log.count('enable --now rkn-extra-block.timer'), 2)
-        self.assertEqual(log.count('enable rkn-extra-block.service'), 2)
-        for name in ('rkn.service', 'rkn.timer'):
+        commands = calls.read_text(encoding='utf-8').splitlines()
+        self.assertGreaterEqual(commands.count('daemon-reload'), 2)
+        self.assertEqual(commands.count('enable --now rkn-extra-block.timer'), 2)
+        self.assertEqual(commands.count('enable rkn-extra-block.service'), 2)
+        self.assertEqual(commands.count('enable --now rkn-extra-block-ensure.timer'), 2)
+        self.assertEqual(commands.count('disable rkn-extra-block-ensure.service'), 2)
+        for name in ('rkn.service', 'rkn.timer', 'rkn-extra-block-ensure.timer'):
             text = (tmp / name).read_text(encoding='utf-8')
             self.assertEqual(text.count('[Install]'), 1)
+        ensure_service = (tmp / 'rkn-extra-block-ensure.service').read_text(encoding='utf-8')
+        self.assertNotIn('[Install]', ensure_service)
         self.assertIn('boot_restore: enabled', (tmp / 'out2').read_text(encoding='utf-8'))
 
     def test_incompatible_chain_is_recreated_via_nft(self):

@@ -683,6 +683,7 @@ class ContainerRunCmdTests(unittest.TestCase):
         manager.container_name = 'amnezia-xray'
         manager.image_name = 'amneziavpn/amnezia-xray'
         manager._config_dir = lambda: '/opt/amnezia/xray'
+        manager._get_server_json = lambda: {}
         return manager
 
     def test_without_binding_ports_publish_on_all_addresses(self):

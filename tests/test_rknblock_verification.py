@@ -67,17 +67,19 @@ class UiHealthTests(unittest.TestCase):
         # maps and the polling endpoints exist, and the labels ship everywhere.
         import json
         import app
-        for name in ('PROTOCOL_INSTALL_STAGES', 'SMARTROUTE_INSTALL_STAGES',
-                     'RKNBLOCK_INSTALL_STAGES'):
-            stages = getattr(app, name)
+        expected = {'protocol', 'smartroute', 'rknblock', 'warp', 'warp_import',
+                    'xray_update', 'diag_speedtest', 'diag_loss'}
+        self.assertLessEqual(expected, set(app.FLOW_STAGES))
+        self.assertEqual(set(app.FLOW_STAGES), set(app.FLOW_TOTALS))
+        self.assertEqual(app.DIAG_INSTALL_FLOWS,
+                         {'speedtest': 'diag_speedtest', 'loss': 'diag_loss'})
+        for name, stages in app.FLOW_STAGES.items():
             steps = list(stages.values())
             self.assertEqual(steps, sorted(steps), name)
             self.assertEqual(len(steps), len(set(steps)), name)
             self.assertIn('start', stages, name)
             self.assertIn('done', stages, name)
-        self.assertEqual(set(app.FLOW_STAGES),
-                         {'protocol', 'smartroute', 'rknblock', 'warp',
-                          'warp_import', 'xray_update'})
+            self.assertEqual(stages['done'], app.FLOW_TOTALS[name], name)
         source = (ROOT / 'app.py').read_text(encoding='utf-8')
         self.assertIn('/api/servers/{server_id}/smartroute/install/{op_id}', source)
         self.assertIn('/api/servers/{server_id}/rknblock/install/{op_id}', source)

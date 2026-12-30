@@ -876,6 +876,20 @@ class TestC5Styles(unittest.TestCase):
                                   r'\.srv-header__tools\s*\{\s*display:\s*grid;')
 
 
+RELEASE_FEATURE_KEYS = {
+    'bulk_create_btn', 'bulk_create_conn', 'bulk_creating_progress',
+    'bulk_no_servers', 'bulk_partial_message', 'bulk_select_target',
+    'bulk_selected_summary', 'bulk_servers_protocols_hint',
+    'bulk_servers_protocols_label', 'bulk_success_message', 'bulk_success_title',
+    'naive_desc', 'naive_domain', 'naive_email', 'naive_install_hint',
+    'naive_port_hint', 'naive_quota_hint', 'naive_quota_label',
+    'smartroute_card_version', 'smartroute_card_version_aggregator',
+    'smartroute_card_version_updater', 'smartroute_version_unknown',
+    'xray_cdn_hint', 'xray_transport_xhttp_cdn',
+    'xray_vless_enc_install', 'xray_vless_enc_install_hint',
+}
+
+
 class TestC6Translations(unittest.TestCase):
     def test_key_sets_are_equal_and_keep_existing_keys(self):
         sets = {locale: set(translation(locale)) for locale in LOCALES}
@@ -907,7 +921,7 @@ class TestC6Translations(unittest.TestCase):
                                     - SRV_WARP_CASCADE_KEYS - CONN_MONITOR_KEYS
                                     - SUPPORT_READ_ONLY_UI_KEYS
                                     - RKN_SCANLOG_KEYS
-                                    - AWG_PLUGIN_REBOOT_KEYS))
+                                    - AWG_PLUGIN_REBOOT_KEYS - RELEASE_FEATURE_KEYS))
         self.assertEqual(hashlib.sha256(previous.encode('utf-8')).hexdigest(),
                          PRE_PANEL_ACCESS_KEYS_SHA256,
                          'Existing catalogue changed outside the declared additions')
@@ -928,7 +942,7 @@ class TestC6Translations(unittest.TestCase):
                         | XRAY_WARP_EGRESS_KEYS | CONFIG_NAME_KEYS
                         | SRV_WARP_CASCADE_KEYS | CONN_MONITOR_KEYS
                         | SUPPORT_READ_ONLY_UI_KEYS | RKN_SCANLOG_KEYS
-                        | AWG_PLUGIN_REBOOT_KEYS):
+                        | AWG_PLUGIN_REBOOT_KEYS | RELEASE_FEATURE_KEYS):
                 self.assertIn(key, data)
                 self.assertTrue(str(data[key]).strip(), "%s empty in %s" % (key, locale))
 
