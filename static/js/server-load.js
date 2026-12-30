@@ -1,8 +1,8 @@
 /* ============================================================
-   Server load — live load cards for the servers list page.
-   Reads the server cards already on the page, asks
+   Server load — live load cards for the monitor page.
+   Reads the server inventory supplied by the page, asks
    POST /api/servers/<idx>/stats for each one and refreshes the
-   cards while the modal stays open. No external dependencies.
+   cards while the monitor page is open. No external dependencies.
    ============================================================ */
 (function () {
     'use strict';
@@ -17,10 +17,10 @@
     var SPARK_PAD = 3;
 
     /* Last-resort English strings: used only when a translation key
-       has not been added to translations/*.json yet, so the modal
+       has not been added to translations/*.json yet, so the monitor
        never shows a bare "server_load_*" identifier. */
     var FALLBACK = {
-        button: 'Show load',
+        button: 'Monitor load',
         title: 'Server load',
         refresh: 'Refresh',
         updated: 'updated',
@@ -34,7 +34,17 @@
         cpu_high: 'CPU overloaded',
         error: 'Could not load stats',
         empty: 'No servers to show',
-        retry: 'Retry'
+        retry: 'Retry',
+        loadavg: 'Load average',
+        swap: 'Swap',
+        traffic: 'Traffic',
+        download: 'Download',
+        upload: 'Upload',
+        ipv6: 'IPv6',
+        disk_usage: 'Disk usage',
+        no_protocols: 'No protocols',
+        status_online: 'online',
+        status_offline: 'offline'
     };
 
     var state = {
@@ -98,14 +108,14 @@
     }
 
     function formatBytes(bytes) {
-        var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        var units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
         var n = Math.max(0, toNumber(bytes));
         var i = 0;
         while (n >= 1024 && i < units.length - 1) {
             n /= 1024;
             i += 1;
         }
-        return decimalPoint(n.toFixed(1)) + ' ' + units[i];
+        return decimalPoint(n.toFixed(2)) + ' ' + units[i];
     }
 
     function formatPctValue(value) {
@@ -122,6 +132,12 @@
         return formatBytes(bytes) + '/s';
     }
 
+    function formatUptime(value) {
+        var text = String(value || '').trim();
+        if (!text) return '—';
+        return text.replace(/^up\s+/i, '');
+    }
+
     function pad2(value) {
         return (value < 10 ? '0' : '') + value;
     }
@@ -132,17 +148,26 @@
 
     /* ---------- DOM plumbing ---------- */
 
+    function isMonitorPage() {
+        return !!document.getElementById('serverLoadPage');
+    }
+
+    function isServersPage() {
+        return !!document.getElementById('serverGrid');
+    }
+
     function modalEl() {
         return document.getElementById(MODAL_ID);
     }
 
     function modalActive() {
+        if (isMonitorPage()) return true;
         var modal = modalEl();
         return !!(modal && modal.classList.contains('active'));
     }
 
     function cardEl(server) {
-        return document.getElementById('server-load-card-' + server.idx);
+        return document.getElementById((isServersPage() ? 'server-load-inline-' : 'server-load-card-') + server.idx);
     }
 
     function field(card, name) {
@@ -155,6 +180,18 @@
     }
 
     function collectServers() {
+        if (Array.isArray(window.SERVER_LOAD_SERVERS)) {
+            return window.SERVER_LOAD_SERVERS.map(function (server, index) {
+                return {
+                    idx: String(server.idx == null ? index : server.idx),
+                    name: server.name || '',
+                    host: server.host || '',
+                    port: server.ssh_port || server.port || '',
+                    uid: server.uid || '',
+                    protocols: Array.isArray(server.protocols) ? server.protocols : []
+                };
+            });
+        }
         var cards = document.querySelectorAll('#serverGrid .server-card');
         return Array.prototype.map.call(cards, function (card) {
             return {
@@ -162,7 +199,8 @@
                 name: card.dataset.name || '',
                 host: card.dataset.host || '',
                 port: card.dataset.port || '',
-                uid: card.dataset.uid || ''
+                uid: card.dataset.uid || '',
+                protocols: []
             };
         });
     }
@@ -224,6 +262,38 @@
             + '</div>';
     }
 
+    function inlineMarkup(server) {
+        var protocolMarkup = (server && Array.isArray(server.protocols) ? server.protocols : []).map(function (item) {
+            if (!item || !item.name) return '';
+            return '<span class="badge badge-success"><span class="badge-dot"></span>'
+                + esc(item.name) + (item.version ? ' · ' + esc(item.version) : '') + '</span>';
+        }).join('');
+        if (!protocolMarkup) protocolMarkup = '<span class="badge badge-warn">' + esc(t('no_protocols')) + '</span>';
+        return '<div class="server-load-inline__head">'
+            + '<span class="server-load-card__dot" aria-hidden="true"></span>'
+            + '<span class="server-load-inline__status" data-f="status">' + esc(t('loading')) + '</span>'
+            + '<span class="server-load-inline__updated" data-f="clock"></span>'
+            + '</div>'
+            + '<div class="server-load-inline__metrics">'
+            + '<span class="server-load-inline__metric"><strong data-f="cpu">—</strong><small>' + esc(t('cpu')) + '</small></span>'
+            + '<span class="server-load-inline__metric"><strong data-f="loadavg">—</strong><small>' + esc(t('loadavg')) + '</small></span>'
+            + '<span class="server-load-inline__metric"><strong data-f="ram">—</strong><small>' + esc(t('ram')) + '</small></span>'
+            + '<span class="server-load-inline__metric"><strong data-f="disk">—</strong><small>' + esc(t('disk')) + '</small></span>'
+            + '<span class="server-load-inline__metric"><strong data-f="swap">—</strong><small>' + esc(t('swap')) + '</small></span>'
+            + '<span class="server-load-inline__metric"><strong data-f="rx">—</strong><small>' + esc(t('download')) + '</small></span>'
+            + '<span class="server-load-inline__metric"><strong data-f="tx">—</strong><small>' + esc(t('upload')) + '</small></span>'
+            + '<span class="server-load-inline__metric"><strong data-f="trafficTotal">—</strong><small>' + esc(t('traffic')) + '</small></span>'
+            + '</div>'
+            + '<div class="server-load-inline__protocols">' + protocolMarkup + '</div>'
+            + '<div class="server-load-inline__foot">'
+            + '<span data-f="uptime"></span>'
+            + '</div>'
+            + '<div class="server-load-error" data-f="errorBox" hidden>'
+            + '<span data-f="errorText">' + esc(t('offline')) + '</span>'
+            + '<button type="button" class="btn btn-secondary btn-sm" data-role="retry">' + esc(t('retry')) + '</button>'
+            + '</div>';
+    }
+
     function skeletonMarkup() {
         return '<div class="server-load-skel is-title"></div>'
             + '<div class="server-load-skel is-sub"></div>'
@@ -254,10 +324,21 @@
         });
     }
 
+    function buildInlineCards() {
+        state.servers.forEach(function (server) {
+            var card = cardEl(server);
+            if (card) {
+                card.innerHTML = inlineMarkup(server);
+                card.dataset.mounted = '1';
+                card.classList.remove('is-loading');
+            }
+        });
+    }
+
     function mountCard(server) {
         var card = cardEl(server);
         if (!card || card.dataset.mounted === '1') return card;
-        card.innerHTML = cardMarkup(server);
+        card.innerHTML = isServersPage() ? inlineMarkup(server) : cardMarkup(server);
         card.dataset.mounted = '1';
         card.classList.remove('is-loading');
         var retry = card.querySelector('[data-role="retry"]');
@@ -358,6 +439,11 @@
         card.classList.toggle('is-critical', critical);
 
         setText(card, 'cpu', formatPctValue(cpuPct));
+        setText(card, 'loadavg', Array.isArray(data.loadavg) && data.loadavg.length === 3
+            ? data.loadavg.map(function (value) { return decimalPoint(toNumber(value).toFixed(2)); }).join(' / ')
+            : '—');
+        setText(card, 'ram', formatPct(data.ram_percent));
+        setText(card, 'disk', formatPct(data.disk_percent));
         renderSpark(card, sample.cpu);
 
         var cpuBlock = field(card, 'cpuBlock');
@@ -378,8 +464,15 @@
             }
         }
 
-        setText(card, 'rx', rate ? formatRate(rate.rx) : formatBytes(rx));
-        setText(card, 'tx', rate ? formatRate(rate.tx) : formatBytes(tx));
+        var rxRate = rate ? formatRate(rate.rx) : '—';
+        var txRate = rate ? formatRate(rate.tx) : '—';
+        setText(card, 'rx', rxRate);
+        setText(card, 'tx', txRate);
+        setText(card, 'traffic', formatBytes(rx + tx));
+        setText(card, 'trafficTotal', formatBytes(rx + tx));
+        setText(card, 'swap', swapTotal > 0 ? formatPct(data.swap_percent) : '—');
+        setText(card, 'status', critical ? t('critical') : t('status_online'));
+        card.classList.toggle('is-critical', critical);
 
         var alerts = [];
         if (cpuPct >= 90) alerts.push({text: t('cpu_high'), danger: true});
@@ -397,8 +490,9 @@
         if (errorBox) errorBox.hidden = true;
 
         setText(card, 'clock', formatClock(new Date(now)));
-        setText(card, 'uptime', data.uptime ? String(data.uptime) : '');
+        setText(card, 'uptime', formatUptime(data.uptime));
     }
+
 
     function applyError(server, sample, card) {
         card = mountCard(server) || card;
@@ -412,6 +506,8 @@
             box.title = t('error');
         }
         setText(card, 'errorText', t('offline'));
+        setText(card, 'status', t('status_offline'));
+        card.classList.add('is-offline');
         var badge = field(card, 'badge');
         if (badge) badge.hidden = true;
     }
@@ -507,7 +603,7 @@
     function startTimer() {
         if (state.timer !== null) return;
         state.timer = window.setInterval(function () {
-            if (!modalActive() || document.hidden) return;
+            if ((!isMonitorPage() && !isServersPage() && !modalActive()) || document.hidden) return;
             refreshAll();
         }, AUTO_REFRESH_MS);
     }
@@ -556,6 +652,21 @@
 
     function init() {
         hydrateLabels();
+        if (isServersPage()) {
+            state.servers = collectServers();
+            state.samples = {};
+            buildInlineCards();
+            refreshAll();
+            startTimer();
+        }
+        if (isMonitorPage()) {
+            state.servers = collectServers();
+            state.samples = {};
+            buildGrid();
+            updateSubtitle();
+            refreshAll();
+            startTimer();
+        }
         var modal = modalEl();
         if (modal && window.MutationObserver) {
             new MutationObserver(syncTimer).observe(modal, {

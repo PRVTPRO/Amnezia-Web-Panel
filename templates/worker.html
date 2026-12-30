@@ -3,6 +3,10 @@
 
 {% block title_extra %} — Worker · {{ server.name }}{% endblock %}
 
+{% block server_worker_navigation %}
+                {% include '_worker_sidebar_nav.html' %}
+{% endblock %}
+
 {% block head_extra %}
 <link rel="stylesheet" href="/static/css/worker.css?v={{ static_v }}">
 {% endblock %}
@@ -56,18 +60,6 @@
 
     {% else %}
     <div class="worker-layout">
-        <nav class="card worker-nav" aria-label="{{ _('worker_sections') }}">
-            {% set worker_sections = [
-                ('containers', 'box', _('worker_containers')), ('images', 'image', _('worker_images')),
-                ('networks', 'network', _('worker_networks')), ('volumes', 'hard-drive', _('worker_volumes')),
-                ('stacks', 'layers', _('worker_stacks')), ('events', 'activity', _('worker_events')),
-                ('host', 'server', _('worker_host'))
-            ] %}
-            {% for section, icon, label in worker_sections %}
-            <button type="button" class="btn btn-secondary" data-section="{{ section }}"
-                {% if loop.first %}aria-current="true"{% endif %}>{{ ui_icon(icon, 19) }}<span>{{ label }}</span></button>
-            {% endfor %}
-        </nav>
         <section class="card worker-inventory" aria-labelledby="worker-section-title">
             <div class="worker-toolbar">
                 <h2 id="worker-section-title">{{ _('worker_containers') }}</h2>

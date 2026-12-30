@@ -1,4 +1,4 @@
-{% from "_ui_icons.html" import ui_icon %}
+{% from "_ui_icons.html" import ui_icon, ui_icon_json %}
 <!DOCTYPE html>
 <html lang="{{ lang }}" {% if lang=='fa' %}dir="rtl" {% endif %}>
 
@@ -79,42 +79,59 @@
             </a>
 
             {% if current_user %}
-            <nav class="header-nav">
-                {% if current_user.role in ['admin', 'support'] %}
-                <a href="/" class="nav-link">{{ _('nav_servers') }}</a>
-                <a href="/users" class="nav-link">{{ _('nav_users') }}</a>
-                {% endif %}
-                {% if current_user.role == 'admin' %}
-                <a href="/settings" class="nav-link">{{ _('nav_settings') }}</a>
-                {% endif %}
-                <a href="/my" class="nav-link">{{ _('nav_connections') }}</a>
-            </nav>
+            <div class="header-search" id="headerSearch">
+                {{ ui_icon('search', 18) }}
+                <input type="search" id="navigationSearch" name="panel-navigation-search" autocomplete="off" autocapitalize="none" spellcheck="false" readonly
+                    placeholder="{{ _('navigation_search_placeholder') }}"
+                    aria-label="{{ _('navigation_search_placeholder') }}">
+                <kbd>/</kbd>
+                <div class="navigation-search-results" id="navigationSearchResults" hidden>
+                    <section class="search-recent-section" id="desktopSearchRecentSection" hidden>
+                        <div class="search-panel-title">{{ _('recently_opened') }}</div>
+                        <div class="search-recent-list" id="desktopSearchRecent"></div>
+                    </section>
+                    <div class="search-panel-title" id="desktopSearchActionsTitle">{{ _('quick_actions') }}</div>
+                    <button type="button" class="search-action" data-search-action="overview" data-search-route="/">
+                        {{ ui_icon('gauge', 17) }}<span>{{ _('nav_overview') }}</span>
+                    </button>
+                    <button type="button" class="search-action" data-search-action="servers" data-search-route="/servers">
+                        {{ ui_icon('server', 17) }}<span>{{ _('nav_servers') }}</span>
+                    </button>
+                    <button type="button" class="search-action" data-search-action="users" data-search-route="/users">
+                        {{ ui_icon('users', 17) }}<span>{{ _('nav_users') }}</span>
+                    </button>
+                    <button type="button" class="search-action" data-search-action="settings" data-search-route="/settings">
+                        {{ ui_icon('settings', 17) }}<span>{{ _('nav_settings') }}</span>
+                    </button>
+                    <button type="button" class="search-action" data-search-action="connections" data-search-route="/my">
+                        {{ ui_icon('plug', 17) }}<span>{{ _('nav_connections') }}</span>
+                    </button>
+                    <div class="search-navigation-results" id="searchNavigationResults"></div>
+                    <div class="search-panel-hint"><kbd>↑</kbd><kbd>↓</kbd> {{ _('search_select') }} <kbd>↵</kbd> {{ _('search_open') }} <kbd>Esc</kbd> {{ _('close') }}</div>
+                </div>
+            </div>
 
             <div class="nav-user">
-                <button class="theme-toggle" onclick="openModal('langModal')" title="{{ _('select_lang') }}"
-                    style="margin-right: var(--space-sm);">
-                    {% if lang == 'ru' %}🇷🇺{% elif lang == 'fr' %}🇫🇷{% elif lang == 'zh' %}🇨🇳{% elif lang == 'fa'
-                    %}🇮🇷{% else %}🇺🇸{% endif %}
+                <button class="theme-toggle" onclick="openModal('langModal')" title="{{ _('select_lang') }}" aria-label="{{ _('select_lang') }}">
+                    {% if lang == 'ru' %}🇷🇺{% elif lang == 'fr' %}🇫🇷{% elif lang == 'zh' %}🇨🇳{% elif lang == 'fa' %}🇮🇷{% else %}🇺🇸{% endif %}
                 </button>
-                <button class="theme-toggle" onclick="toggleTheme()" title="{{ _('toggle_theme') }}"
-                    id="themeToggle">🌙</button>
-                <span class="nav-username">{{ current_user.username }}</span>
-                <span
-                    class="badge badge-{{ 'success' if current_user.role == 'admin' else ('info' if current_user.role == 'support' else 'warn') }}"
-                    style="font-size:0.65rem;">
-                    {{ current_user.role | upper }}
-                </span>
-                <a href="/logout" class="btn btn-secondary btn-sm nav-logout"
-                    title="{{ _('nav_logout') }}" aria-label="{{ _('nav_logout') }}">
-                    <svg class="nav-logout-icon" width="18" height="18" viewBox="0 0 24 24" fill="none"
-                        stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
-                        aria-hidden="true">
-                        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-                        <polyline points="16 17 21 12 16 7" />
-                        <line x1="21" y1="12" x2="9" y2="12" />
-                    </svg>
-                    <span class="nav-logout-text">{{ _('nav_logout') }}</span>
-                </a>
+                <button type="button" class="theme-toggle mobile-search-toggle" id="mobileSearchToggle"
+                    title="{{ _('mobile_search') }}" aria-label="{{ _('mobile_search') }}"
+                    aria-controls="mobileSearchOverlay" aria-expanded="false">
+                    {{ ui_icon('search', 20) }}
+                </button>
+                <button class="theme-toggle" onclick="toggleTheme()" title="{{ _('toggle_theme') }}" id="themeToggle">🌙</button>
+                <div class="nav-profile-menu" id="navProfileMenu">
+                    <button type="button" class="nav-profile-trigger" id="navProfileTrigger" aria-expanded="false" aria-controls="navProfileDropdown">
+                        <span class="nav-profile-avatar">{{ current_user.username[:1] | upper }}</span>
+                        <span class="nav-profile-copy"><strong>{{ current_user.username }}</strong><small>{{ current_user.email or _('profile_email_missing') }}</small></span>
+                        {{ ui_icon('chevron-down', 15) }}
+                    </button>
+                    <div class="nav-profile-dropdown" id="navProfileDropdown" hidden>
+                        <div class="nav-profile-heading"><strong>{{ current_user.username }}</strong><small>{{ current_user.email or _('profile_email_missing') }}</small></div>
+                        <a href="/logout">{{ ui_icon('log-out', 16) }}<span>{{ _('nav_logout') }}</span></a>
+                    </div>
+                </div>
             </div>
             {% else %}
             <div class="nav-user">
@@ -128,6 +145,89 @@
             </div>
             {% endif %}
         </header>
+
+        {% if current_user %}
+        <div class="mobile-search-overlay" id="mobileSearchOverlay" hidden role="dialog" aria-modal="true"
+            aria-labelledby="mobileSearchTitle">
+            <div class="mobile-search-dialog">
+                <div class="mobile-search-header">
+                    <div class="mobile-search-field">
+                        {{ ui_icon('search', 20) }}
+                        <input type="search" id="mobileSearchInput" name="mobile-panel-search"
+                            autocomplete="off" autocapitalize="none" spellcheck="false"
+                            placeholder="{{ _('mobile_search_placeholder') }}"
+                            aria-label="{{ _('mobile_search_placeholder') }}">
+                    </div>
+                    <button type="button" class="mobile-search-cancel" id="mobileSearchCancel">
+                        {{ _('mobile_search_cancel') }}
+                    </button>
+                </div>
+                <div class="mobile-search-content">
+                    <section class="mobile-search-section" id="mobileSearchRecentSection">
+                        <h2 id="mobileSearchTitle">{{ _('mobile_recently_opened') }}</h2>
+                        <div class="mobile-search-list" id="mobileSearchRecent"></div>
+                    </section>
+                    <section class="mobile-search-section" id="mobileSearchQuickSection">
+                        <h2>{{ _('quick_actions') }}</h2>
+                        <div class="mobile-search-list" id="mobileSearchQuickActions">
+                            <a href="/" class="mobile-search-item" data-mobile-search-item data-mobile-search-route="/" data-mobile-search-label="{{ _('nav_overview') }}"><span class="mobile-search-item__icon">{{ ui_icon('gauge', 19) }}</span><span>{{ _('nav_overview') }}</span></a>
+                            {% if current_user.role in ['admin', 'support'] %}
+                            <a href="/servers" class="mobile-search-item" data-mobile-search-item data-mobile-search-route="/servers" data-mobile-search-label="{{ _('nav_servers') }}"><span class="mobile-search-item__icon">{{ ui_icon('server', 19) }}</span><span>{{ _('nav_servers') }}</span></a>
+                            <a href="/users" class="mobile-search-item" data-mobile-search-item data-mobile-search-route="/users" data-mobile-search-label="{{ _('nav_users') }}"><span class="mobile-search-item__icon">{{ ui_icon('users', 19) }}</span><span>{{ _('nav_users') }}</span></a>
+                            {% endif %}
+                            {% if current_user.role == 'admin' %}
+                            <a href="/settings" class="mobile-search-item" data-mobile-search-item data-mobile-search-route="/settings" data-mobile-search-label="{{ _('nav_settings') }}"><span class="mobile-search-item__icon">{{ ui_icon('settings', 19) }}</span><span>{{ _('nav_settings') }}</span></a>
+                            {% endif %}
+                            <a href="/my" class="mobile-search-item" data-mobile-search-item data-mobile-search-route="/my" data-mobile-search-label="{{ _('nav_connections') }}"><span class="mobile-search-item__icon">{{ ui_icon('plug', 19) }}</span><span>{{ _('nav_connections') }}</span></a>
+                        </div>
+                    </section>
+                    <p class="mobile-search-empty" id="mobileSearchEmpty" hidden>{{ _('mobile_search_no_results') }}</p>
+                </div>
+            </div>
+        </div>
+
+        <aside class="app-sidebar" id="appSidebar" aria-label="{{ _('primary_navigation') }}">
+            <div class="sidebar-scroll">
+            <div class="sidebar-section-label sidebar-section-label--primary">{{ _('primary_navigation') }}</div>
+            <div class="sidebar-nav" id="primarySidebarNav">
+                <a href="/" class="nav-link{% if request and request.path == '/' %} active{% endif %}" data-tooltip="{{ _('nav_overview') }}" aria-label="{{ _('nav_overview') }}">
+                    {{ ui_icon('gauge', 19) }}<span>{{ _('nav_overview') }}</span>
+                </a>
+                {% if current_user.role in ['admin', 'support'] %}
+                <a href="/servers" class="nav-link{% if request and (request.path == '/servers' or request.path.startswith('/server/')) %} active{% endif %}" data-tooltip="{{ _('nav_servers') }}" aria-label="{{ _('nav_servers') }}">
+                    {{ ui_icon('server', 19) }}<span>{{ _('nav_servers') }}</span>
+                </a>
+                <a href="/monitor" class="nav-link nav-link-subitem{% if request and request.path.startswith('/monitor') %} active{% endif %}" data-mobile-nav-overflow data-tooltip="{{ _('server_load_button') }}" aria-label="{{ _('server_load_button') }}">
+                    {{ ui_icon('activity', 18) }}<span>{{ _('server_load_button') }}</span>
+                </a>
+                <a href="/users" class="nav-link{% if request and request.path == '/users' %} active{% endif %}" data-tooltip="{{ _('nav_users') }}" aria-label="{{ _('nav_users') }}">
+                    {{ ui_icon('users', 19) }}<span>{{ _('nav_users') }}</span>
+                </a>
+                {% endif %}
+                {% if current_user.role == 'admin' %}
+                <a href="/settings" class="nav-link{% if request and request.path.startswith('/settings') %} active{% endif %}" data-tooltip="{{ _('nav_settings') }}" aria-label="{{ _('nav_settings') }}">
+                    {{ ui_icon('settings', 19) }}<span>{{ _('nav_settings') }}</span>
+                </a>
+                {% endif %}
+                <a href="/my" class="nav-link{% if request and request.path.startswith('/my') %} active{% endif %}" data-tooltip="{{ _('nav_connections') }}" aria-label="{{ _('nav_connections') }}">
+                    {{ ui_icon('plug', 19) }}<span>{{ _('nav_connections') }}</span>
+                </a>
+            </div>
+            {% block server_worker_navigation %}{% endblock %}
+            </div>
+            <div class="sidebar-footer">
+                <div class="sidebar-status-line">
+                    <span class="sidebar-status-dot" aria-hidden="true"></span>
+                    <span>{{ _('panel_online') }}</span>
+                    <span class="sidebar-version">{{ current_version | default('v1.8.25') }}</span>
+                </div>
+                <button type="button" class="sidebar-toggle" id="sidebarToggle"
+                    aria-label="{{ _('toggle_navigation') }}" aria-controls="appSidebar" aria-expanded="true">
+                    {{ ui_icon('menu', 20) }}
+                </button>
+            </div>
+        </aside>
+        {% endif %}
 
         {% if current_user and current_user.role == 'support' %}
         <div class="read-only-banner" id="supportReadOnlyBanner" role="status" aria-live="polite">
@@ -158,30 +258,56 @@
     {% if current_user %}
     {% set show_ops = current_user.role in ['admin', 'support'] %}
     {% set show_settings = current_user.role == 'admin' %}
-    {% set tab_count = 1 + (2 if show_ops else 0) + (1 if show_settings else 0) %}
+    {% set mobile_has_more = show_settings %}
+    {% set tab_count = 2 + (2 if show_ops else 0) + (1 if show_ops and not show_settings else 0) + (1 if mobile_has_more else 0) %}
     {% if tab_count >= 2 %}
-    <nav class="mobile-tabbar" aria-label="Primary">
+    <nav class="mobile-tabbar" aria-label="{{ _('primary_navigation') }}">
+        <a href="/" class="tab-item" data-mobile-nav-primary>
+            <span class="tab-icon" aria-hidden="true">{{ ui_icon('gauge', 22) }}</span>
+            <span class="tab-label">{{ _('nav_overview') }}</span>
+        </a>
         {% if show_ops %}
-        <a href="/" class="tab-item">
-            <span class="tab-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="12" rx="2"/><line x1="7" y1="21" x2="17" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></span>
+        <a href="/servers" class="tab-item" data-mobile-nav-primary>
+            <span class="tab-icon" aria-hidden="true">{{ ui_icon('server', 22) }}</span>
             <span class="tab-label">{{ _('nav_servers') }}</span>
         </a>
-        <a href="/users" class="tab-item">
-            <span class="tab-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2"/><circle cx="10" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
+        <a href="/users" class="tab-item" data-mobile-nav-primary>
+            <span class="tab-icon" aria-hidden="true">{{ ui_icon('users', 22) }}</span>
             <span class="tab-label">{{ _('nav_users') }}</span>
         </a>
         {% endif %}
-        {% if show_settings %}
-        <a href="/settings" class="tab-item">
-            <span class="tab-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg></span>
-            <span class="tab-label">{{ _('nav_settings') }}</span>
-        </a>
-        {% endif %}
-        <a href="/my" class="tab-item">
-            <span class="tab-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></span>
+        <a href="/my" class="tab-item" data-mobile-nav-primary>
+            <span class="tab-icon" aria-hidden="true">{{ ui_icon('plug', 22) }}</span>
             <span class="tab-label">{{ _('nav_connections') }}</span>
         </a>
+        {% if show_ops and not show_settings %}
+        <a href="/monitor" class="tab-item" data-mobile-nav-primary>
+            <span class="tab-icon" aria-hidden="true">{{ ui_icon('activity', 22) }}</span>
+            <span class="tab-label">{{ _('server_load_button') }}</span>
+        </a>
+        {% endif %}
+        {% if mobile_has_more %}
+        <button type="button" class="tab-item mobile-tabbar__more{% if request and (request.path.startswith('/monitor') or request.path.startswith('/settings')) %} active{% endif %}"
+            data-mobile-nav-toggle aria-expanded="false" aria-controls="mobileMoreMenu">
+            <span class="tab-icon" aria-hidden="true">{{ ui_icon('more-horizontal', 22) }}</span>
+            <span class="tab-label">{{ _('nav_more') }}</span>
+        </button>
+        {% endif %}
     </nav>
+    {% if mobile_has_more %}
+    <div class="mobile-more-menu" id="mobileMoreMenu" hidden role="menu" aria-label="{{ _('nav_more') }}">
+        <a href="/monitor" class="mobile-more-link{% if request and request.path.startswith('/monitor') %} active{% endif %}" role="menuitem">
+            <span class="mobile-more-link__icon" aria-hidden="true">{{ ui_icon('activity', 20) }}</span>
+            <span>{{ _('server_load_button') }}</span>
+        </a>
+        {% if show_settings %}
+        <a href="/settings" class="mobile-more-link{% if request and request.path.startswith('/settings') %} active{% endif %}" role="menuitem">
+            <span class="mobile-more-link__icon" aria-hidden="true">{{ ui_icon('settings', 20) }}</span>
+            <span>{{ _('nav_settings') }}</span>
+        </a>
+        {% endif %}
+    </div>
+    {% endif %}
     {% endif %}
     {% endif %}
 
@@ -215,6 +341,7 @@
     <script>
         window.I18N = {{ translations_json | safe }};
         window._ = function (key) { return window.I18N[key] || key; };
+        window.PANEL_ICON_PATHS = {{ ui_icon_json() | safe }};
         {% set _cap_actor = current_user if current_user is defined and current_user else none %}
         {% set _cap_role = _cap_actor.role if _cap_actor else '' %}
         {% set _cap_can_write = can_write if can_write is defined else (_cap_role == 'admin') %}
@@ -253,7 +380,8 @@
             const updateUI = () => {
                 const isLight = document.documentElement.getAttribute('data-theme') === 'light';
                 document.querySelectorAll('.theme-toggle').forEach(btn => {
-                    const isLang = btn.getAttribute('onclick').includes('langModal');
+                    const isLang = (btn.getAttribute('onclick') || '').includes('langModal');
+                    if (btn.id === 'mobileSearchToggle') return;
                     if (!isLang) {
                         btn.textContent = isLight ? '☀️' : '🌙';
                     }
@@ -277,12 +405,298 @@
             };
         })();
 
-        /* ===== Active Nav Link ===== */
+        /* ===== Sidebar + navigation search ===== */
         (function () {
+            const RECENT_SEARCH_STORAGE_KEY = 'panel-recent-routes';
+            const RECENT_SEARCH_LIMIT = 5;
+            const recentRouteCatalog = {
+                '/': { label: '{{ _('nav_overview') }}', icon: 'gauge' },
+                '/servers': { label: '{{ _('nav_servers') }}', icon: 'server' },
+                '/users': { label: '{{ _('nav_users') }}', icon: 'users' },
+                '/settings': { label: '{{ _('nav_settings') }}', icon: 'settings' },
+                '/my': { label: '{{ _('nav_connections') }}', icon: 'plug' },
+                '/monitor': { label: '{{ _('server_load_button') }}', icon: 'activity' },
+                '/servers/new': { label: '{{ _('add_server') }}', icon: 'plus' },
+            };
+            const currentPageLabel = () => {
+                const heading = document.querySelector('main h1');
+                const text = heading ? heading.textContent.replace(/\s+/g, ' ').trim() : '';
+                const path = window.location.pathname.replace(/\/$/, '') || '/';
+                return text || recentRouteCatalog[path]?.label || path;
+            };
+            const recentRoute = () => {
+                const path = window.location.pathname.replace(/\/$/, '') || '/';
+                return path === '/login' ? null : path;
+            };
+            const getRecentRoutes = () => {
+                try {
+                    const stored = JSON.parse(localStorage.getItem(RECENT_SEARCH_STORAGE_KEY) || '[]');
+                    if (!Array.isArray(stored)) return [];
+                    return stored.map(entry => {
+                        if (typeof entry === 'string') {
+                            const catalogEntry = recentRouteCatalog[entry];
+                            return catalogEntry ? { route: entry, ...catalogEntry } : null;
+                        }
+                        if (!entry || typeof entry.route !== 'string' || !entry.route.startsWith('/')) return null;
+                        return {
+                            route: entry.route,
+                            label: String(entry.label || entry.route),
+                            icon: entry.icon || 'file-code',
+                        };
+                    }).filter(Boolean).slice(0, RECENT_SEARCH_LIMIT);
+                } catch (error) {
+                    return [];
+                }
+            };
+            const saveRecentRoutes = entries => {
+                try { localStorage.setItem(RECENT_SEARCH_STORAGE_KEY, JSON.stringify(entries.slice(0, RECENT_SEARCH_LIMIT))); } catch (error) { /* storage unavailable */ }
+            };
+            const recordCurrentRoute = () => {
+                const route = recentRoute();
+                if (!route) return;
+                const catalogEntry = recentRouteCatalog[route];
+                const entry = {
+                    route,
+                    label: catalogEntry?.label || currentPageLabel(),
+                    icon: catalogEntry?.icon || 'file-code',
+                };
+                saveRecentRoutes([entry, ...getRecentRoutes().filter(item => item.route !== route)]);
+            };
+            const makeRecentItem = (entry, mobile = false) => {
+                const item = document.createElement('a');
+                item.href = entry.route;
+                item.className = mobile ? 'mobile-search-item' : 'search-action';
+                item.dataset.recentSearchItem = '1';
+                item.dataset.recentSearchRoute = entry.route;
+                item.dataset.searchLabel = entry.label.toLocaleLowerCase();
+                if (mobile) {
+                    const icon = document.createElement('span');
+                    icon.className = 'mobile-search-item__icon';
+                    icon.innerHTML = window.panelIcon ? window.panelIcon(entry.icon, 19) : '';
+                    item.appendChild(icon);
+                } else if (window.panelIcon) {
+                    item.insertAdjacentHTML('beforeend', window.panelIcon(entry.icon, 19));
+                }
+                const label = document.createElement('span');
+                label.textContent = entry.label;
+                item.appendChild(label);
+                return item;
+            };
+            const renderRecentSearches = () => {
+                const section = document.getElementById('desktopSearchRecentSection');
+                const list = document.getElementById('desktopSearchRecent');
+                if (!section || !list) return;
+                list.replaceChildren(...getRecentRoutes().map(entry => makeRecentItem(entry)));
+                section.hidden = !list.children.length;
+            };
+            const renderRecentMobileSearch = () => {
+                const section = document.getElementById('mobileSearchRecentSection');
+                const list = document.getElementById('mobileSearchRecent');
+                if (!section || !list) return;
+                list.replaceChildren(...getRecentRoutes().map(entry => makeRecentItem(entry, true)));
+                section.hidden = !list.children.length;
+            };
+            window.panelIcon = (name, size) => {
+                const paths = { server: '<rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/>', users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/>', settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-1.4 1.4-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-2v-.2a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1-1.4-1.4.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.6-1H6v-2h.2a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1 1.4-1.4.1.1a1.7 1.7 0 0 0 1.9.3 1.7 1.7 0 0 0 1-1.6V5h2v.2a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1 1.4 1.4-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v2h-.2a1.7 1.7 0 0 0-1.6 1Z"/>', plug: '<path d="M12 22v-5"/><path d="M9 8V2M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>', activity: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>', plus: '<path d="M5 12h14M12 5v14"/>' };
+                const path = (window.PANEL_ICON_PATHS && window.PANEL_ICON_PATHS[name]) || paths[name] || '';
+                return `<svg class="ui-icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
+            };
+            recordCurrentRoute();
+            renderRecentSearches();
+            renderRecentMobileSearch();
+
+            const mobileSearchToggle = document.getElementById('mobileSearchToggle');
+            const mobileSearchOverlay = document.getElementById('mobileSearchOverlay');
+            const mobileSearchInput = document.getElementById('mobileSearchInput');
+            const mobileSearchCancel = document.getElementById('mobileSearchCancel');
+            const mobileSearchEmpty = document.getElementById('mobileSearchEmpty');
+            const mobileSearchRecentSection = document.getElementById('mobileSearchRecentSection');
+            const mobileSearchQuickSection = document.getElementById('mobileSearchQuickSection');
+            const mobileSearchItems = Array.from(document.querySelectorAll('[data-mobile-search-item]'));
+            let mobileSearchReturnFocus = null;
+
+            const renderMobileSearch = () => {
+                if (!mobileSearchInput) return;
+                renderRecentMobileSearch();
+                const query = mobileSearchInput.value.trim().toLocaleLowerCase();
+                const allMobileItems = Array.from(document.querySelectorAll('#mobileSearchOverlay [data-mobile-search-item], #mobileSearchRecent [data-recent-search-item]'));
+                let visible = 0;
+                allMobileItems.forEach(item => {
+                    const label = (item.dataset.mobileSearchLabel || item.textContent || '').toLocaleLowerCase();
+                    const matches = !query || label.includes(query);
+                    item.hidden = !matches;
+                    if (matches) visible += 1;
+                });
+                const recentVisible = mobileSearchRecentSection && mobileSearchRecentSection.querySelector('a:not([hidden])');
+                const quickVisible = mobileSearchQuickSection && mobileSearchQuickSection.querySelector('[data-mobile-search-item]:not([hidden])');
+                if (mobileSearchRecentSection) mobileSearchRecentSection.hidden = !recentVisible;
+                if (mobileSearchQuickSection) mobileSearchQuickSection.hidden = !quickVisible;
+                if (mobileSearchEmpty) mobileSearchEmpty.hidden = visible > 0;
+            };
+
+            const closeMobileSearch = () => {
+                if (!mobileSearchOverlay) return;
+                mobileSearchOverlay.hidden = true;
+                if (mobileSearchToggle) mobileSearchToggle.setAttribute('aria-expanded', 'false');
+                document.body.style.overflow = document.querySelector('.modal-backdrop.active') ? 'hidden' : '';
+                if (mobileSearchReturnFocus && typeof mobileSearchReturnFocus.focus === 'function') {
+                    mobileSearchReturnFocus.focus();
+                } else if (mobileSearchToggle) {
+                    mobileSearchToggle.focus();
+                }
+            };
+
+            const openMobileSearch = () => {
+                if (!mobileSearchOverlay || !mobileSearchInput) return;
+                mobileSearchReturnFocus = document.activeElement;
+                mobileSearchOverlay.hidden = false;
+                if (mobileSearchToggle) mobileSearchToggle.setAttribute('aria-expanded', 'true');
+                document.body.style.overflow = 'hidden';
+                mobileSearchInput.value = '';
+                renderMobileSearch();
+                window.requestAnimationFrame(() => mobileSearchInput.focus());
+            };
+
+            if (mobileSearchToggle && mobileSearchOverlay && mobileSearchInput && mobileSearchCancel) {
+                mobileSearchToggle.addEventListener('click', openMobileSearch);
+                mobileSearchCancel.addEventListener('click', closeMobileSearch);
+                mobileSearchInput.addEventListener('input', renderMobileSearch);
+                mobileSearchOverlay.addEventListener('click', event => { if (event.target === mobileSearchOverlay) closeMobileSearch(); });
+                mobileSearchItems.forEach(item => item.addEventListener('click', () => {
+                    const route = item.dataset.mobileSearchRoute || item.getAttribute('href');
+                    if (route) {
+                        saveRecentRoutes([
+                            { route, label: item.dataset.mobileSearchLabel || item.textContent.trim(), icon: 'file-code' },
+                            ...getRecentRoutes().filter(entry => entry.route !== route),
+                        ]);
+                    }
+                }));
+                document.getElementById('mobileSearchRecent')?.addEventListener('click', event => {
+                    const item = event.target.closest('[data-recent-search-route]');
+                    if (item) {
+                        const selected = getRecentRoutes().find(entry => entry.route === item.dataset.recentSearchRoute);
+                        if (selected) saveRecentRoutes([selected, ...getRecentRoutes().filter(entry => entry.route !== selected.route)]);
+                    }
+                });
+                document.addEventListener('keydown', event => { if (event.key === 'Escape' && !mobileSearchOverlay.hidden) closeMobileSearch(); });
+            }
+
+            const profileTrigger = document.getElementById('navProfileTrigger');
+            const profileDropdown = document.getElementById('navProfileDropdown');
+            if (profileTrigger && profileDropdown) {
+                profileTrigger.addEventListener('click', () => {
+                    const open = profileDropdown.hidden;
+                    profileDropdown.hidden = !open;
+                    profileTrigger.setAttribute('aria-expanded', String(open));
+                });
+                document.addEventListener('click', event => {
+                    if (!event.target.closest('#navProfileMenu')) {
+                        profileDropdown.hidden = true;
+                        profileTrigger.setAttribute('aria-expanded', 'false');
+                    }
+                });
+            }
+            const toggle = document.getElementById('sidebarToggle');
+            const search = document.getElementById('navigationSearch');
+            const results = document.getElementById('navigationSearchResults');
+            const links = Array.from(document.querySelectorAll('#appSidebar .nav-link'));
+            const quickActions = Array.from(document.querySelectorAll('.search-action[data-search-action]'));
+            const navigationResults = document.getElementById('searchNavigationResults');
+            const desktopRecent = document.getElementById('desktopSearchRecent');
+            if (toggle) {
+                const saved = localStorage.getItem('sidebar-collapsed') === '1';
+                document.body.classList.toggle('sidebar-collapsed', saved);
+                toggle.setAttribute('aria-expanded', String(!saved));
+                toggle.addEventListener('click', () => {
+                    const collapsed = document.body.classList.toggle('sidebar-collapsed');
+                    localStorage.setItem('sidebar-collapsed', collapsed ? '1' : '0');
+                    toggle.setAttribute('aria-expanded', String(!collapsed));
+                });
+            }
+            if (!search || !results) return;
+            const render = () => {
+                const query = search.value.trim().toLowerCase();
+                results.hidden = false;
+                renderRecentSearches();
+                const desktopRecentItems = Array.from(document.querySelectorAll('#desktopSearchRecent [data-recent-search-item]'));
+                desktopRecentItems.forEach(item => { item.hidden = Boolean(query) && !item.dataset.searchLabel.includes(query); });
+                const recentSection = document.getElementById('desktopSearchRecentSection');
+                if (recentSection) recentSection.hidden = Boolean(query) || !desktopRecentItems.length;
+                const actionsTitle = document.getElementById('desktopSearchActionsTitle');
+                if (actionsTitle) actionsTitle.textContent = query ? _('search_results') : _('quick_actions');
+                links.forEach(link => {
+                    const matches = !query || link.textContent.trim().toLowerCase().includes(query);
+                    link.dataset.searchMatch = matches ? '1' : '0';
+                });
+                quickActions.forEach(action => { action.hidden = Boolean(query); });
+                navigationResults.innerHTML = '';
+                if (query) {
+                    links.filter(link => link.textContent.trim().toLowerCase().includes(query)).forEach(link => {
+                        const item = link.cloneNode(true);
+                        item.className = 'search-action';
+                        item.removeAttribute('data-tooltip');
+                        navigationResults.appendChild(item);
+                    });
+                }
+                if (query) {
+                    results.querySelectorAll('.search-action[data-search-action]').forEach(action => action.hidden = true);
+                }
+            };
+            search.addEventListener('focus', () => {
+                search.removeAttribute('readonly');
+                render();
+            });
+            search.addEventListener('input', render);
+            quickActions.forEach(action => {
+                action.addEventListener('click', () => {
+                    if (action.dataset.searchRoute) {
+                        saveRecentRoutes([
+                            { route: action.dataset.searchRoute, label: action.textContent.trim(), icon: 'file-code' },
+                            ...getRecentRoutes().filter(entry => entry.route !== action.dataset.searchRoute),
+                        ]);
+                        window.location.href = action.dataset.searchRoute;
+                    }
+                });
+            });
+
+            document.addEventListener('click', event => {
+                if (!event.target.closest('#headerSearch')) results.hidden = true;
+            });
+            document.addEventListener('keydown', event => {
+                if (event.key === '/' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) {
+                    event.preventDefault(); search.focus();
+                }
+                if (event.key === 'Escape') { results.hidden = true; search.blur(); }
+            });
+        })();
+
+
+        (function () {
+            const moreToggle = document.querySelector('[data-mobile-nav-toggle]');
+            const moreMenu = document.getElementById('mobileMoreMenu');
+            if (moreToggle && moreMenu) {
+                const closeMore = () => {
+                    moreMenu.hidden = true;
+                    moreToggle.setAttribute('aria-expanded', 'false');
+                };
+                moreToggle.addEventListener('click', event => {
+                    event.stopPropagation();
+                    const open = moreMenu.hidden;
+                    moreMenu.hidden = !open;
+                    moreToggle.setAttribute('aria-expanded', String(open));
+                });
+                document.addEventListener('click', event => {
+                    if (!event.target.closest('.mobile-tabbar__more, #mobileMoreMenu')) closeMore();
+                });
+                document.addEventListener('keydown', event => {
+                    if (event.key === 'Escape') closeMore();
+                });
+            }
             const path = window.location.pathname;
             document.querySelectorAll('.nav-link, .tab-item').forEach(link => {
                 const href = link.getAttribute('href');
                 if (href === '/' && path === '/') link.classList.add('active');
+                else if (href === '/servers' && path.startsWith('/server/')) link.classList.add('active');
                 else if (href !== '/' && path.startsWith(href)) link.classList.add('active');
             });
         })();
@@ -343,6 +757,12 @@
             if (modal) {
                 modal.classList.remove('active');
                 document.body.style.overflow = '';
+                const returnFocusId = modal.dataset.returnFocus;
+                if (returnFocusId) {
+                    const trigger = document.getElementById(returnFocusId);
+                    if (trigger) trigger.focus();
+                    delete modal.dataset.returnFocus;
+                }
             }
         }
 

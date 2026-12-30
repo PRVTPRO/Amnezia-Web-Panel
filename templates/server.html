@@ -5,12 +5,16 @@
 {% block title_extra %} — {{ server.name }}{% endblock %}
 {% block page_class %}page page--server-detail{% endblock %}
 
+{% block server_worker_navigation %}
+                {% include '_worker_sidebar_nav.html' %}
+{% endblock %}
+
 {% block head_extra %}
 <style>
     .marketplace-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-        gap: var(--space-md);
+        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        gap: var(--space-lg);
     }
     .marketplace-category {
         margin-bottom: var(--space-lg);
@@ -31,6 +35,107 @@
         flex-direction: column;
         gap: var(--space-sm);
     }
+    .modal.modal--marketplace {
+        width: 100vw;
+        max-width: none;
+        height: 100vh;
+        max-height: none;
+        border-radius: 0;
+        padding: clamp(18px, 2.5vw, 36px);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+    }
+    .modal--marketplace .modal-header {
+        flex: 0 0 auto;
+        margin-bottom: var(--space-lg);
+        padding-bottom: var(--space-md);
+        border-bottom: 1px solid var(--border-color);
+    }
+    .modal--marketplace #marketplaceContent {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 2px;
+    }
+    .modal--marketplace .marketplace-category {
+        margin-bottom: var(--space-xl);
+    }
+    .modal--marketplace .marketplace-category-title {
+        position: static;
+        padding: var(--space-sm) 0;
+        background: var(--bg-card);
+        border-bottom: 1px solid var(--border-color);
+    }
+    .modal--marketplace .marketplace-app-card {
+        min-height: 190px;
+        padding: var(--space-lg);
+        background: var(--bg-secondary);
+        transition: border-color var(--transition-fast), transform var(--transition-fast), box-shadow var(--transition-fast);
+    }
+    .modal--marketplace .marketplace-app-card:hover {
+        border-color: var(--border-hover);
+        box-shadow: var(--shadow-card);
+        transform: translateY(-2px);
+    }
+    .modal--marketplace .marketplace-app-desc {
+        flex: 1 1 auto;
+        max-width: 62ch;
+    }
+    .modal--marketplace .marketplace-app-card .btn {
+        align-self: flex-start;
+        min-width: 140px;
+    }
+    .modal--marketplace .marketplace-worker-category {
+        margin-top: var(--space-lg);
+        padding-top: var(--space-lg);
+        border-top: 1px solid var(--border-color);
+    }
+    .modal--marketplace .marketplace-worker-card {
+        grid-column: 1 / -1;
+        min-height: 0;
+        color: #fff;
+        background:
+            radial-gradient(circle at 15% 0%, rgba(34, 211, 238, 0.45), transparent 52%),
+            radial-gradient(circle at 85% 100%, rgba(59, 130, 246, 0.45), transparent 55%),
+            linear-gradient(135deg, #0f172a 0%, #075985 52%, #0e7490 100%);
+        border-color: rgba(125, 211, 252, 0.48);
+        box-shadow: 0 16px 36px -18px rgba(8, 145, 178, 0.8);
+    }
+    .modal--marketplace .marketplace-worker-card .marketplace-app-title {
+        display: flex;
+        align-items: center;
+        gap: var(--space-sm);
+        color: #fff;
+        font-size: 1.2rem;
+    }
+    .modal--marketplace .marketplace-worker-card .marketplace-app-desc {
+        color: rgba(255, 255, 255, 0.82);
+    }
+    .modal--marketplace .marketplace-worker-card .btn {
+        background: rgba(255, 255, 255, 0.16);
+        border-color: rgba(255, 255, 255, 0.42);
+        color: #fff;
+    }
+    .modal--marketplace .marketplace-worker-card .btn:hover {
+        background: rgba(255, 255, 255, 0.28);
+        border-color: rgba(255, 255, 255, 0.7);
+    }
+    @media (max-width: 640px) {
+        .modal.modal--marketplace {
+            padding: var(--space-md);
+        }
+        .modal--marketplace .marketplace-grid {
+            grid-template-columns: minmax(0, 1fr);
+            gap: var(--space-md);
+        }
+        .modal--marketplace .marketplace-app-card {
+            min-height: 0;
+        }
+        .modal--marketplace .marketplace-app-card .btn {
+            width: 100%;
+        }
+    }
     .marketplace-app-top {
         display: flex;
         align-items: center;
@@ -39,6 +144,11 @@
     }
     .marketplace-app-title {
         font-weight: 700;
+    }
+    .marketplace-logo {
+        display: block;
+        max-width: 100%;
+        max-height: 100%;
     }
     .marketplace-app-desc {
         color: var(--text-muted);
@@ -2444,8 +2554,6 @@
     // Статус плагина тоже дорогой (16 SSH-команд): грузим последним.
 </script>
 {% endif %}
-<a href="/" class="back-link page-back-link">{{ _('back_to_servers') }}</a>
-
 <!-- Server Info Header -->
 <div class="card page-header-card srv-header">
     <div class="srv-header__main">
@@ -2565,11 +2673,9 @@
         <div class="protocol-card-head">
             <div class="protocol-icon"><img src="/static/img/amnezia.svg" alt="AmneziaWG"></div>
             <div class="protocol-name">AmneziaWG 3.1 <span style="font-size:0.65rem; background:var(--accent); color:#fff; padding:2px 6px; border-radius:8px; vertical-align:middle;">NEW</span></div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="awg3-description" aria-describedby="awg3-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="awg3-description" role="tooltip">{{ _('awg3_desc') }}</div></div>
         </div>
         <div class="flex gap-sm protocol-ctrl" id="awg3-ctrl" style="display:none!important;"></div>
-        <div class="protocol-desc">
-            {{ _('awg3_desc') }}
-        </div>
         <div class="protocol-status" id="awg3-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
         </div>
@@ -2590,11 +2696,9 @@
             <div class="protocol-icon"><img src="/static/img/amnezia.svg" alt="AmneziaWG"></div>
             {% set awg2_info = (server.get('protocols') or {}).get('awg2') or {} %}
             <div class="protocol-name">{{ protocol_display_name('awg2', awg2_info.get('header_protection'), awg2_info.get('protocol_version')) }}</div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="awg2-description" aria-describedby="awg2-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="awg2-description" role="tooltip">{{ _('awg_desc') }}</div></div>
         </div>
         <div class="flex gap-sm protocol-ctrl" id="awg2-ctrl" style="display:none!important;"></div>
-        <div class="protocol-desc">
-            {{ _('awg_desc') }}
-        </div>
         <div class="protocol-status" id="awg2-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
         </div>
@@ -2614,11 +2718,9 @@
         <div class="protocol-card-head">
             <div class="protocol-icon"><img src="/static/img/amnezia.svg" alt="AmneziaWG"></div>
             <div class="protocol-name">AmneziaWG</div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="awg-description" aria-describedby="awg-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="awg-description" role="tooltip">{{ _('awg_desc') }}</div></div>
         </div>
         <div class="flex gap-sm protocol-ctrl" id="awg-ctrl" style="display:none!important;"></div>
-        <div class="protocol-desc">
-            {{ _('awg_desc') }}
-        </div>
         <div class="protocol-status" id="awg-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
         </div>
@@ -2638,11 +2740,9 @@
         <div class="protocol-card-head">
             <div class="protocol-icon"><img src="/static/img/amnezia.svg" alt="AmneziaWG"></div>
             <div class="protocol-name">AmneziaWG Legacy</div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="awg-legacy-description" aria-describedby="awg-legacy-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="awg-legacy-description" role="tooltip">{{ _('awg_legacy_desc') }}</div></div>
         </div>
         <div class="flex gap-sm protocol-ctrl" id="awg-legacy-ctrl" style="display:none!important;"></div>
-        <div class="protocol-desc">
-            {{ _('awg_legacy_desc') }}
-        </div>
         <div class="protocol-status" id="awg-legacy-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
         </div>
@@ -2662,11 +2762,9 @@
         <div class="protocol-card-head">
             <div class="protocol-icon"><img src="/static/img/xray.png" alt="Xray"></div>
             <div class="protocol-name">Xray (VLESS-Reality)</div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="xray-description" aria-describedby="xray-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="xray-description" role="tooltip">{{ _('xray_desc') }}</div></div>
         </div>
         <div class="flex gap-sm protocol-ctrl" id="xray-ctrl" style="display:none!important;"></div>
-        <div class="protocol-desc">
-            {{ _('xray_desc') }}
-        </div>
         <div class="protocol-status" id="xray-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
         </div>
@@ -2684,11 +2782,11 @@
     <!-- NaiveProxy Card -->
     <div class="card card-hover protocol-card protocol-naive" id="proto-naive">
         <div class="protocol-card-head">
-            <div class="protocol-icon" aria-hidden="true">N</div>
+            <div class="protocol-icon"><img src="/static/img/protocols/googlechrome.svg" alt="NaiveProxy"></div>
             <div class="protocol-name">NaiveProxy</div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="naive-description" aria-describedby="naive-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="naive-description" role="tooltip">{{ _('naive_desc') }}</div></div>
         </div>
         <div class="flex gap-sm protocol-ctrl" id="naive-ctrl" style="display:none!important;"></div>
-        <div class="protocol-desc">{{ _('naive_desc') }}</div>
         <div class="protocol-status" id="naive-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
         </div>
@@ -2704,13 +2802,11 @@
     <!-- Telemt Card -->
     <div class="card card-hover protocol-card protocol-telemt" id="proto-telemt">
         <div class="protocol-card-head">
-            <div class="protocol-icon">✈</div>
+            <div class="protocol-icon"><img src="/static/img/protocols/telegram.svg" alt="Telegram"></div>
             <div class="protocol-name">Telemt (Telegram Proxy)</div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="telemt-description" aria-describedby="telemt-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="telemt-description" role="tooltip">{{ _('telemt_desc') }}</div></div>
         </div>
         <div class="flex gap-sm protocol-ctrl" id="telemt-ctrl" style="display:none!important;"></div>
-        <div class="protocol-desc">
-            {{ _('telemt_desc') }}
-        </div>
         <div class="protocol-status" id="telemt-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
         </div>
@@ -2730,11 +2826,9 @@
         <div class="protocol-card-head">
             <div class="protocol-icon"><img src="/static/img/wireguard.webp" alt="WireGuard"></div>
             <div class="protocol-name">WireGuard</div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="wireguard-description" aria-describedby="wireguard-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="wireguard-description" role="tooltip">{{ _('wireguard_desc') }}</div></div>
         </div>
         <div class="flex gap-sm protocol-ctrl" id="wireguard-ctrl" style="display:none!important;"></div>
-        <div class="protocol-desc">
-            {{ _('wireguard_desc') }}
-        </div>
         <div class="protocol-status" id="wireguard-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
         </div>
@@ -2772,13 +2866,11 @@
     <!-- DNS Card -->
     <div class="card card-hover protocol-card protocol-dns" id="proto-dns">
         <div class="protocol-card-head">
-            <div class="protocol-icon">🔍</div>
+            <div class="protocol-icon"><img src="/static/img/amnezia.svg" alt="AmneziaDNS"></div>
             <div class="protocol-name">AmneziaDNS</div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="dns-description" aria-describedby="dns-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="dns-description" role="tooltip">{{ _('dns_desc') }}</div></div>
         </div>
         <div class="flex gap-sm protocol-ctrl" id="dns-ctrl" style="display:none!important;"></div>
-        <div class="protocol-desc">
-            {{ _('dns_desc') }}
-        </div>
         <div class="protocol-status" id="dns-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
         </div>
@@ -2796,13 +2888,11 @@
     <!-- AdGuard Home Card -->
     <div class="card card-hover protocol-card protocol-adguard" id="proto-adguard">
         <div class="protocol-card-head">
-            <div class="protocol-icon">🛡️</div>
+            <div class="protocol-icon"><img src="/static/img/protocols/adguard.svg" alt="AdGuard Home"></div>
             <div class="protocol-name">AdGuard Home</div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="adguard-description" aria-describedby="adguard-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="adguard-description" role="tooltip">{{ _('adguard_desc') }}</div></div>
         </div>
         <div class="flex gap-sm protocol-ctrl" id="adguard-ctrl" style="display:none!important;"></div>
-        <div class="protocol-desc">
-            {{ _('adguard_desc') }}
-        </div>
         <div class="protocol-status" id="adguard-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
         </div>
@@ -2820,13 +2910,11 @@
     <!-- SOCKS5 Card -->
     <div class="card card-hover protocol-card protocol-socks5" id="proto-socks5">
         <div class="protocol-card-head">
-            <div class="protocol-icon">🧦</div>
+            <div class="protocol-icon"><img src="/static/img/protocols/3proxy.png" alt="3proxy"></div>
             <div class="protocol-name">3proxy</div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="socks5-description" aria-describedby="socks5-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="socks5-description" role="tooltip">{{ _('socks5_desc') }}</div></div>
         </div>
         <div class="flex gap-sm protocol-ctrl" id="socks5-ctrl" style="display:none!important;"></div>
-        <div class="protocol-desc">
-            {{ _('socks5_desc') }}
-        </div>
         <div class="protocol-status" id="socks5-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
         </div>
@@ -2845,13 +2933,11 @@
     <!-- Exit Node Card -->
     <div class="card card-hover protocol-card protocol-exit" id="proto-exit">
         <div class="protocol-card-head">
-            <div class="protocol-icon">🚪</div>
+            <div class="protocol-icon"><img src="/static/img/protocols/exit-node.svg" alt="Exit Node"></div>
             <div class="protocol-name">Exit Node</div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="exit-description" aria-describedby="exit-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="exit-description" role="tooltip">{{ _('exit_desc') }}</div></div>
         </div>
         <div class="flex gap-sm protocol-ctrl" id="exit-ctrl" style="display:none!important;"></div>
-        <div class="protocol-desc">
-            {{ _('exit_desc') }}
-        </div>
         <div class="protocol-status" id="exit-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
         </div>
@@ -2870,11 +2956,9 @@
     <!-- Smart Route Card -->
     <div class="card card-hover protocol-card protocol-smartroute" id="proto-smartroute">
         <div class="protocol-card-head">
-            <div class="protocol-icon">🧭</div>
+            <div class="protocol-icon"><img src="/static/img/protocols/smart-route.svg" alt="Smart Route"></div>
             <div class="protocol-name">{{ _('smartroute_title') }}</div>
-        </div>
-        <div class="protocol-desc">
-            {{ _('smartroute_desc') }}
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="smartroute-description" aria-describedby="smartroute-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="smartroute-description" role="tooltip">{{ _('smartroute_desc') }}</div></div>
         </div>
         <div class="protocol-status" id="smartroute-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
@@ -2901,11 +2985,9 @@
     <!-- RKN Block Card (host-level app, C24Be lists) -->
     <div class="card card-hover protocol-card protocol-rknblock" id="proto-rknblock">
         <div class="protocol-card-head">
-            <div class="protocol-icon">🌈</div>
+            <div class="protocol-icon"><img src="/static/img/protocols/rkn-block.svg" alt="RKN Block"></div>
             <div class="protocol-name">{{ _('rkn_block_title') }}</div>
-        </div>
-        <div class="protocol-desc">
-            {{ _('rknblock_desc') }}
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="rknblock-description" aria-describedby="rknblock-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="rknblock-description" role="tooltip">{{ _('rknblock_desc') }}</div></div>
         </div>
         <div class="protocol-status" id="rknblock-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_installed') }}</span>
@@ -2946,11 +3028,9 @@
     <!-- Cloudflare WARP Card (host-level app, per-instance egress) -->
     <div class="card card-hover protocol-card protocol-warp installed-app-hidden" id="proto-warp">
         <div class="protocol-card-head">
-            <div class="protocol-icon">☁️</div>
+            <div class="protocol-icon"><img src="/static/img/protocols/cloudflare.svg" alt="Cloudflare WARP"></div>
             <div class="protocol-name">Cloudflare WARP</div>
-        </div>
-        <div class="protocol-desc">
-            {{ _('srv_warp_card_desc') }}
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="warp-description" aria-describedby="warp-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="warp-description" role="tooltip">{{ _('srv_warp_card_desc') }}</div></div>
         </div>
         <div class="protocol-status" id="warp-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('srv_warp_status_not_installed') }}</span>
@@ -3103,13 +3183,11 @@
     <!-- NGINX Card -->
     <div class="card card-hover protocol-card protocol-nginx" id="proto-nginx">
         <div class="protocol-card-head">
-            <div class="protocol-icon">🌐</div>
+            <div class="protocol-icon"><img src="/static/img/protocols/nginx.svg" alt="NGINX"></div>
             <div class="protocol-name">NGINX</div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="nginx-description" aria-describedby="nginx-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="nginx-description" role="tooltip">{{ _('nginx_desc') }}</div></div>
         </div>
         <div class="flex gap-sm protocol-ctrl" id="nginx-ctrl" style="display:none!important;"></div>
-        <div class="protocol-desc">
-            {{ _('nginx_desc') }}
-        </div>
         <div class="protocol-status" id="nginx-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
         </div>
@@ -3127,13 +3205,11 @@
     <!-- HAProxy Card -->
     <div class="card card-hover protocol-card protocol-haproxy" id="proto-haproxy">
         <div class="protocol-card-head">
-            <div class="protocol-icon">⚖️</div>
+            <div class="protocol-icon"><img src="/static/img/protocols/haproxy.svg" alt="HAProxy"></div>
             <div class="protocol-name">HAProxy</div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="haproxy-description" aria-describedby="haproxy-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="haproxy-description" role="tooltip">{{ _('haproxy_desc') }}</div></div>
         </div>
         <div class="flex gap-sm protocol-ctrl" id="haproxy-ctrl" style="display:none!important;"></div>
-        <div class="protocol-desc">
-            {{ _('haproxy_desc') }}
-        </div>
         <div class="protocol-status" id="haproxy-status">
             <span class="badge badge-warn"><span class="badge-dot"></span> {{ _('not_checked') }}</span>
         </div>
@@ -3158,8 +3234,8 @@
         <div class="protocol-card-head">
             <div class="protocol-icon">{{ ui_icon('torrent-guard', 35) }}</div>
             <div class="protocol-name">{{ _('tp_name') }}</div>
+            <div class="protocol-info-wrap"><button type="button" class="protocol-info-trigger" aria-expanded="false" aria-label="{{ _('show_service_description') }}" aria-controls="torrent-plugin-description" aria-describedby="torrent-plugin-description">{{ ui_icon('info', 15) }}</button><div class="protocol-desc" id="torrent-plugin-description" role="tooltip">{{ _('tp_desc') }}</div></div>
         </div>
-        <div class="protocol-desc">{{ _('tp_desc') }}</div>
         <div class="protocol-status" id="torrentPluginCardStatus">
             <span class="badge {% if torrent_plugin.state in ('on',) %}badge-success{% elif torrent_plugin.state in ('count',) %}badge-info{% elif torrent_plugin.state in ('degraded',) %}badge-danger{% elif torrent_plugin.state in ('unknown', 'unsupported', 'off') %}badge-secondary{% else %}badge-warn{% endif %}" id="torrentPluginBadge"><span class="badge-dot"></span> {{ _('tp_state_' ~ (torrent_plugin.state or 'not_installed')) }}</span>
         </div>
@@ -3454,7 +3530,7 @@
 </div>
 
 <div class="modal-backdrop" id="marketplaceModal">
-    <div class="modal">
+    <div class="modal modal--marketplace">
         <div class="modal-header">
             <div>
                 <h2 class="modal-title">🛒 {{ _('marketplace') }}</h2>
@@ -3463,18 +3539,20 @@
             <button class="modal-close" onclick="closeModal('marketplaceModal')">×</button>
         </div>
         <button class="btn btn-secondary btn-sm diag-resume" hidden onclick="diagShowSetup()"></button>
-        <div id="marketplaceContent"></div>
-        {% if current_user and current_user.role == 'admin' %}
-        <div class="marketplace-category">
-            <div class="marketplace-grid">
-                <article class="marketplace-app-card">
-                    <h3 class="marketplace-app-title">Worker</h3>
-                    <p class="marketplace-app-desc">{{ _('worker_marketplace_desc') }}</p>
-                    <a class="btn btn-secondary btn-sm" href="/server/{{ server_id }}/worker">{{ _('worker_open') }}</a>
-                </article>
+        <div id="marketplaceContent">
+            <div id="marketplaceDynamicContent"></div>
+            {% if current_user and current_user.role == 'admin' %}
+            <div class="marketplace-category marketplace-worker-category" id="marketplace-worker-card">
+                <div class="marketplace-grid">
+                    <article class="marketplace-app-card marketplace-worker-card">
+                        <h3 class="marketplace-app-title">{{ ui_icon('container', 20) }} Worker</h3>
+                        <p class="marketplace-app-desc">{{ _('worker_marketplace_desc') }}</p>
+                        <a class="btn btn-secondary btn-sm" href="/server/{{ server_id }}/worker">{{ _('worker_open') }}</a>
+                    </article>
+                </div>
             </div>
+            {% endif %}
         </div>
-        {% endif %}
     </div>
 </div>
 
@@ -5069,34 +5147,58 @@
     // Other panel servers that can donate a WARP profile (they carry an
     // AmneziaWG instance). The current server is excluded by the backend.
     const WARP_IMPORT_SOURCES = {{ (warp_import_sources or []) | tojson }};
+    const MARKETPLACE_LOGOS = {
+        amnezia: '/static/img/amnezia.svg',
+        xray: '/static/img/xray.png',
+        wireguard: '/static/img/protocols/wireguard.svg',
+        telegram: '/static/img/protocols/telegram.svg',
+        adguard: '/static/img/protocols/adguard.svg',
+        cloudflare: '/static/img/protocols/cloudflare.svg',
+        nginx: '/static/img/protocols/nginx.svg',
+        haproxy: '/static/img/protocols/haproxy.svg',
+        speedtest: '/static/img/protocols/speedtest.svg',
+        docker: '/static/img/protocols/docker.svg',
+        chrome: '/static/img/protocols/googlechrome.svg',
+        proxy: '/static/img/protocols/proxy.svg',
+        exit: '/static/img/protocols/exit-node.svg',
+        route: '/static/img/protocols/smart-route.svg',
+        rkn: '/static/img/protocols/rkn-block.svg',
+        diagnostics: '/static/img/protocols/diagnostics.svg',
+        shield: '/static/img/protocols/torrent-guard.svg',
+    };
     const MARKETPLACE_APPS = [
-        { proto: 'awg3', category: 'protocols', icon: '🛡', title: 'AmneziaWG 3.1', descKey: 'awg3_desc', badge: 'NEW' },
-        { proto: 'awg2', category: 'protocols', icon: '✨', title: 'AmneziaWG 2.0', descKey: 'awg_desc' },
-        { proto: 'awg', category: 'protocols', icon: '🔮', title: 'AmneziaWG', descKey: 'awg_desc' },
-        { proto: 'awg_legacy', category: 'protocols', icon: '📡', title: 'AmneziaWG Legacy', descKey: 'awg_legacy_desc' },
-        { proto: 'xray', category: 'protocols', icon: '⚡', title: 'Xray (VLESS-Reality)', descKey: 'xray_desc' },
-        { proto: 'naive', category: 'protocols', icon: 'N', title: 'NaiveProxy', descKey: 'naive_desc' },
-        { proto: 'telemt', category: 'protocols', icon: '✈', title: 'Telemt (Telegram Proxy)', descKey: 'telemt_desc' },
-        { proto: 'wireguard', category: 'protocols', icon: '🔒', title: 'WireGuard', descKey: 'wireguard_desc' },
-        { proto: 'dns', category: 'services', icon: '🔍', title: 'AmneziaDNS', descKey: 'dns_desc' },
-        { proto: 'adguard', category: 'services', icon: '🛡️', title: 'AdGuard Home', descKey: 'adguard_desc' },
-        { proto: 'socks5', category: 'services', icon: '🧦', title: '3proxy', descKey: 'socks5_desc' },
-        { proto: 'exit', category: 'services', icon: '🚪', title: 'Exit Node', descKey: 'exit_desc', badge: 'NEW' },
-        { proto: 'smartroute', category: 'services', icon: '🧭', title: 'Smart Route (for Russia)', descKey: 'smartroute_desc', badge: 'NEW' },
-        { proto: 'warp', category: 'services', icon: '☁️', title: 'Cloudflare WARP', descKey: 'srv_warp_card_desc' },
-        { proto: 'rknblock', category: 'services', icon: '🌈', title: 'RKN Block (C24Be)', descKey: 'rknblock_desc' },
-        { kind: 'plugin', id: 'torrent_guard', category: 'services', icon: 'shield', titleKey: 'tp_name', descKey: 'tp_desc', badge: 'NEW' },
-        { proto: 'nginx', category: 'web_servers', icon: '🌐', title: 'NGINX', descKey: 'nginx_desc' },
-        { proto: 'haproxy', category: 'web_servers', icon: '⚖️', title: 'HAProxy', descKey: 'haproxy_desc' },
-        { proto: 'speedtest', category: 'diagnostics', icon: '🚀', title: 'Speedtest (Ookla)', descKey: 'diag_speedtest_desc', badge: 'NEW' },
-        { proto: 'loss', category: 'diagnostics', icon: '📉', title: 'Ping / MTR', descKey: 'diag_loss_desc' },
+        { proto: 'awg3', category: 'protocols', logo: 'amnezia', title: 'AmneziaWG 3.1', descKey: 'awg3_desc', badge: 'NEW' },
+        { proto: 'awg2', category: 'protocols', logo: 'amnezia', title: 'AmneziaWG 2.0', descKey: 'awg_desc' },
+        { proto: 'awg', category: 'protocols', logo: 'amnezia', title: 'AmneziaWG', descKey: 'awg_desc' },
+        { proto: 'awg_legacy', category: 'protocols', logo: 'amnezia', title: 'AmneziaWG Legacy', descKey: 'awg_legacy_desc' },
+        { proto: 'xray', category: 'protocols', logo: 'xray', title: 'Xray (VLESS-Reality)', descKey: 'xray_desc' },
+        { proto: 'naive', category: 'protocols', logo: 'chrome', title: 'NaiveProxy', descKey: 'naive_desc' },
+        { proto: 'telemt', category: 'protocols', logo: 'telegram', title: 'Telemt (Telegram Proxy)', descKey: 'telemt_desc' },
+        { proto: 'wireguard', category: 'protocols', logo: 'wireguard', title: 'WireGuard', descKey: 'wireguard_desc' },
+        { proto: 'dns', category: 'services', logo: 'amnezia', title: 'AmneziaDNS', descKey: 'dns_desc' },
+        { proto: 'adguard', category: 'services', logo: 'adguard', title: 'AdGuard Home', descKey: 'adguard_desc' },
+        { proto: 'socks5', category: 'services', logo: 'proxy', title: '3proxy', descKey: 'socks5_desc' },
+        { proto: 'exit', category: 'services', logo: 'exit', title: 'Exit Node', descKey: 'exit_desc', badge: 'NEW' },
+        { proto: 'smartroute', category: 'services', logo: 'route', title: 'Smart Route (for Russia)', descKey: 'smartroute_desc', badge: 'NEW' },
+        { proto: 'warp', category: 'services', logo: 'cloudflare', title: 'Cloudflare WARP', descKey: 'srv_warp_card_desc' },
+        { proto: 'rknblock', category: 'services', logo: 'rkn', title: 'RKN Block (C24Be)', descKey: 'rknblock_desc' },
+        { kind: 'plugin', id: 'torrent_guard', category: 'services', logo: 'shield', titleKey: 'tp_name', descKey: 'tp_desc', badge: 'NEW' },
+        { proto: 'nginx', category: 'web_servers', logo: 'nginx', title: 'NGINX', descKey: 'nginx_desc' },
+        { proto: 'haproxy', category: 'web_servers', logo: 'haproxy', title: 'HAProxy', descKey: 'haproxy_desc' },
+        { proto: 'speedtest', category: 'diagnostics', logo: 'speedtest', title: 'Speedtest (Ookla)', descKey: 'diag_speedtest_desc', badge: 'NEW' },
+        { proto: 'loss', category: 'diagnostics', logo: 'diagnostics', title: 'Ping / MTR', descKey: 'diag_loss_desc' },
     ];
     const MARKETPLACE_CATEGORIES = [
-        { id: 'protocols', icon: '🔐', titleKey: 'protocols' },
-        { id: 'services', icon: '🛠', titleKey: 'services' },
-        { id: 'diagnostics', icon: '🩺', titleKey: 'diag_title' },
-        { id: 'web_servers', icon: '🌐', titleKey: 'web_servers' },
+        { id: 'protocols', logo: 'amnezia', titleKey: 'protocols' },
+        { id: 'services', logo: 'docker', titleKey: 'services' },
+        { id: 'diagnostics', logo: 'speedtest', titleKey: 'diag_title' },
+        { id: 'web_servers', logo: 'nginx', titleKey: 'web_servers' },
     ];
+    function marketplaceLogo(name, alt) {
+        const src = MARKETPLACE_LOGOS[name];
+        if (!src) return `<span class="marketplace-logo-fallback" role="img" aria-label="${escapeHtml(alt || '')}"></span>`;
+        return `<img class="marketplace-logo" src="${src}" alt="${escapeHtml(alt || '')}" loading="lazy">`;
+    }
     let currentInstallProto = 'awg';
     let currentInstallAnother = false;
     let currentConfig = '';
@@ -5579,13 +5681,13 @@
     }
 
     function renderMarketplace() {
-        const el = document.getElementById('marketplaceContent');
+        const el = document.getElementById('marketplaceDynamicContent');
         if (!el) return;
         el.innerHTML = MARKETPLACE_CATEGORIES.map(cat => {
             const apps = MARKETPLACE_APPS.filter(app => app.category === cat.id);
             return `
                 <div class="marketplace-category">
-                    <div class="marketplace-category-title"><span>${cat.icon}</span> ${_(cat.titleKey)}</div>
+                    <div class="marketplace-category-title"><span class="marketplace-category-logo">${marketplaceLogo(cat.logo, _(cat.titleKey))}</span> ${_(cat.titleKey)}</div>
                     <div class="marketplace-grid">
                         ${apps.map(app => {
                             if (app.kind === 'plugin') {
@@ -5644,7 +5746,7 @@
                                 <div class="marketplace-app-card">
                                     <div class="marketplace-app-top">
                                         <div class="flex items-center gap-sm">
-                                            <div class="protocol-icon" style="width:38px;height:38px;font-size:1.2rem;">${app.icon}</div>
+                                            <div class="protocol-icon marketplace-card-icon">${marketplaceLogo(app.logo, app.title)}</div>
                                             <div>
                                                 <div class="marketplace-app-title">${app.title} ${app.badge ? `<span class="badge badge-info" style="font-size:0.65rem;">${app.badge}</span>` : ''}</div>
                                                 ${statusBadge}
@@ -5769,7 +5871,7 @@
             <div class="marketplace-app-card tp-card">
                 <div class="marketplace-app-top">
                     <div class="flex items-center gap-sm">
-                        <div class="protocol-icon tp-card__icon">${TP_ICON_SVG}</div>
+                        <div class="protocol-icon tp-card__icon">${marketplaceLogo(app.logo, _(app.titleKey))}</div>
                         <div>
                             <div class="marketplace-app-title">${_(app.titleKey)} <span class="badge badge-info tp-card__badge">${app.badge}</span></div>
                             <span class="badge ${tpStateClass(state)}"><span class="badge-dot"></span> ${tpStateLabel(state)}</span>
@@ -5949,7 +6051,9 @@
             const nameEl = card && card.querySelector('.protocol-name');
             if (nameEl) {
                 const pencil = nameEl.querySelector('.proto-rename');
+                const infoWrap = nameEl.parentElement.querySelector('.protocol-info-wrap');
                 nameEl.textContent = name;
+                if (infoWrap) nameEl.insertAdjacentElement('afterend', infoWrap);
                 if (pencil) nameEl.appendChild(pencil);
             }
         });
@@ -6084,6 +6188,87 @@
         if (popover) popover.hidden = true;
         if (btn) btn.setAttribute('aria-expanded', 'false');
     }
+
+    function enhanceProtocolDescriptions(root = document) {
+        const cards = root.matches && root.matches('.protocol-card')
+            ? [root] : Array.from((root.querySelectorAll ? root : document).querySelectorAll('.protocol-card'));
+        cards.forEach(card => {
+            const head = card.querySelector('.protocol-card-head');
+            const name = head && head.querySelector('.protocol-name');
+            const existingWrap = head && head.querySelector('.protocol-info-wrap');
+            const description = Array.from(card.querySelectorAll('.protocol-desc'))
+                .find(item => !item.closest('.protocol-info-wrap'));
+            if (head && name && !existingWrap && description) {
+                const wrap = document.createElement('div');
+                wrap.className = 'protocol-info-wrap';
+                const trigger = document.createElement('button');
+                trigger.type = 'button';
+                trigger.className = 'protocol-info-trigger';
+                trigger.setAttribute('aria-expanded', 'false');
+                trigger.setAttribute('aria-label', _('show_service_description'));
+                const descriptionId = `${card.id || 'protocol'}-description`;
+                description.id = descriptionId;
+                description.setAttribute('role', 'tooltip');
+                trigger.setAttribute('aria-controls', descriptionId);
+                trigger.setAttribute('aria-describedby', descriptionId);
+                trigger.innerHTML = (window.panelIcon && window.panelIcon('info', 15)) ||
+                    '<svg class="ui-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></svg>';
+                wrap.append(trigger, description);
+                name.insertAdjacentElement('afterend', wrap);
+            }
+        });
+        (root.querySelectorAll ? root : document).querySelectorAll('.protocol-info-wrap').forEach(wrap => {
+            if (wrap.dataset.descriptionReady === '1') return;
+            const trigger = wrap.querySelector('.protocol-info-trigger');
+            const description = wrap.querySelector('.protocol-desc');
+            if (!trigger || !description) return;
+            wrap.dataset.descriptionReady = '1';
+            const close = () => {
+                wrap.classList.remove('is-open');
+                trigger.setAttribute('aria-expanded', 'false');
+            };
+            const toggle = event => {
+                event.stopPropagation();
+                const opening = !wrap.classList.contains('is-open');
+                document.querySelectorAll('.protocol-info-wrap.is-open').forEach(other => {
+                    if (other !== wrap) other.classList.remove('is-open');
+                    const otherTrigger = other.querySelector('.protocol-info-trigger');
+                    if (otherTrigger) otherTrigger.setAttribute('aria-expanded', 'false');
+                });
+                wrap.classList.toggle('is-open', opening);
+                trigger.setAttribute('aria-expanded', opening ? 'true' : 'false');
+            };
+            trigger.addEventListener('click', toggle);
+            trigger.addEventListener('keydown', event => {
+                if (event.key === 'Escape') {
+                    close();
+                    trigger.focus();
+                }
+            });
+            wrap.addEventListener('mouseenter', () => wrap.classList.add('is-open'));
+            wrap.addEventListener('mouseleave', () => {
+                if (document.activeElement !== trigger) close();
+            });
+        });
+    }
+
+    document.addEventListener('click', event => {
+        if (event.target.closest && event.target.closest('.protocol-info-wrap')) return;
+        document.querySelectorAll('.protocol-info-wrap.is-open').forEach(wrap => {
+            wrap.classList.remove('is-open');
+            const trigger = wrap.querySelector('.protocol-info-trigger');
+            if (trigger) trigger.setAttribute('aria-expanded', 'false');
+        });
+    });
+    document.addEventListener('keydown', event => {
+        if (event.key !== 'Escape') return;
+        document.querySelectorAll('.protocol-info-wrap.is-open').forEach(wrap => {
+            wrap.classList.remove('is-open');
+            const trigger = wrap.querySelector('.protocol-info-trigger');
+            if (trigger) trigger.setAttribute('aria-expanded', 'false');
+        });
+    });
+    enhanceProtocolDescriptions();
 
     document.addEventListener('click', (event) => {
         const target = event.target;
@@ -7075,6 +7260,10 @@
 
     function replaceIdsRecursive(node, oldKey, newKey) {
         if (node.id) node.id = node.id.replace(oldKey, newKey);
+        ['aria-controls', 'aria-describedby'].forEach(attr => {
+            const value = node.getAttribute && node.getAttribute(attr);
+            if (value) node.setAttribute(attr, value.replace(oldKey, newKey));
+        });
         if (node.getAttribute && node.getAttribute('onclick')) {
             node.setAttribute('onclick', node.getAttribute('onclick').replace(new RegExp(oldKey.replace(/-/g, '[-_]'), 'g'), newKey));
         }
@@ -7092,8 +7281,15 @@
         const clone = baseCard.cloneNode(true);
         replaceIdsRecursive(clone, baseKey, key);
         clone.id = `proto-${key}`;
+        clone.querySelectorAll('.protocol-info-wrap').forEach(wrap => {
+            delete wrap.dataset.descriptionReady;
+        });
         const nameEl = clone.querySelector('.protocol-name');
-        if (nameEl) nameEl.textContent = getProtoTitle(proto);
+        if (nameEl) {
+            const infoWrap = nameEl.parentElement.querySelector('.protocol-info-wrap');
+            nameEl.textContent = getProtoTitle(proto);
+            if (infoWrap) nameEl.insertAdjacentElement('afterend', infoWrap);
+        }
         const installBtn = clone.querySelector(`[id$="-install-btn"]`);
         if (installBtn) installBtn.remove();
         let insertAfter = baseCard;
@@ -7103,6 +7299,7 @@
         });
         sameBaseCards.forEach(card => { insertAfter = card; });
         insertAfter.insertAdjacentElement('afterend', clone);
+        enhanceProtocolDescriptions(clone);
     }
 
     function updateProtocolCard(proto, info) {
@@ -7115,7 +7312,9 @@
         const cardNameEl = document.querySelector(`#proto-${protoKey} .protocol-name`);
         if (cardNameEl && !CUSTOM_PROTO_NAMES[proto]) {
             const pencil = cardNameEl.querySelector('.proto-rename');
+            const infoWrap = cardNameEl.parentElement.querySelector('.protocol-info-wrap');
             cardNameEl.textContent = getProtoTitle(proto);
+            if (infoWrap) cardNameEl.insertAdjacentElement('afterend', infoWrap);
             if (pencil) cardNameEl.appendChild(pencil);
         }
         const statusEl = document.getElementById(`${protoKey}-status`);
@@ -14894,7 +15093,9 @@ function openCheburcheckModal() {
             const nameEl = card && card.querySelector('.protocol-name');
             if (nameEl) {
                 const pencil = nameEl.querySelector('.proto-rename');
+                const infoWrap = nameEl.parentElement.querySelector('.protocol-info-wrap');
                 nameEl.textContent = name;
+                if (infoWrap) nameEl.insertAdjacentElement('afterend', infoWrap);
                 if (pencil) nameEl.appendChild(pencil);
             }
         });

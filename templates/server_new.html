@@ -7,7 +7,6 @@
 <section class="server-enroll" aria-labelledby="enrollPageTitle">
     <div class="page-header">
         <div>
-            <a class="back-link" href="/">{{ _('back_to_servers') }}</a>
             <h1 class="section-title page-header__title" id="enrollPageTitle">
                 <span class="icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none"
                         stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
@@ -105,7 +104,7 @@
             <div class="form-hint enroll-hint" id="enrollTestHint" hidden>{{ _('enroll_form_changed') }}</div>
 
             <div class="enroll-actions">
-                <a class="btn btn-secondary" href="/">{{ _('enroll_back') }}</a>
+                <a class="btn btn-secondary" href="/servers">{{ _('enroll_back') }}</a>
                 <div class="enroll-actions__end">
                     <button class="btn btn-secondary" type="button" id="enrollTestBtn" onclick="testConnection()">
                         <span class="spinner" id="enrollTestSpinner" hidden aria-hidden="true"></span>

@@ -31,6 +31,7 @@ HOST_STATS_COMMANDS = {
         "DEV=$(ip route | awk '/default/ {print $5}' | head -1); "
         "cat /proc/net/dev | awk -v dev=\"$DEV:\" '$1==dev{printf \"%.0f %.0f\", $2, $10}'"
     ),
+    'loadavg': "awk '{printf \"%.2f %.2f %.2f\", $1, $2, $3}' /proc/loadavg",
     'uptime': 'uptime -p 2>/dev/null || uptime',
     'ipv6': (
         "ip -6 addr show scope global 2>/dev/null | "
@@ -116,6 +117,14 @@ def collect_host_stats(ssh):
     except (ValueError, IndexError):
         stats['net_rx'] = stats['net_tx'] = 0
         errors.setdefault('network', 'invalid_value')
+    try:
+        stats['loadavg'] = [round(float(value), 2)
+                            for value in sections['loadavg'].split()[:3]]
+        if len(stats['loadavg']) != 3:
+            raise ValueError('invalid load average')
+    except (ValueError, IndexError):
+        stats['loadavg'] = []
+        errors.setdefault('loadavg', 'invalid_value')
     stats['uptime'] = sections['uptime']
     stats['ipv6'] = [line.strip() for line in sections['ipv6'].splitlines() if line.strip()]
     if errors:

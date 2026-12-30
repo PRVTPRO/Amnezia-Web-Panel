@@ -268,16 +268,21 @@ class StaticWriteControlsMatrixTests(SupportUiRenderFixture):
                             read_handler)
 
     def test_index_page_hides_server_mutations_for_support(self):
-        support = _TagSnapshot(self.page('support', '/'))
-        admin = _TagSnapshot(self.page('admin', '/'))
+        support = _TagSnapshot(self.page('support', '/servers'))
+        admin = _TagSnapshot(self.page('admin', '/servers'))
         edit = support.buttons_with_onclick('openEditServer')
         self.assertTrue(edit)
         self.assertTrue(all(_is_gated(attrs) for attrs in edit))
-        move = support.buttons_with_onclick('moveServer')
-        self.assertEqual(len(move), 2)
+        move = [attrs for tag, attrs in support.tags
+                if tag == 'button' and 'server-drag-handle' in (attrs.get('class') or '')]
+        self.assertEqual(len(move), 1)
         self.assertTrue(all(_is_gated(attrs) for attrs in move))
         self.assertTrue(admin.buttons_with_onclick('openEditServer'))
         self.assertFalse(_is_gated(admin.buttons_with_onclick('openEditServer')[0]))
+        admin_move = [attrs for tag, attrs in admin.tags
+                      if tag == 'button' and 'server-drag-handle' in (attrs.get('class') or '')]
+        self.assertEqual(len(admin_move), 1)
+        self.assertFalse(_is_gated(admin_move[0]))
         # Модалка редактирования остаётся в DOM, но её submit закрыт.
         # Модалка добавления сервера не рендерится support (admin-only разметка).
         found = support.by_id('editServerBtn')

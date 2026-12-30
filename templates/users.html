@@ -6,6 +6,90 @@
 
 {% block content %}
 <style>
+    .users-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-md);
+        margin: var(--space-md) 0;
+        flex-wrap: wrap;
+    }
+    .users-table-wrap {
+        overflow-x: auto;
+        background: var(--bg-card);
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius-lg);
+        box-shadow: var(--shadow-card);
+    }
+    .users-table {
+        width: 100%;
+        min-width: 1080px;
+        border-collapse: collapse;
+        font-size: 0.84rem;
+    }
+    .users-table th,
+    .users-table td {
+        padding: 12px 14px;
+        border-bottom: 1px solid var(--border-color);
+        text-align: start;
+        vertical-align: middle;
+        white-space: nowrap;
+    }
+    .users-table th {
+        color: var(--text-muted);
+        font-size: 0.72rem;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        background: var(--bg-tertiary);
+    }
+    .users-table tbody tr:hover { background: var(--bg-card-hover); }
+    .users-table tbody tr.is-disabled { opacity: 0.62; }
+    .users-table .user-primary { font-weight: 650; color: var(--text-primary); }
+    .users-table .user-secondary { color: var(--text-muted); font-size: 0.76rem; margin-top: 2px; }
+    .users-table .numeric { font-variant-numeric: tabular-nums; }
+    .users-table .row-actions { display: flex; gap: 6px; justify-content: flex-end; }
+    .users-table .row-actions .btn { min-height: 34px; min-width: 34px; padding: 0 8px; }
+    .users-selection-summary { color: var(--text-muted); font-size: 0.84rem; }
+    .users-column-picker {
+        position: absolute;
+        z-index: 20;
+        inset-inline-end: 0;
+        top: calc(100% + 8px);
+        width: 250px;
+        padding: var(--space-md);
+        background: var(--bg-card);
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius-md);
+        box-shadow: var(--shadow-lg);
+    }
+    .users-column-picker[hidden] { display: none; }
+    .users-column-picker__list { display: grid; gap: 8px; margin-top: var(--space-sm); }
+    .users-column-picker__list label { display: flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; }
+    .users-column-picker__list input { width: 16px; height: 16px; }
+    .users-column-picker__anchor { position: relative; }
+    .bulk-drawer-backdrop {
+        position: fixed; inset: 0; z-index: 90; background: rgba(0, 0, 0, 0.42);
+    }
+    .bulk-drawer-backdrop[hidden] { display: none; }
+    .bulk-actions-drawer {
+        position: fixed; z-index: 91; inset-block: 0; inset-inline-end: 0;
+        width: min(440px, 100vw); padding: var(--space-lg); overflow-y: auto;
+        background: var(--bg-card); border-inline-start: 1px solid var(--border-color);
+        box-shadow: -12px 0 32px rgba(0, 0, 0, 0.24);
+        transform: translateX(100%); transition: transform 180ms ease;
+    }
+    .bulk-actions-drawer.is-open { transform: translateX(0); }
+    .bulk-actions-drawer[hidden] { display: block; pointer-events: none; visibility: hidden; }
+    .bulk-drawer-header { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-md); margin-bottom: var(--space-lg); }
+    .bulk-drawer-title { margin: 0; font-size: 1.15rem; }
+    .bulk-drawer-count { color: var(--text-muted); margin: 4px 0 0; }
+    .bulk-section { padding: var(--space-md) 0; border-top: 1px solid var(--border-color); }
+    .bulk-section h3 { margin: 0 0 var(--space-sm); font-size: 0.84rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
+    .bulk-drawer-footer { display: flex; gap: var(--space-sm); justify-content: flex-end; padding-top: var(--space-lg); }
+    @media (prefers-reduced-motion: reduce) { .bulk-actions-drawer { transition: none; } }
+    @media (max-width: 700px) { .users-toolbar { align-items: stretch; } .users-toolbar > * { width: 100%; } }
+    @media (max-width: 700px) { .users-table { min-width: 920px; } .bulk-actions-drawer { width: 100vw; } }
     .conn-skeleton-block {
         background: linear-gradient(90deg, var(--border) 25%, rgba(255, 255, 255, 0.10) 37%, var(--border) 63%);
         background-size: 400% 100%;
@@ -93,7 +177,7 @@
     }
 </style>
 <section>
-    <div class="page-header page-header--with-search">
+    <div class="card page-header page-header--card page-header--with-search users-page-header">
         <h1 class="section-title page-header__title">
             <span class="icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2"/><circle cx="10" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
             {{ _('users_title') }}
@@ -106,8 +190,12 @@
             <span class="search-field-icon">🔍</span>
         </div>
 
-        {% if current_user.role == 'admin' %}
         <div class="page-header__actions">
+            <button class="btn btn-secondary" id="usersColumnsBtn" type="button"
+                    aria-expanded="false" aria-controls="columnPicker" onclick="toggleColumnPicker()">
+                {{ _('users_columns') }}
+            </button>
+            {% if current_user.role == 'admin' %}
             <button class="btn btn-secondary" onclick="openBulkMailModal()" id="bulkMailBtn">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="margin-right: 6px;"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m2 7 10 6 10-6"/></svg>
                 {{ _('mail_send_all_btn') }}
@@ -115,13 +203,47 @@
             <button class="btn btn-primary" onclick="openModal('addUserModal')">
                 <span>＋</span> {{ _('add_user') }}
             </button>
+            {% endif %}
         </div>
-        {% endif %}
     </div>
 
     <div id="usersContainer" class="hidden">
-        <div class="clients-list cards-grid-2" id="usersGrid">
-            <!-- Users will be loaded here via JS -->
+        <div class="users-toolbar">
+            <label class="users-selection-summary">
+                <input type="checkbox" id="usersSelectAll" aria-label="{{ _('users_select_all') }}">
+                <span id="usersSelectedCount">{{ _('users_selected_count').replace('{}', '0') }}</span>
+            </label>
+            {% if current_user.role == 'admin' %}
+            <button class="btn btn-primary" id="usersBulkActionsBtn" type="button" disabled
+                    aria-controls="bulkActionsDrawer" onclick="openBulkActionsDrawer()">
+                {{ _('users_bulk_actions') }}
+            </button>
+            {% endif %}
+        </div>
+        <div class="users-column-picker__anchor">
+            <div class="users-column-picker" id="columnPicker" hidden role="group" aria-label="{{ _('users_columns') }}">
+                <strong>{{ _('users_columns') }}</strong>
+                <div class="users-column-picker__list">
+                    <label><input type="checkbox" data-column-toggle="username" checked> {{ _('username_label') }}</label>
+                    <label><input type="checkbox" data-column-toggle="id" checked> ID</label>
+                    <label><input type="checkbox" data-column-toggle="status" checked> {{ _('status') }}</label>
+                    <label><input type="checkbox" data-column-toggle="expiration_date" checked> {{ _('expiration_date_label') }}</label>
+                    <label><input type="checkbox" data-column-toggle="traffic_reset" checked> {{ _('traffic_reset_strategy_label') }}</label>
+                    <label><input type="checkbox" data-column-toggle="traffic_current" checked> {{ _('users_traffic_current') }}</label>
+                    <label><input type="checkbox" data-column-toggle="traffic_total" checked> {{ _('users_traffic_total') }}</label>
+                    <label><input type="checkbox" data-column-toggle="created_at" checked> {{ _('users_created_at') }}</label>
+                    <label><input type="checkbox" data-column-toggle="connections_count" checked> {{ _('connections') }}</label>
+                    <label><input type="checkbox" data-column-toggle="first_connection" checked> {{ _('users_connection_first') }}</label>
+                    <label><input type="checkbox" data-column-toggle="last_connection" checked> {{ _('users_connection_last') }}</label>
+                    <label><input type="checkbox" data-column-toggle="actions" checked> {{ _('actions') }}</label>
+                </div>
+            </div>
+        </div>
+        <div class="users-table-wrap">
+            <table class="users-table" id="usersTable">
+                <thead id="usersTableHead"></thead>
+                <tbody id="usersGrid"></tbody>
+            </table>
         </div>
 
         <div id="pagination"
@@ -144,6 +266,71 @@
         <div class="empty-desc">{{ _('search_empty_desc') }}</div>
     </div>
 </section>
+
+{% if current_user.role == 'admin' %}
+<div class="bulk-drawer-backdrop" id="bulkActionsBackdrop" hidden onclick="closeBulkActionsDrawer()"></div>
+<aside class="bulk-actions-drawer" id="bulkActionsDrawer" hidden role="dialog" aria-modal="true"
+       aria-labelledby="bulkActionsTitle">
+    <div class="bulk-drawer-header">
+        <div>
+            <h2 class="bulk-drawer-title" id="bulkActionsTitle">{{ _('users_bulk_actions') }}</h2>
+            <p class="bulk-drawer-count" id="bulkDrawerCount">{{ _('users_selected_count').replace('{}', '0') }}</p>
+        </div>
+        <button class="modal-close" type="button" aria-label="{{ _('close') }}" onclick="closeBulkActionsDrawer()">×</button>
+    </div>
+    <form id="bulkUsersForm" onsubmit="return submitBulkUsers(event)">
+        <section class="bulk-section">
+            <h3>{{ _('users_bulk_update') }}</h3>
+            <div class="form-group">
+                <label class="form-label" for="bulkEmail">{{ _('email_label') }}</label>
+                <input class="form-input" id="bulkEmail" type="email" placeholder="{{ _('users_no_change') }}">
+            </div>
+            <div class="form-group">
+                <label class="form-label" for="bulkTrafficLimit">{{ _('traffic_limit_label') }}</label>
+                <input class="form-input" id="bulkTrafficLimit" type="number" min="0" step="0.01" placeholder="{{ _('users_no_change') }}">
+            </div>
+            <div class="form-group">
+                <label class="form-label" for="bulkTrafficReset">{{ _('traffic_reset_strategy_label') }}</label>
+                <select class="form-select" id="bulkTrafficReset">
+                    <option value="">{{ _('users_no_change') }}</option>
+                    <option value="never">{{ _('traffic_reset_never') }}</option>
+                    <option value="daily">{{ _('traffic_reset_daily') }}</option>
+                    <option value="weekly">{{ _('traffic_reset_weekly') }}</option>
+                    <option value="monthly">{{ _('traffic_reset_monthly') }}</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label class="form-label" for="bulkExpiration">{{ _('expiration_date_label') }}</label>
+                <input class="form-input" id="bulkExpiration" type="datetime-local">
+            </div>
+            <div class="form-group">
+                <label class="form-label" for="bulkDescription">{{ _('description_label') }}</label>
+                <textarea class="form-input" id="bulkDescription" rows="3" placeholder="{{ _('users_no_change') }}"></textarea>
+            </div>
+        </section>
+        <section class="bulk-section">
+            <h3>{{ _('users_bulk_action') }}</h3>
+            <div class="form-group">
+                <label class="form-label" for="bulkStatus">{{ _('status') }}</label>
+                <select class="form-select" id="bulkStatus">
+                    <option value="">{{ _('users_no_change') }}</option>
+                    <option value="active">{{ _('users_status_active') }}</option>
+                    <option value="disabled">{{ _('users_status_disabled') }}</option>
+                </select>
+            </div>
+            <button class="btn btn-secondary" type="button" onclick="submitBulkOperation('reset_traffic')">{{ _('users_bulk_reset_traffic') }}</button>
+        </section>
+        <section class="bulk-section">
+            <h3>{{ _('users_bulk_danger') }}</h3>
+            <button class="btn btn-danger" type="button" onclick="submitBulkOperation('delete')">{{ _('users_bulk_delete') }}</button>
+        </section>
+        <div class="bulk-drawer-footer">
+            <button class="btn btn-secondary" type="button" onclick="closeBulkActionsDrawer()">{{ _('cancel') }}</button>
+            <button class="btn btn-primary" type="submit">{{ _('users_bulk_apply') }}</button>
+        </div>
+    </form>
+</aside>
+{% endif %}
 
 <!-- ===== Add User Modal ===== -->
 <div class="modal-backdrop" id="addUserModal">
@@ -567,6 +754,113 @@
     let pageSize = 10;
     let searchQuery = '';
     let searchTimeout = null;
+    const USERS_COLUMNS_STORAGE_KEY = 'users-visible-columns';
+    const usersSelectedIds = new Set();
+    const usersColumnDefinitions = [
+        { key: 'username', label: _('username_label') },
+        { key: 'id', label: 'ID' },
+        { key: 'status', label: _('status') },
+        { key: 'expiration_date', label: _('expiration_date_label') },
+        { key: 'traffic_reset', label: _('traffic_reset_strategy_label') },
+        { key: 'traffic_current', label: _('users_traffic_current') },
+        { key: 'traffic_total', label: _('users_traffic_total') },
+        { key: 'created_at', label: _('users_created_at') },
+        { key: 'connections_count', label: _('connections') },
+        { key: 'first_connection', label: _('users_connection_first') },
+        { key: 'last_connection', label: _('users_connection_last') },
+        { key: 'actions', label: _('actions') },
+    ];
+    let usersVisibleColumns = loadVisibleUserColumns();
+
+    function loadVisibleUserColumns() {
+        const fallback = usersColumnDefinitions.map(column => column.key);
+        try {
+            const stored = JSON.parse(localStorage.getItem(USERS_COLUMNS_STORAGE_KEY) || 'null');
+            const allowed = new Set(fallback);
+            const value = Array.isArray(stored) ? stored.filter(column => allowed.has(column)) : fallback;
+            return value.length ? value : fallback;
+        } catch (error) { return fallback; }
+    }
+
+    function saveVisibleUserColumns() {
+        try { localStorage.setItem(USERS_COLUMNS_STORAGE_KEY, JSON.stringify(usersVisibleColumns)); } catch (error) { /* storage unavailable */ }
+    }
+
+    function toggleColumnPicker() {
+        const picker = document.getElementById('columnPicker');
+        const button = document.getElementById('usersColumnsBtn');
+        if (!picker || !button) return;
+        picker.hidden = !picker.hidden;
+        button.setAttribute('aria-expanded', String(!picker.hidden));
+    }
+
+    function renderColumnPickerState() {
+        document.querySelectorAll('[data-column-toggle]').forEach(input => {
+            input.checked = usersVisibleColumns.includes(input.dataset.columnToggle);
+        });
+    }
+
+    function renderUsersTableHead() {
+        const head = document.getElementById('usersTableHead');
+        if (!head) return;
+        head.innerHTML = `<tr><th scope="col" data-table-column="select"><span class="sr-only">${_('users_select_all')}</span></th>${usersColumnDefinitions
+            .filter(column => usersVisibleColumns.includes(column.key))
+            .map(column => `<th scope="col" data-table-column="${column.key}">${escapeHtml(column.label)}</th>`).join('')}</tr>`;
+    }
+
+    function selectedUserIds() { return [...usersSelectedIds]; }
+
+    function updateUsersSelectionUi() {
+        const count = usersSelectedIds.size;
+        const label = _('users_selected_count').replace('{}', count);
+        const countEl = document.getElementById('usersSelectedCount');
+        const drawerCount = document.getElementById('bulkDrawerCount');
+        const bulkButton = document.getElementById('usersBulkActionsBtn');
+        if (countEl) countEl.textContent = label;
+        if (drawerCount) drawerCount.textContent = label;
+        if (bulkButton) bulkButton.disabled = count === 0;
+        const visibleBoxes = [...document.querySelectorAll('#usersGrid input[data-user-select]')];
+        const selectedVisible = visibleBoxes.filter(box => box.checked).length;
+        const selectAll = document.getElementById('usersSelectAll');
+        if (selectAll) {
+            selectAll.checked = visibleBoxes.length > 0 && selectedVisible === visibleBoxes.length;
+            selectAll.indeterminate = selectedVisible > 0 && selectedVisible < visibleBoxes.length;
+        }
+    }
+
+    function formatUserDate(value) {
+        if (!value) return '—';
+        const date = new Date(value);
+        return Number.isNaN(date.getTime()) ? escapeHtml(String(value).slice(0, 10)) : escapeHtml(date.toLocaleString());
+    }
+
+    function formatUserGb(bytes) {
+        return `${(Number(bytes || 0) / Math.pow(1024, 3)).toFixed(2)} ${_('gb')}`;
+    }
+
+    function renderUserTableCell(column, u, editData, username) {
+        const cells = {
+            username: `<div class="user-primary">${escapeHtml(username)}</div><div class="user-secondary">${escapeHtml(u.role || '')}</div>`,
+            id: `<span class="numeric">${escapeHtml(u.id)}</span>`,
+            status: `<span class="badge badge-${u.enabled ? 'success' : 'danger'}">${u.enabled ? _('users_status_active') : _('users_status_disabled')}</span>`,
+            expiration_date: formatUserDate(u.expiration_date),
+            traffic_reset: `<div>${escapeHtml(_(`traffic_reset_${u.traffic_reset_strategy || 'never'}`))}</div><div class="user-secondary">${formatUserDate(u.last_reset_at)}</div>`,
+            traffic_current: `<span class="numeric">${formatUserGb(u.traffic_used)}</span>`,
+            traffic_total: `<span class="numeric">${formatUserGb(u.traffic_total)}</span>`,
+            created_at: formatUserDate(u.created_at),
+            connections_count: `<button type="button" class="btn btn-secondary btn-sm" data-action="view-connections" data-user-id="${escapeHtml(u.id)}" data-username="${escapeHtml(username)}">${escapeHtml(u.connections_count || 0)}</button>`,
+            first_connection: formatUserDate(u.first_connection),
+            last_connection: formatUserDate(u.last_connection),
+            actions: `{% if current_user.role == 'admin' %}<div class="row-actions"><button class="btn btn-secondary btn-sm btn-icon" data-action="add-connection" data-user-id="${escapeHtml(u.id)}" data-username="${escapeHtml(username)}" title="${_('add_connection')}">+</button><button class="btn btn-secondary btn-sm btn-icon" data-action="edit-user" data-edit-user="${escapeHtml(JSON.stringify(editData))}" title="${_('edit')}">${ICON_PENCIL}</button><button class="btn btn-danger btn-sm btn-icon" data-action="delete-user" data-user-id="${escapeHtml(u.id)}" title="${_('delete')}">${ICON_TRASH}</button></div>{% endif %}`,
+        };
+        return `<td data-table-column="${column}">${cells[column] || '—'}</td>`;
+    }
+
+    function applyVisibleTableColumns() {
+        document.querySelectorAll('[data-table-column]').forEach(cell => {
+            cell.hidden = cell.dataset.tableColumn !== 'select' && !usersVisibleColumns.includes(cell.dataset.tableColumn);
+        });
+    }
 
     // В JavaScript отдаём только белый список `servers_public`: полные записи
     // серверов содержат SSH-секреты и не должны сериализоваться в эту страницу.
@@ -833,9 +1127,9 @@
                 return;
             }
 
+            renderUsersTableHead();
             grid.innerHTML = data.users.map(u => {
                 const username = u.username || '';
-                const initial = (String(username).trim().charAt(0) || '?').toUpperCase();
                 const editData = {
                     id: u.id,
                     username,
@@ -847,97 +1141,16 @@
                     strategy: u.traffic_reset_strategy || 'never',
                     expiration: u.expiration_date || ''
                 };
-                return `
-                <div class="client-item entity-card user-card" id="user-${escapeHtml(u.id)}" style="${u.enabled ? '' : 'opacity:0.5;'}">
-                    <div class="client-info">
-                        <div class="client-avatar">${escapeHtml(initial)}</div>
-                        <div class="entity-card-body user-card-body">
-                            <div class="client-name">
-                                ${escapeHtml(username)}
-                                <span class="badge badge-${u.role === 'admin' ? 'success' : (u.role === 'support' ? 'info' : (u.role === 'none' ? 'secondary' : 'warn'))}"
-                                      style="font-size:0.65rem; margin-left: var(--space-xs);">
-                                    ${u.role === 'none' ? _('role_none_badge') : escapeHtml((u.role || '').toUpperCase())}
-                                </span>
-                                <span class="badge badge-secondary" style="font-size:0.65rem; opacity: 0.7;">
-                                    ${escapeHtml(u.source || '')}
-                                </span>
-                                ${u.enabled ? '' : `<span class="badge badge-danger" style="font-size:0.65rem;">${_('disabled')}</span>`}
-                            </div>
-                            <div class="client-meta">
-                                <span style="cursor:pointer; color:var(--primary); text-decoration: underline;" data-action="view-connections" data-user-id="${escapeHtml(u.id)}" data-username="${escapeHtml(username)}">🔗 ${escapeHtml(u.connections_count)} ${_('connections')}</span>
-                                ${u.max_connections > 0 ? `<span>🔗 ${escapeHtml(u.connections_count)} / ${escapeHtml(u.max_connections)}</span>` : ''}
-                                ${u.created_at ? `<span>📅 ${escapeHtml(String(u.created_at).substring(0, 10))}</span>` : ''}
-                                ${u.telegramId ? `<span>💬 ${escapeHtml(u.telegramId)}</span>` : ''}
-                                ${u.email ? `<span>📧 ${escapeHtml(u.email)}</span>` : ''}
-                                ${u.expiration_date ? `<span style="color: ${new Date(u.expiration_date) < new Date() ? 'var(--danger)' : 'var(--text-muted)'}">⌛ ${_('expiration_date_label')}: ${escapeHtml(new Date(u.expiration_date).toLocaleString())}</span>` : ''}
-                                ${u.sub_url ? `<span style="cursor:pointer; color:var(--primary); text-decoration: underline;" title="${escapeHtml(u.sub_url)}" data-suburl="${escapeHtml(u.sub_url)}" onclick="copySubscriptionUrl(this)">📋 ${_('subscription_copy')}</span>` : ''}
-                            </div>
-                            ${u.description ? `<div class="client-meta" style="font-size: 0.75rem; opacity: 0.8; margin-top: 2px;">📝 ${escapeHtml(u.description)}</div>` : ''}
-                            ${(() => {
-                    let limitHtml = '';
-                    if (u.traffic_limit && u.traffic_limit > 0) {
-                        let pct = (u.traffic_used / u.traffic_limit) * 100;
-                        if (pct > 100) pct = 100;
-                        let colorClass = pct > 90 ? '#ef4444' : (pct > 70 ? '#f59e0b' : '#3b82f6');
-                        limitHtml = `
-                                         <div style="margin-top: 8px; font-size: 0.75rem;">
-                                            <div style="display:flex; justify-content:space-between; color:var(--text-muted); margin-bottom: 2px;">
-                                                <span>${_('traffic')}: ${(u.traffic_used / Math.pow(1024, 3)).toFixed(2)} ${_('gb')}</span>
-                                                <span>${_('out_of')} ${(u.traffic_limit / Math.pow(1024, 3)).toFixed(2)} ${_('gb')}</span>
-                                            </div>
-                                            <div style="width: 100%; height: 4px; background: var(--bg-tertiary); border-radius: 2px; overflow: hidden;">
-                                                <div style="background-color: ${colorClass}; height: 100%; width: ${pct}%; transition: width 0.3s ease;"></div>
-                                            </div>
-                                        </div>
-                                    `;
-                    } else if (u.traffic_used > 0) {
-                        limitHtml = `
-                                        <div style="margin-top: 8px; font-size: 0.75rem; color:var(--text-muted);">
-                                            <span>${_('traffic')}: ${(u.traffic_used / Math.pow(1024, 3)).toFixed(2)} ${_('gb')}</span>
-                                        </div>
-                                    `;
-                    }
-                    return limitHtml;
-                })()}
-                            ${(() => {
-                    if (u.traffic_total > 0) {
-                        return `<div class="client-meta" style="font-size: 0.7rem; opacity: 0.6; margin-top: 2px;">📈 ${_('traffic_used_total')}: ${(u.traffic_total / Math.pow(1024, 3)).toFixed(2)} ${_('gb')}</div>`;
-                    }
-                    return '';
-                })()}
-                             ${u.traffic_reset_strategy !== 'never' ? `<div class="client-meta" style="font-size: 0.7rem; opacity: 0.6;">🔄 ${_('traffic_reset_strategy_label')}: ${escapeHtml(_('traffic_reset_' + u.traffic_reset_strategy))}</div>` : ''}
-                        </div>
-                    </div>
-                    <div class="client-actions entity-card-actions">
-                        {% if current_user.role == 'admin' %}
-                        <button class="btn btn-secondary btn-sm btn-icon"
-                                data-action="add-connection" data-user-id="${escapeHtml(u.id)}" data-username="${escapeHtml(username)}"
-                                title="${_('add_connection')}">🔗</button>
-                        <button class="btn btn-secondary btn-sm btn-icon"
-                                data-action="edit-user" data-edit-user="${escapeHtml(JSON.stringify(editData))}"
-                                title="${_('edit')}">${ICON_PENCIL}</button>
-                        <button class="btn btn-secondary btn-sm btn-icon" onclick="openShareModal(this.dataset)"
-                                data-id="${escapeHtml(u.id)}" data-username="${escapeHtml(username)}" data-token="${escapeHtml(u.share_token || '')}"
-                                data-enabled="${u.share_enabled ? 'true' : 'false'}"
-                                data-haspassword="${u.has_share_password ? 'true' : 'false'}"
-                                title="${_('share_access')}">📤</button>
-                        <button class="btn btn-secondary btn-sm btn-icon" onclick="openMailModal(this.dataset)"
-                                data-id="${escapeHtml(u.id)}" data-username="${escapeHtml(username)}" data-email="${escapeHtml(u.email || '')}"
-                                ${u.email ? '' : 'disabled'}
-                                title="${u.email ? _('mail_send_btn') : _('mail_no_email_hint')}">${ICON_MAIL}</button>
-                        ${u.id !== "{{ current_user.id }}" ? `
-                            <button class="btn btn-secondary btn-sm btn-icon peer-toggle${u.enabled ? '' : ' peer-toggle-off'}" onclick="toggleUser(this.dataset, this)"
-                                    data-id="${escapeHtml(u.id)}" data-enable="${u.enabled ? 'false' : 'true'}"
-                                    title="${u.enabled ? _('stop_btn') : _('start_btn')}">
-                                💡
-                            </button>
-                            <button class="btn btn-danger btn-sm btn-icon" data-action="delete-user" data-user-id="${escapeHtml(u.id)}" title="${_('delete')}">${ICON_TRASH}</button>
-                        ` : ''}
-                        {% endif %}
-                    </div>
-                </div>
-            `;
+                const cells = usersVisibleColumns.map(column => renderUserTableCell(column, u, editData, username)).join('');
+                return `<tr class="${u.enabled ? '' : 'is-disabled'}" data-user-row="${escapeHtml(u.id)}"><td data-table-column="select"><input type="checkbox" data-user-select="${escapeHtml(u.id)}" aria-label="${escapeHtml(username)}"></td>${cells}</tr>`;
             }).join('');
+
+            grid.querySelectorAll('input[data-user-select]').forEach(input => {
+                input.checked = usersSelectedIds.has(input.dataset.userSelect);
+            });
+            renderColumnPickerState();
+            applyVisibleTableColumns();
+            updateUsersSelectionUi();
 
             // Pagination UI
             document.getElementById('pageInfo').textContent = _('page_info').replace('{}', data.page).replace('{}', data.pages || 1);
@@ -975,6 +1188,104 @@
             deleteUser(el.dataset.userId);
         }
     });
+
+    document.getElementById('usersGrid').addEventListener('change', event => {
+        const input = event.target.closest('input[data-user-select]');
+        if (!input) return;
+        if (input.checked) usersSelectedIds.add(input.dataset.userSelect);
+        else usersSelectedIds.delete(input.dataset.userSelect);
+        updateUsersSelectionUi();
+    });
+
+    document.getElementById('usersSelectAll').addEventListener('change', event => {
+        document.querySelectorAll('#usersGrid input[data-user-select]').forEach(input => {
+            input.checked = event.target.checked;
+            if (event.target.checked) usersSelectedIds.add(input.dataset.userSelect);
+            else usersSelectedIds.delete(input.dataset.userSelect);
+        });
+        updateUsersSelectionUi();
+    });
+
+    document.querySelectorAll('[data-column-toggle]').forEach(input => input.addEventListener('change', event => {
+        const key = event.target.dataset.columnToggle;
+        if (event.target.checked) usersVisibleColumns = [...new Set([...usersVisibleColumns, key])];
+        else usersVisibleColumns = usersVisibleColumns.filter(column => column !== key);
+        if (!usersVisibleColumns.length) { event.target.checked = true; usersVisibleColumns = [key]; }
+        saveVisibleUserColumns();
+        renderUsersTableHead();
+        applyVisibleTableColumns();
+        renderColumnPickerState();
+    }));
+
+    function openBulkActionsDrawer() {
+        if (!usersSelectedIds.size) return;
+        const drawer = document.getElementById('bulkActionsDrawer');
+        const backdrop = document.getElementById('bulkActionsBackdrop');
+        drawer.hidden = false;
+        backdrop.hidden = false;
+        requestAnimationFrame(() => drawer.classList.add('is-open'));
+        document.body.classList.add('modal-open');
+        drawer.querySelector('button').focus();
+    }
+
+    function closeBulkActionsDrawer() {
+        const drawer = document.getElementById('bulkActionsDrawer');
+        const backdrop = document.getElementById('bulkActionsBackdrop');
+        if (!drawer) return;
+        drawer.classList.remove('is-open');
+        setTimeout(() => { drawer.hidden = true; backdrop.hidden = true; }, 180);
+        document.body.classList.remove('modal-open');
+        document.getElementById('usersBulkActionsBtn')?.focus();
+    }
+
+    function bulkChangesFromForm() {
+        const changes = {};
+        const email = document.getElementById('bulkEmail').value.trim();
+        const traffic = document.getElementById('bulkTrafficLimit').value;
+        const reset = document.getElementById('bulkTrafficReset').value;
+        const expiration = document.getElementById('bulkExpiration').value;
+        const description = document.getElementById('bulkDescription').value;
+        if (email) changes.email = email;
+        if (traffic !== '') changes.traffic_limit_gb = Number(traffic);
+        if (reset) changes.traffic_reset_strategy = reset;
+        if (expiration) changes.expiration_date = new Date(expiration).toISOString();
+        if (description) changes.description = description;
+        return changes;
+    }
+
+    async function submitBulkOperation(operation) {
+        if (!usersSelectedIds.size) return;
+        if (operation === 'delete' && !confirm(_('users_confirm_delete'))) return;
+        const changes = operation === 'toggle'
+            ? { enabled: document.getElementById('bulkStatus').value === 'active' }
+            : {};
+        try {
+            await apiCall('/api/users/bulk', 'POST', { user_ids: selectedUserIds(), operation, changes });
+            showToast(_('success'), 'success');
+            usersSelectedIds.clear();
+            closeBulkActionsDrawer();
+            refreshUsersList();
+        } catch (error) { showToast(`${_('error')}: ${error.message}`, 'error'); }
+    }
+
+    async function submitBulkUsers(event) {
+        event.preventDefault();
+        if (!usersSelectedIds.size) return false;
+        const status = document.getElementById('bulkStatus').value;
+        const changes = bulkChangesFromForm();
+        if (status) changes.enabled = status === 'active';
+        if (!status && !Object.keys(changes).length) return false;
+        try {
+            await apiCall('/api/users/bulk', 'POST', { user_ids: selectedUserIds(), operation: 'update', changes });
+            showToast(_('success'), 'success');
+            usersSelectedIds.clear();
+            closeBulkActionsDrawer();
+            refreshUsersList();
+        } catch (error) { showToast(`${_('error')}: ${error.message}`, 'error'); }
+        return false;
+    }
+
+    document.addEventListener('keydown', event => { if (event.key === 'Escape' && !document.getElementById('bulkActionsDrawer')?.hidden) closeBulkActionsDrawer(); });
 
     // Call on load
     document.addEventListener('DOMContentLoaded', () => {
