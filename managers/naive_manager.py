@@ -516,11 +516,12 @@ http://{domain} {{
         with open(dockerfile_path, encoding='utf-8') as source:
             self._write_file(self.DOCKERFILE_PATH, source.read())
         # Legacy Docker writes build progress to stdout and compiler errors to
-        # stderr. Keep one complete plain log and return only its useful tail;
+        # stderr. Keep one complete log and return only its useful tail;
         # showing stderr alone hides the actual go build failure on some hosts.
+        # Do not pass --progress=plain: legacy Docker rejects it before build.
         log = _q(self.BUILD_LOG_PATH)
         command = (
-            f'docker build --pull --progress=plain -t {self.IMAGE_NAME} {self.BUILD_DIR} '
+            f'docker build --pull -t {self.IMAGE_NAME} {self.BUILD_DIR} '
             f'> {log} 2>&1; build_code=$?; '
             f'tail -n 160 {log}; exit "$build_code"')
         out, err, code = self.ssh.run_sudo_command(command, timeout=900)

@@ -103,9 +103,11 @@ class GeneratedConfigTests(unittest.TestCase):
         self.assertNotIn('DEFAULT_BUILD_TAGS_OTHERS', dockerfile)
         command = manager.ssh.commands[-1]
         self.assertIn(
-            'docker build --pull --progress=plain -t '
+            'docker build --pull -t '
             'amnezia-naive-sing-box:v1.14.11-with-v2ray-api '
             '/opt/amnezia/naive/build', command)
+        self.assertNotIn('--progress', command,
+                         'legacy Docker must accept the production build command')
         self.assertIn('> /opt/amnezia/naive/build/build.log 2>&1', command)
         self.assertIn('tail -n 160 /opt/amnezia/naive/build/build.log', command)
 
