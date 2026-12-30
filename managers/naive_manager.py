@@ -71,6 +71,7 @@ class NaiveManager:
     BASE_DIR = '/opt/amnezia/naive'
     BUILD_DIR = f'{BASE_DIR}/build'
     DOCKERFILE_PATH = f'{BUILD_DIR}/Dockerfile'
+    BUILD_LOG_PATH = f'{BUILD_DIR}/build.log'
     CONFIG_PATH = f'{BASE_DIR}/config.json'
     STATE_PATH = f'{BASE_DIR}/state.json'
     CADDYFILE_PATH = f'{BASE_DIR}/Caddyfile'
@@ -514,10 +515,22 @@ http://{domain} {{
                                        'protocol_naive', 'Dockerfile')
         with open(dockerfile_path, encoding='utf-8') as source:
             self._write_file(self.DOCKERFILE_PATH, source.read())
-        _, err, code = self.ssh.run_sudo_command(
-            f'docker build --pull -t {self.IMAGE_NAME} {self.BUILD_DIR}', timeout=900)
+        # Legacy Docker writes build progress to stdout and compiler errors to
+        # stderr. Keep one complete plain log and return only its useful tail;
+        # showing stderr alone hides the actual go build failure on some hosts.
+        log = _q(self.BUILD_LOG_PATH)
+        command = (
+            f'docker build --pull --progress=plain -t {self.IMAGE_NAME} {self.BUILD_DIR} '
+            f'> {log} 2>&1; build_code=$?; '
+            f'tail -n 160 {log}; exit "$build_code"')
+        out, err, code = self.ssh.run_sudo_command(command, timeout=900)
         if code != 0:
-            raise RuntimeError(f'Failed to build sing-box with V2Ray Stats API: {err}')
+            detail = '\n'.join(part for part in (out, err) if part).strip()
+            message = 'Failed to build sing-box with V2Ray Stats API'
+            if detail:
+                message += f': {detail}'
+            raise RuntimeError(
+                f'{message}\nFull build log: {self.BUILD_LOG_PATH}')
 
     def install_protocol(self, protocol_type='naive', port=None, domain=None, email=None,
                          ingress_ip=None):

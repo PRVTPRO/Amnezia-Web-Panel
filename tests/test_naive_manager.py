@@ -94,14 +94,35 @@ class GeneratedConfigTests(unittest.TestCase):
         manager._build_core_image()
         dockerfile = manager.ssh.files[NaiveManager.DOCKERFILE_PATH]
         self.assertIn('SING_BOX_VERSION=v1.14.11', dockerfile)
-        self.assertIn('release/DEFAULT_BUILD_TAGS_OTHERS', dockerfile)
-        self.assertIn('with_v2ray_api', dockerfile)
+        self.assertIn('FROM golang:1.26.12-alpine', dockerfile)
+        self.assertIn('GOPROXY=https://goproxy.io,direct', dockerfile)
+        self.assertIn(
+            'TAGS="with_gvisor,with_wireguard,with_v2ray_api"', dockerfile)
+        self.assertIn('go build -v -trimpath -p 2', dockerfile)
         self.assertIn('release/LDFLAGS', dockerfile)
+        self.assertNotIn('DEFAULT_BUILD_TAGS_OTHERS', dockerfile)
         command = manager.ssh.commands[-1]
         self.assertIn(
-            'docker build --pull -t amnezia-naive-sing-box:v1.14.11-with-v2ray-api',
-            command)
-        self.assertTrue(command.endswith('/opt/amnezia/naive/build'))
+            'docker build --pull --progress=plain -t '
+            'amnezia-naive-sing-box:v1.14.11-with-v2ray-api '
+            '/opt/amnezia/naive/build', command)
+        self.assertIn('> /opt/amnezia/naive/build/build.log 2>&1', command)
+        self.assertIn('tail -n 160 /opt/amnezia/naive/build/build.log', command)
+
+    def test_core_build_error_contains_stdout_and_saved_log_path(self):
+        class BuildFailureSSH(FakeSSH):
+            def run_sudo_command(self, cmd, timeout=None):
+                self.commands.append(cmd)
+                if cmd.startswith('docker build '):
+                    return 'go build: module download timed out', '', 1
+                return super().run_sudo_command(cmd, timeout=timeout)
+
+        manager = NaiveManager(BuildFailureSSH())
+        with self.assertRaises(RuntimeError) as raised:
+            manager._build_core_image()
+        message = str(raised.exception)
+        self.assertIn('go build: module download timed out', message)
+        self.assertIn('Full build log: /opt/amnezia/naive/build/build.log', message)
 
     def test_caddy_routes_only_connect_to_h2c_core(self):
         manager = NaiveManager(FakeSSH())
