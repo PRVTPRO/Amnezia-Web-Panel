@@ -78,7 +78,7 @@ class FakeManager(AWGManager):
     def _get_server_psk(self, protocol_type):
         return 'serverpsk'
 
-    def _get_next_ip(self, protocol_type):
+    def _get_next_ip(self, protocol_type, clients_table=None):
         return '10.8.1.6'
 
     def _get_client_ipv6(self, protocol_type, client_ip):
@@ -96,7 +96,7 @@ class FakeManager(AWGManager):
     def _get_clients_table(self, protocol_type):
         return self.clients
 
-    def _save_clients_table(self, protocol_type, clients_table):
+    def _save_clients_table(self, protocol_type, clients_table, apply_bw_limits=True):
         self.clients = clients_table
 
     def _get_dns(self, protocol_type, user_data=None):

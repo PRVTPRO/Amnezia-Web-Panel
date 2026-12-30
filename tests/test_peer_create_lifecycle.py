@@ -390,12 +390,12 @@ class PreparedAdapter(unittest.TestCase):
         self.manager = AWGManager(self.ssh)
         self.clients = []
         self.manager._get_clients_table = lambda proto: copy.deepcopy(self.clients)
-        def save(proto, clients):
+        def save(proto, clients, apply_bw_limits=True):
             self.clients = copy.deepcopy(clients)
         self.manager._save_clients_table = save
         self.manager._parse_peers_from_config = lambda proto: {}
         self.manager.peer_is_active = lambda proto,key: False
-        self.manager._get_next_ip = lambda proto: '10.0.0.2'
+        self.manager._get_next_ip = lambda proto, clients_table=None: '10.0.0.2'
         self.manager._get_client_ipv6 = lambda *args: ''
         self.manager._get_server_psk = lambda proto: 'synthetic-psk'
         self.manager.get_client_config = lambda *args,**kwargs: 'synthetic config'
