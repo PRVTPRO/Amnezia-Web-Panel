@@ -117,8 +117,10 @@ class XhttpInstallTests(unittest.TestCase):
         # New XHTTP installs carry the encryption layer from the first config.
         self.assertEqual(server_json['inbounds'][0]['settings']['decryption'],
                          'mlkem768x25519plus.native.600s.ServerPriv')
-        sidecar = next(json.loads(content) for content, path in self.last_uploads
-                       if path.endswith('/xray_vlessenc.key'))
+        key_uploads = [(content, path) for content, path in self.last_uploads
+                       if path.endswith('/xray_vlessenc.key')]
+        self.assertEqual(len(key_uploads), 1)
+        sidecar = json.loads(key_uploads[0][0])
         self.assertEqual(sidecar['encryption'],
                          'mlkem768x25519plus.native.0rtt.ClientPart')
 
@@ -126,6 +128,8 @@ class XhttpInstallTests(unittest.TestCase):
         server_json = self._install(port=8443, site_name='own.example',
                                     transport='xhttp', vless_encryption=False)
         self.assertEqual(server_json['inbounds'][0]['settings']['decryption'], 'none')
+        self.assertFalse(any(path.endswith('/xray_vlessenc.key')
+                             for _, path in self.last_uploads))
 
     def test_tcp_install_rejects_vless_encryption(self):
         with self.assertRaisesRegex(ValueError, 'requires the XHTTP transport'):
