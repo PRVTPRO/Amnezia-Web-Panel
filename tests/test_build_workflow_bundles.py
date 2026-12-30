@@ -30,22 +30,20 @@ _spec.loader.exec_module(checker)
 class BuildWorkflowBundleTests(unittest.TestCase):
     def setUp(self):
         data = yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))
-        self.steps = {}
-        for job in data.get('jobs', {}).values():
-            for step in job.get('steps', []):
-                name = step.get('name', '')
-                if name.startswith('Build ') or name.startswith('Verify '):
-                    self.steps[name] = step
+        self.steps = {
+            step.get('name', ''): step
+            for step in data['jobs']['build']['steps']
+        }
 
     def test_rknblock_is_bundled_for_every_platform(self):
         expected = {
-            'Build Linux': '--add-data "scripts/rknblock:scripts/rknblock"',
-            'Build Windows': '--add-data "scripts/rknblock;scripts/rknblock"',
-            'Build macOS': '--add-data "scripts/rknblock:scripts/rknblock"',
+            'Build Linux': '--add-data "scripts/rknblock:scripts/rknblock" \\',
+            'Build Windows': '--add-data "scripts/rknblock;scripts/rknblock" `',
+            'Build macOS': '--add-data "scripts/rknblock:scripts/rknblock" \\',
         }
         for name, flag in expected.items():
             self.assertIn(name, self.steps)
-            lines = [re.sub(r'[\\`]\s*$', '', line).strip()
+            lines = [line.strip()
                      for line in self.steps[name].get('run', '').splitlines()]
             self.assertIn(flag, lines)
 
@@ -56,8 +54,13 @@ class BuildWorkflowBundleTests(unittest.TestCase):
             run = step.get('run', '')
             for source, _dest in re.findall(
                     r'--add-data "([^:;"]+)[:;]([^"]+)"', run):
-                self.assertTrue((ROOT / source).exists(),
-                                f'{name}: missing --add-data source {source}')
+                path = ROOT / source
+                if path.suffix:
+                    self.assertTrue(path.is_file(),
+                                    f'{name}: missing --add-data file {source}')
+                else:
+                    self.assertTrue(path.is_dir(),
+                                    f'{name}: missing --add-data dir {source}')
 
     def test_rkn_paths_point_to_bundled_dir(self):
         self.assertEqual(Path(panel.RKN_BLOCK_DIR).resolve(), RKN_DIR.resolve())
