@@ -151,6 +151,7 @@ class NginxManager:
         return f"""server {{
     listen 80;
     server_name {domain};
+    server_tokens off;
 
     location /.well-known/acme-challenge/ {{
         root /var/www/certbot;
@@ -159,7 +160,7 @@ class NginxManager:
     location / {{
         root /usr/share/nginx/html;
         index index.html;
-        try_files $uri $uri/ /index.html;
+        try_files $uri $uri/ =404;
     }}
 }}
 """
@@ -169,6 +170,7 @@ class NginxManager:
         return f"""server {{
     listen 80;
     server_name {domain};
+    server_tokens off;
 
     location /.well-known/acme-challenge/ {{
         root /var/www/certbot;
@@ -182,6 +184,7 @@ class NginxManager:
 server {{
     listen 443 ssl;
     server_name {domain};
+    server_tokens off;
 
     ssl_certificate /etc/letsencrypt/live/{domain}/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/{domain}/privkey.pem;
@@ -194,7 +197,7 @@ server {{
     index index.html;
 
     location / {{
-        try_files $uri $uri/ /index.html;
+        try_files $uri $uri/ =404;
     }}
 }}
 """

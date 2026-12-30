@@ -122,6 +122,8 @@
   "subscription_enable": "Включить функционал подписки",
   "subscription_include_awg": "Добавлять AmneziaWG в подписки",
   "subscription_include_awg_hint": "Ссылки AmneziaWG понимают не все клиенты — работает, например, в YPtun.",
+  "subscription_update_interval_label": "Интервал автообновления, часов",
+  "subscription_update_interval_hint": "Как часто клиентам следует обновлять подписку. 0 — отключить автообновление; ручное обновление останется доступным.",
   "subscription_server_label": "Сервер с NGINX (хранилище подписок)",
   "subscription_server_hint": "Файлы раскладываются в html-корень NGINX этого сервера; клиенты качают их по его домену.",
   "subscription_path_label": "Путь подписки",

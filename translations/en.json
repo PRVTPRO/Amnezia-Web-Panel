@@ -122,6 +122,8 @@
   "subscription_enable": "Enable subscription functionality",
   "subscription_include_awg": "Include AmneziaWG in subscriptions",
   "subscription_include_awg_hint": "Not every client understands AmneziaWG links: it works, for example, in YPtun.",
+  "subscription_update_interval_label": "Auto-update interval, hours",
+  "subscription_update_interval_hint": "How often clients should refresh the subscription. 0 disables auto-update; manual refresh remains available.",
   "subscription_server_label": "NGINX server (subscription host)",
   "subscription_server_hint": "Files are placed into this server's NGINX html root; clients fetch them over its domain.",
   "subscription_path_label": "Subscription path",

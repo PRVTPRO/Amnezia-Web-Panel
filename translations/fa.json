@@ -121,6 +121,8 @@
   "subscription_enable": "فعال‌سازی قابلیت اشتراک",
   "subscription_include_awg": "افزودن AmneziaWG به اشتراک‌ها",
   "subscription_include_awg_hint": "همهٔ کلاینت‌ها لینک AmneziaWG را نمی‌فهمند؛ برای نمونه در YPtun کار می‌کند.",
+  "subscription_update_interval_label": "فاصله به‌روزرسانی خودکار، ساعت",
+  "subscription_update_interval_hint": "تناوب به‌روزرسانی اشتراک توسط کلاینت‌ها. مقدار 0 به‌روزرسانی خودکار را غیرفعال می‌کند؛ به‌روزرسانی دستی همچنان در دسترس است.",
   "subscription_server_label": "سرور NGINX (محل نگهداری اشتراک‌ها)",
   "subscription_server_hint": "فایل‌ها در ریشه html این سرور قرار می‌گیرند؛ کلاینت‌ها آن‌ها را از طریق دامنه همین سرور دریافت می‌کنند.",
   "subscription_path_label": "مسیر اشتراک",
