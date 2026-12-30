@@ -2130,5 +2130,9 @@
   "users_no_change": "No change",
   "users_confirm_delete": "Delete the selected users? This cannot be undone.",
   "users_connection_first": "First linked connection",
-  "users_connection_last": "Last linked connection"
+  "users_connection_last": "Last linked connection",
+  "christmas_title": "Merry Christmas",
+  "christmas_enabled": "Enable New Year mode",
+  "christmas_description": "Adds a light festive decoration across the panel.",
+  "christmas_snow_description": "Snowfall is decorative only and does not change panel data."
 }

@@ -2130,5 +2130,9 @@
   "users_no_change": "بدون تغییر",
   "users_confirm_delete": "کاربران انتخاب‌شده حذف شوند؟ این کار قابل بازگشت نیست.",
   "users_connection_first": "اولین اتصال پیوندشده",
-  "users_connection_last": "آخرین اتصال پیوندشده"
+  "users_connection_last": "آخرین اتصال پیوندشده",
+  "christmas_title": "کریسمس مبارک",
+  "christmas_enabled": "فعال‌سازی حالت سال نو",
+  "christmas_description": "یک تزئین جشن سبک به سراسر پنل اضافه می‌کند.",
+  "christmas_snow_description": "بارش برف فقط تزئینی است و داده‌های پنل را تغییر نمی‌دهد."
 }

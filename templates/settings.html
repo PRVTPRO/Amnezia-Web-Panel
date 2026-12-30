@@ -17,6 +17,7 @@
 <div id="settings-nav-anchor" aria-hidden="true"></div>
 <nav class="settings-nav" aria-label="{{ _('settings_title') }}">
     <a href="#settings-appearance">{{ _('appearance') }}</a>
+    <a href="#settings-christmas">{{ _('christmas_title') }}</a>
     <a href="#settings-captcha">{{ _('captcha_title') }}</a>
     <a href="#settings-telegram">{{ _('telegram_bot_title') }}</a>
     <a href="#settings-mail">{{ _('mail_title') }}</a>
@@ -58,6 +59,18 @@
                         required>
                 </div>
             </form>
+        </div>
+
+        <div class="card" id="settings-christmas">
+            <h3 class="card-title" style="margin-bottom: var(--space-lg);">{{ _('christmas_title') }}</h3>
+            <div class="form-group">
+                <label style="display: flex; align-items: center; gap: var(--space-sm); cursor: pointer;">
+                    <input type="checkbox" id="christmas_enabled" {% if settings.christmas and settings.christmas.enabled %}checked{% endif %}>
+                    {{ _('christmas_enabled') }}
+                </label>
+                <p class="form-hint">{{ _('christmas_description') }}</p>
+                <p class="form-hint">{{ _('christmas_snow_description') }}</p>
+            </div>
         </div>
 
         <!-- BLOCK Captcha -->
@@ -1410,6 +1423,9 @@
             logo: appForm.logo.value,
             subtitle: appForm.subtitle.value
         };
+        const christmas = {
+            enabled: document.getElementById('christmas_enabled').checked
+        };
 
         const sync = {
             remnawave_url: syncForm.remnawave_url.value,
@@ -1491,7 +1507,7 @@
             const res = await fetch('/api/settings/save', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ appearance, sync, captcha, telegram, ssl, mail, auto_backup, self_service, ssh_jump, exit_nodes, panel_access })
+                body: JSON.stringify({ appearance, christmas, sync, captcha, telegram, ssl, mail, auto_backup, self_service, ssh_jump, exit_nodes, panel_access })
             });
             if (!res.ok) throw new Error(_('error'));
             const saved = await res.json();

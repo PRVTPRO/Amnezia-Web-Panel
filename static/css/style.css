@@ -2111,6 +2111,32 @@ a:hover {
 }
 
 /* ----- Responsive: stack content on narrow screens ----- */
+/* Optional New Year decoration. It stays above the page without intercepting input. */
+.christmas-snow {
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    pointer-events: none;
+    overflow: hidden;
+}
+.christmas-snowflake {
+    position: absolute;
+    top: -8px;
+    left: var(--snow-left);
+    width: var(--snow-size);
+    height: var(--snow-size);
+    border-radius: 50%;
+    background: rgba(255, 255, 255, var(--snow-opacity));
+    box-shadow: 0 0 6px rgba(255, 255, 255, .35);
+    animation: christmas-snowfall var(--snow-duration) linear var(--snow-delay) infinite;
+}
+@keyframes christmas-snowfall {
+    to { transform: translate3d(var(--snow-drift), calc(100vh + 24px), 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .christmas-snow { display: none; }
+}
+
 @media (max-width: 720px) {
     .promo-content { gap: 14px; }
     .promo-cta { width: 100%; justify-content: center; margin-left: 0; }
