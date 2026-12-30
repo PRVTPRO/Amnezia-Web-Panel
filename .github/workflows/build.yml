@@ -5,15 +5,32 @@ on:
     branches: [ "main" ]
     tags:
       - 'v*'
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'app.py'
+      - 'requirements.txt'
+      - '.gitattributes'
+      - 'scripts/rknblock/**'
+      - 'scripts/check_pyinstaller_archive.py'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   IMAGE_NAME: amnezia-panel
 
 jobs:
+  release-tests:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/test.yml
+
+  release-rkn-tests:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/rkn-tests.yml
+
   build:
     runs-on: ${{ matrix.os }}
 
@@ -45,6 +62,7 @@ jobs:
           --add-data "static:static" \
           --add-data "templates:templates" \
           --add-data "translations:translations" \
+          --add-data "scripts/rknblock:scripts/rknblock" \
           --hidden-import uvicorn \
           --hidden-import fastapi \
           --exclude-module botocore \
@@ -59,6 +77,7 @@ jobs:
           --add-data "static;static" `
           --add-data "templates;templates" `
           --add-data "translations;translations" `
+          --add-data "scripts/rknblock;scripts/rknblock" `
           --hidden-import uvicorn `
           --hidden-import fastapi `
           --exclude-module botocore `
@@ -73,12 +92,25 @@ jobs:
           --add-data "static:static" \
           --add-data "templates:templates" \
           --add-data "translations:translations" \
+          --add-data "scripts/rknblock:scripts/rknblock" \
           --hidden-import uvicorn \
           --hidden-import fastapi \
           --exclude-module botocore \
           --clean \
           -y \
           -F app.py
+
+    - name: Verify Linux bundle
+      if: runner.os == 'Linux'
+      run: python scripts/check_pyinstaller_archive.py dist/Amnezia-Web-Panel-Linux
+
+    - name: Verify Windows bundle
+      if: runner.os == 'Windows'
+      run: python scripts/check_pyinstaller_archive.py dist/Amnezia-Web-Panel-Windows.exe
+
+    - name: Verify macOS bundle
+      if: runner.os == 'macOS'
+      run: python scripts/check_pyinstaller_archive.py dist/Amnezia-Web-Panel-macOS
 
     - name: Upload artifacts
       uses: actions/upload-artifact@v4
@@ -87,6 +119,15 @@ jobs:
         path: dist/*
 
   docker:
+    # Keep main-branch images independent; a version tag must pass the full release checks.
+    needs: [build, release-tests, release-rkn-tests]
+    if: >-
+      ${{
+        !cancelled() && github.event_name != 'pull_request' &&
+        (!startsWith(github.ref, 'refs/tags/v') ||
+         (needs.build.result == 'success' && needs.release-tests.result == 'success' &&
+          needs.release-rkn-tests.result == 'success'))
+      }}
     runs-on: ubuntu-latest
 
     permissions:
@@ -175,13 +216,17 @@ jobs:
         } >> "$GITHUB_STEP_SUMMARY"
 
   release:
-    needs: build
+    # Do not publish the GitHub release if its Docker image failed to publish.
+    needs: [build, release-tests, release-rkn-tests, docker]
 
     # Docker Buildx also uploads *.dockerbuild artifacts by default. Keep the
     # release job scoped to the three binary artifacts produced by `build`.
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/v')
 
     runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
 
     steps:
     - name: Download artifacts

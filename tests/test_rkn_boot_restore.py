@@ -380,6 +380,12 @@ class ShellBehaviorTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         bindir = tmp / 'bin'
         bindir.mkdir()
+        for command in ('docker', 'iptables-legacy', 'ip6tables-legacy',
+                        'iptables-nft', 'ip6tables-nft', 'iptables-restore',
+                        'ip6tables-restore', 'iptables-legacy-restore',
+                        'ip6tables-legacy-restore', 'iptables-nft-restore',
+                        'ip6tables-nft-restore'):
+            self._exe(bindir / command, 'exit 1\n')
         return tmp, bindir
 
     def _exe(self, path, body):
@@ -387,9 +393,24 @@ class ShellBehaviorTests(unittest.TestCase):
         path.chmod(0o755)
 
     def _run(self, driver, tmp):
-        proc = subprocess.run([BASH, str(driver)], capture_output=True, text=True,
-                              timeout=60, env=dict(os.environ, SANDBOX=str(tmp)))
-        return proc
+        paths = {
+            'CONF_DIR': 'conf', 'STATE_FILE': 'conf/state',
+            'CONFIG_FILE': 'conf/config', 'LOG_STATE_FILE': 'conf/log_state',
+            'LAST_ERROR_FILE': 'conf/last_error', 'BASELINE_FILE': 'conf/baseline',
+            'UPDATE_STATUS_FILE': 'conf/update_status', 'LOG_FILE': 'rkn.log',
+            'LOCK_FILE': 'rkn.lock', 'ENSURE_STATUS_FILE': 'ensure.status',
+            'LOGROTATE_FILE': 'logrotate.d/rkn', 'DOCKER_CACHE_FILE': 'docker-layer',
+            'CACHE_DIR': 'cache', 'DATA_DIR': 'data', 'SETS_DUMP': 'cache/sets.dump',
+            'CACHE_MAP': 'cache/nets.map', 'MANIFEST': 'cache/manifest.json',
+            'UNIT_DIR': '.', 'UNIT_SERVICE': 'rkn.service', 'UNIT_TIMER': 'rkn.timer',
+            'UNIT_AGENT_SERVICE': 'rkn-agent.service', 'UNIT_AGENT_TIMER': 'rkn-agent.timer',
+            'SBIN_DIR': 'sbin', 'BACKUP_ROOT': 'backups', 'SCAN_LOG': 'scans.json',
+        }
+        (tmp / 'conf').mkdir()
+        env = dict(os.environ, SANDBOX=str(tmp))
+        env.update({key: str(tmp / path) for key, path in paths.items()})
+        return subprocess.run([BASH, str(driver)], capture_output=True, text=True,
+                              timeout=60, env=env)
 
     def test_repair_is_idempotent(self):
         tmp, bindir = self._sandbox()
@@ -414,23 +435,23 @@ class ShellBehaviorTests(unittest.TestCase):
             set -u
             export PATH="{bindir}:$PATH"
             source "{SCRIPT}" status >/dev/null 2>&1
-            export CONF_DIR="$SANDBOX/conf"; mkdir -p "$CONF_DIR"
-            export STATE_FILE="$CONF_DIR/state"
-            export LOG_FILE="$SANDBOX/rkn.log"
-            export UNIT_SERVICE="$SANDBOX/rkn.service"
-            export UNIT_TIMER="$SANDBOX/rkn.timer"
             cmd_repair >"$SANDBOX/out1" 2>&1; echo "rc1=$?"
             cmd_repair >"$SANDBOX/out2" 2>&1; echo "rc2=$?"
         """), encoding='utf-8')
         proc = self._run(driver, tmp)
         self.assertEqual(proc.stdout.strip().splitlines()[-2:], ['rc1=0', 'rc2=0'], proc.stderr)
-        log = calls.read_text(encoding='utf-8')
-        self.assertEqual(log.count('daemon-reload'), 2)
-        self.assertEqual(log.count('enable --now rkn-extra-block.timer'), 2)
-        self.assertEqual(log.count('enable rkn-extra-block.service'), 2)
-        for name in ('rkn.service', 'rkn.timer'):
+        commands = calls.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(commands.count('daemon-reload'), 4)
+        self.assertEqual(commands.count('enable --now rkn-extra-block.timer'), 2)
+        self.assertEqual(commands.count('enable rkn-extra-block.service'), 2)
+        self.assertEqual(commands.count('enable rkn-extra-block-ensure.timer'), 2)
+        self.assertEqual(commands.count('enable --now rkn-extra-block-ensure.timer'), 2)
+        self.assertEqual(commands.count('disable rkn-extra-block-ensure.service'), 2)
+        for name in ('rkn.service', 'rkn.timer', 'rkn-extra-block-ensure.timer'):
             text = (tmp / name).read_text(encoding='utf-8')
             self.assertEqual(text.count('[Install]'), 1)
+        ensure_service = (tmp / 'rkn-extra-block-ensure.service').read_text(encoding='utf-8')
+        self.assertNotIn('[Install]', ensure_service)
         self.assertIn('boot_restore: enabled', (tmp / 'out2').read_text(encoding='utf-8'))
 
     def test_incompatible_chain_is_recreated_via_nft(self):
@@ -468,7 +489,6 @@ class ShellBehaviorTests(unittest.TestCase):
             set -u
             export PATH="{bindir}:$PATH"
             source "{SCRIPT}" status >/dev/null 2>&1
-            export LOG_FILE="$SANDBOX/rkn.log"
             export BACKEND_LAYER=iptables
             build_family_chains 4 iptables; echo "rc=$?"
         """), encoding='utf-8')
@@ -503,7 +523,6 @@ class ShellBehaviorTests(unittest.TestCase):
             set -u
             export PATH="{bindir}:$PATH"
             source "{SCRIPT}" status >/dev/null 2>&1
-            export LOG_FILE="$SANDBOX/rkn.log"
             export BACKEND_LAYER=iptables
             build_family_chains 4 iptables; echo "rc=$?"
         """), encoding='utf-8')

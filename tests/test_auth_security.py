@@ -28,7 +28,7 @@ def isolated_panel():
         'JSONResponse': JSONResponse, 'hashlib': hashlib,
         'logger': Mock(), 'get_ssh': Mock(), 'get_protocol_manager': Mock(),
         '_manager_call': Mock(return_value='owned config'),
-        'xray_fp_kwargs': Mock(return_value={}),
+        'protocol_link_kwargs': Mock(return_value={}),
         'protocol_public_endpoint': Mock(return_value=('example.invalid', None)),
         'config_payloads': Mock(return_value={}),
         '_resolve_client_name': Mock(return_value=''),

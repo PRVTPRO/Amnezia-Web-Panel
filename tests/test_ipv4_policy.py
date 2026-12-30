@@ -714,6 +714,7 @@ class ContainerRunCmdTests(unittest.TestCase):
         manager.container_name = 'amnezia-xray'
         manager.image_name = 'amneziavpn/amnezia-xray'
         manager._config_dir = lambda: '/opt/amnezia/xray'
+        manager._get_server_json = lambda: {}
         manager._uses_cdn_certificate = lambda: False
         return manager
 
