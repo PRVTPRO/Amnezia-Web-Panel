@@ -12,6 +12,15 @@ SHARED = (ROOT / 'static' / 'js' / 'server-management.js').read_text(encoding='u
 
 
 class DashboardServerManagementTests(unittest.TestCase):
+    def test_server_navigation_uses_metadata_body_without_manage_button(self):
+        card = INDEX.split('<div class="card card-hover server-card"', 1)[1].split('</div>\n        {% endfor %}', 1)[0]
+        self.assertNotIn('>{{ _(\'manage\') }}</a>', card)
+        self.assertIn('class="server-meta__body server-meta__link"', card)
+        self.assertIn('role="link"', card)
+        self.assertIn('tabindex="0"', card)
+        self.assertIn('data-server-href="/server/{{ loop.index0 }}"', card)
+        self.assertIn('setupServerCardNavigation();', INDEX)
+
     def test_server_card_uses_secondary_svg_management_button_instead_of_direct_delete(self):
         actions = INDEX.split('<div class="server-actions">', 1)[1].split('</div>', 1)[0]
         self.assertIn('class="btn btn-secondary btn-sm btn-icon"', actions)
@@ -22,6 +31,35 @@ class DashboardServerManagementTests(unittest.TestCase):
         self.assertNotIn('⚙️', actions)
         self.assertNotIn('onclick="deleteServer(', actions)
         self.assertNotIn('btn-danger', actions)
+
+    def test_servers_header_uses_worker_card_treatment(self):
+        header = INDEX.split('class="card page-header page-header--card servers-page-header"', 1)[1].split('</div>', 1)[0]
+        self.assertIn('<header class="card page-header page-header--card servers-page-header">', INDEX)
+        self.assertIn('page-header__title', header)
+        self.assertIn('page-header__actions', INDEX)
+
+    def test_add_server_actions_open_modal_without_new_page_navigation(self):
+        header = INDEX.split('<header class="card page-header page-header--card servers-page-header">', 1)[1].split('</header>', 1)[0]
+        empty_state = INDEX.split('<div class="empty-state">', 1)[1].split('{% else %}', 1)[0]
+        for surface in (header, empty_state):
+            self.assertNotIn('href="/servers/new"', surface)
+            self.assertIn('openAddServerModal()', surface)
+        self.assertIn('id="addServerModal"', INDEX)
+        self.assertIn('role="dialog"', INDEX)
+        self.assertIn('aria-modal="true"', INDEX)
+        self.assertIn('function openAddServerModal()', INDEX)
+        self.assertIn("openModal('addServerModal')", INDEX)
+
+
+    def test_servers_surface_matches_app_shell_surface(self):
+        css = (ROOT / 'static' / 'css' / 'style.css').read_text(encoding='utf-8')
+        self.assertIn('.page--servers .servers-page-header,', css)
+        self.assertIn('.page--servers .server-card {', css)
+        self.assertIn('body:has(.app-container) .app-header,', css)
+        self.assertIn('body:has(.app-container) .app-sidebar {', css)
+        self.assertIn('background: var(--bg-card);', css)
+        self.assertIn('border-radius: var(--radius-lg);', css)
+        self.assertIn('box-shadow: var(--shadow-card);', css)
 
     def test_both_pages_include_one_shared_management_modal(self):
         include = "{% include '_server_management_modal.html' %}"

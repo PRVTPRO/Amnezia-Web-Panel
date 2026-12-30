@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from starlette.requests import Request
@@ -73,13 +74,63 @@ class WorkerTemplatesTest(unittest.TestCase):
         self.assertNotIn('value="secret-token"', render(
             'worker.html', worker_configured=False, worker_token='secret-token'))
 
-    def test_configured_worker_renders_all_seven_sections(self):
+    def test_configured_worker_omits_inline_section_navigation(self):
         html = render('worker.html', worker_configured=True)
         self.assertIn('data-configured="true"', html)
-        self.assertNotIn('id="worker-connect"', html)
-        self.assertNotIn('id="worker-install"', html)
+        self.assertNotIn('class="worker-nav"', html)
+
+    def test_configured_worker_navigation_moves_to_global_sidebar(self):
+        detail = render('server.html', worker_configured=True)
+        unconfigured = render('server.html', worker_configured=False)
+        worker_page = render('worker.html', worker_configured=True)
+
+        self.assertIn('id="workerSidebarNav"', detail)
+        self.assertIn('class="sidebar-nav sidebar-nav--worker"', detail)
+        self.assertIn('border-top: 1px solid var(--border-color);',
+                      (Path(panel.__file__).resolve().parent / 'static' / 'css' / 'style.css').read_text(encoding='utf-8'))
         for section in ('containers', 'images', 'networks', 'volumes', 'stacks', 'events', 'host'):
-            self.assertIn(f'data-section="{section}"', html)
+            self.assertIn(f'href="/server/7/worker?section={section}"', detail)
+        self.assertNotIn('id="workerSidebarNav"', unconfigured)
+        self.assertNotIn('class="worker-nav"', worker_page)
+
+    def test_worker_page_keeps_docker_navigation_visible(self):
+        configured = render('worker.html', worker_configured=True)
+        unconfigured = render('worker.html', worker_configured=False)
+        support = render('worker.html', role='support', worker_configured=True)
+
+        self.assertIn('id="workerSidebarNav"', configured)
+        for section in ('containers', 'images', 'networks', 'volumes', 'stacks', 'events', 'host'):
+            self.assertIn(f'href="/server/7/worker?section={section}"', configured)
+        self.assertNotIn('id="workerSidebarNav"', unconfigured)
+        self.assertNotIn('id="workerSidebarNav"', support)
+
+    def test_sidebar_server_and_monitor_items_share_alignment_and_narrow_width(self):
+        stylesheet = (Path(panel.__file__).resolve().parent / 'static' / 'css' / 'style.css').read_text(encoding='utf-8')
+        self.assertIn('.app-sidebar .nav-link-subitem { padding-inline-start: 10px; }', stylesheet)
+        self.assertIn('grid-template-columns: 252px minmax(0, 1fr);', stylesheet)
+
+    def test_sidebar_separates_primary_navigation_and_scrolls_worker_resources(self):
+        detail = render('server.html', worker_configured=True)
+        self.assertIn('class="sidebar-scroll"', detail)
+        self.assertIn('id="primarySidebarNav"', detail)
+        self.assertIn('class="sidebar-section-label sidebar-section-label--primary"', detail)
+        sidebar = detail.split('<aside class="app-sidebar"', 1)[1].split('</aside>', 1)[0]
+        primary = sidebar.split('id="primarySidebarNav"', 1)[1].split('</div>', 1)[0]
+        worker_pos = sidebar.index('id="workerSidebarNav"')
+        self.assertIn('href="/users"', primary)
+        self.assertIn('href="/settings"', sidebar)
+        self.assertIn('href="/my"', primary)
+        self.assertGreater(worker_pos, sidebar.index('href="/users"'))
+        self.assertGreater(worker_pos, sidebar.index('href="/settings"'))
+        self.assertGreater(worker_pos, sidebar.index('href="/my"'))
+        stylesheet = (Path(panel.__file__).resolve().parent / 'static' / 'css' / 'style.css').read_text(encoding='utf-8')
+        self.assertIn('.sidebar-scroll', stylesheet)
+        self.assertIn('overflow-y: auto;', stylesheet)
+
+    def test_sidebar_labels_use_primary_text_and_section_headings_hide_when_collapsed(self):
+        stylesheet = (Path(panel.__file__).resolve().parent / 'static' / 'css' / 'style.css').read_text(encoding='utf-8')
+        self.assertIn('.app-sidebar .nav-link > span { color: var(--text-primary); }', stylesheet)
+        self.assertIn('body.sidebar-collapsed .app-sidebar .sidebar-section-label { display: none; }', stylesheet)
 
 
 if __name__ == '__main__':

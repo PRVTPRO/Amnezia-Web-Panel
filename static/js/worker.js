@@ -115,7 +115,16 @@
         year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
     });
     const sizeFormat = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
-    const sections = [...root.querySelectorAll('[data-section]')];
+    const sectionLabels = {
+        containers: _('worker_containers', 'Containers'),
+        images: _('worker_images', 'Images'),
+        networks: _('worker_networks', 'Networks'),
+        volumes: _('worker_volumes', 'Volumes'),
+        stacks: _('worker_stacks', 'Stacks'),
+        events: _('worker_events', 'Events'),
+        host: _('worker_host', 'Host'),
+    };
+    const sectionKeys = Object.keys(sectionLabels);
     const health = byId('health');
     const title = byId('section-title');
     const search = byId('search');
@@ -126,7 +135,8 @@
     const summary = byId('page-summary');
     const prev = byId('prev');
     const next = byId('next');
-    let section = 'containers';
+    const requestedSection = new URLSearchParams(window.location.search).get('section');
+    let section = sectionKeys.includes(requestedSection) ? requestedSection : 'containers';
     let items = null;
     let page = 1;
     let sortKey = null;
@@ -345,22 +355,7 @@
         }
     }
 
-    for (const button of sections) {
-        button.addEventListener('click', () => {
-            if (button.dataset.section === section) return;
-            section = button.dataset.section;
-            for (const entry of sections) entry.removeAttribute('aria-current');
-            button.setAttribute('aria-current', 'true');
-            title.textContent = button.textContent.trim();
-            search.value = '';
-            page = 1;
-            sortKey = null;
-            sortDirection = 1;
-            tableWrap.scrollLeft = 0;
-            renderHeader();
-            loadSection();
-        });
-    }
+    title.textContent = sectionLabels[section];
     search.addEventListener('input', () => { page = 1; renderRows(); });
     prev.addEventListener('click', () => { page--; renderRows(); });
     next.addEventListener('click', () => { page++; renderRows(); });

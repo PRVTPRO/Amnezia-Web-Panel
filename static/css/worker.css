@@ -137,10 +137,7 @@
 }
 
 .worker-layout {
-    display: grid;
-    grid-template-columns: 12rem minmax(0, 1fr);
-    align-items: start;
-    gap: var(--space-md);
+    display: block;
 }
 
 .worker-nav {
@@ -340,10 +337,6 @@
 }
 
 @media (max-width: 760px) {
-    .worker-layout {
-        grid-template-columns: minmax(0, 1fr);
-    }
-
     .worker-nav {
         grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
     }

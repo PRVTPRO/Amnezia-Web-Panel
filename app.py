@@ -4959,6 +4959,12 @@ class ToggleUserRequest(BaseModel):
     enabled: bool
 
 
+class BulkUserRequest(BaseModel):
+    user_ids: List[str]
+    operation: str = 'update'
+    changes: Dict[str, Any] = Field(default_factory=dict)
+
+
 def _normalize_telegram_id(value):
     if value is None:
         return None
@@ -6111,6 +6117,50 @@ def logout(request: Request):
 
 
 @app.get('/', response_class=HTMLResponse, tags=["System Templates"])
+def overview_page(request: Request):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse(url='/login', status_code=302)
+    data = load_data()
+    privileged = user.get('role') in ('admin', 'support')
+    connections = [
+        connection for connection in data.get('user_connections', [])
+        if privileged or connection.get('user_id') == user.get('id')
+    ]
+    servers = data.get('servers', [])
+    overview_servers = []
+    if privileged:
+        for server_index, server in enumerate(servers):
+            installed_protocols = [
+                protocol for protocol, record in (server.get('protocols') or {}).items()
+                if isinstance(record, dict) and record.get('installed')
+            ]
+            overview_servers.append({
+                'index': server_index,
+                'name': server.get('name') or server.get('host') or _t(
+                    'nav_servers', request.cookies.get('lang', 'en')),
+                'host': server.get('host', ''),
+                'protocols_count': len(installed_protocols),
+                'configured': bool(installed_protocols),
+            })
+    visible_server_ids = {
+        connection.get('server_id') for connection in connections
+        if connection.get('server_id') is not None
+    }
+    return tpl(request, 'overview.html',
+               overview_server_count=len(servers) if privileged else len(visible_server_ids),
+               overview_connections_count=len(connections),
+               overview_protocols_count=sum(
+                   1 for server in servers
+                   for record in (server.get('protocols') or {}).values()
+                   if isinstance(record, dict) and record.get('installed')
+               ) if privileged else 0,
+               overview_users_count=len(data.get('users', [])) if privileged else 0,
+               overview_servers=overview_servers,
+               overview_is_privileged=privileged)
+
+
+@app.get('/servers', response_class=HTMLResponse, tags=["System Templates"])
 def index(request: Request):
     user = get_current_user(request)
     if not user:
@@ -6119,13 +6169,54 @@ def index(request: Request):
         return RedirectResponse(url='/my', status_code=302)
     data = load_data()
     servers = data['servers']
+    server_load_servers = []
+    for index, server in enumerate(servers):
+        protocols = []
+        for key, record in (server.get('protocols') or {}).items():
+            if not isinstance(record, dict) or not record.get('installed'):
+                continue
+            protocols.append({
+                'name': protocol_short_name(
+                    key, record.get('header_protection'), record.get('protocol_version')),
+                'version': record.get('protocol_version'),
+            })
+        server_load_servers.append({
+            'idx': index,
+            'uid': server.get('uid', ''),
+            'name': server.get('name', ''),
+            'host': server.get('host', ''),
+            'ssh_port': server.get('ssh_port', 22),
+            'protocols': protocols,
+        })
     # Плагин «Защита от торрентов»: плитки и опрос флагов рендерятся только
     # для серверов, где он установлен. Нет ни одного — на странице нет ни
     # разметки плиток, ни JS опроса.
     return tpl(request, 'index.html', servers=servers,
+               server_load_servers=server_load_servers,
                torrent_plugin_any=torrent_plugin.installed_any(servers),
                torrent_plugin_servers=[torrent_plugin.installed(server)
                                        for server in servers])
+
+
+@app.get('/monitor', response_class=HTMLResponse, tags=["System Templates"])
+def server_load_page(request: Request):
+    user = get_current_user(request)
+    if not user:
+        return RedirectResponse(url='/login', status_code=302)
+    if user['role'] not in ('admin', 'support'):
+        return RedirectResponse(url='/my', status_code=302)
+    data = load_data()
+    monitor_servers = [
+        {
+            'idx': index,
+            'uid': server.get('uid', ''),
+            'name': server.get('name', ''),
+            'host': server.get('host', ''),
+            'ssh_port': server.get('ssh_port', 22),
+        }
+        for index, server in enumerate(data.get('servers', []))
+    ]
+    return tpl(request, 'server_load.html', servers=monitor_servers)
 
 
 @app.get('/servers/new', response_class=HTMLResponse, tags=["System Templates"])
@@ -6149,7 +6240,7 @@ async def server_detail(request: Request, server_id: int):
     async with DATA_LOCK:
         data = load_data()
         if server_id < 0 or server_id >= len(data['servers']):
-            return RedirectResponse(url='/')
+            return RedirectResponse(url='/servers')
         # Startup normally migrates these. Also cover legacy state restored
         # while running, before stamping an actionable UID into the page.
         if backfill_server_uids(data['servers']):
@@ -17109,9 +17200,15 @@ def api_list_users(request: Request, search: str = '', page: int = 1, size: int 
     
     users = []
     for u in page_items:
+        user_connections = [
+            conn for conn in conns
+            if conn.get('user_id') == u['id'] and conn.get('created_at')
+        ]
+        connection_dates = sorted(str(conn['created_at']) for conn in user_connections)
         users.append({
             'id': u['id'], 'username': u['username'], 'role': u['role'],
             'enabled': u.get('enabled', True),
+            'status': 'active' if u.get('enabled', True) else 'disabled',
             'disable_reasons': u.get('disable_reasons', [] if u.get('enabled', True) else ['legacy']),
             'access_revision': u.get('access_revision', 0),
             'access_sync_pending': u.get('access_sync_pending', False),
@@ -17120,6 +17217,10 @@ def api_list_users(request: Request, search: str = '', page: int = 1, size: int 
             'email': u.get('email'),
             'description': u.get('description'),
             'connections_count': sum(1 for c in conns if c['user_id'] == u['id']),
+            # These are retained connection record dates, not network activity
+            # timestamps. Removed connection history is not available here.
+            'first_connection': connection_dates[0] if connection_dates else None,
+            'last_connection': connection_dates[-1] if connection_dates else None,
             'max_connections': u.get('max_connections', 0),
             'traffic_used': u.get('traffic_used', 0),
             'traffic_total': u.get('traffic_total', 0),
@@ -17140,6 +17241,86 @@ def api_list_users(request: Request, search: str = '', page: int = 1, size: int 
         'size': size,
         'pages': (total + size - 1) // size
     }
+
+
+@app.post('/api/users/bulk', tags=["Users"])
+async def api_bulk_users(request: Request, req: BulkUserRequest):
+    actor = _request_user(request)
+    if not actor or actor.get('role') != 'admin':
+        return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    user_ids = list(dict.fromkeys(req.user_ids))
+    if not user_ids:
+        return JSONResponse({'error': 'At least one user must be selected'}, status_code=400)
+    if req.operation not in ('update', 'toggle', 'reset_traffic', 'delete'):
+        return JSONResponse({'error': 'Unsupported bulk operation'}, status_code=400)
+
+    async with DATA_LOCK:
+        data = load_data()
+        users = data.get('users', [])
+        selected = [u for u in users if u.get('id') in user_ids]
+        if len(selected) != len(user_ids):
+            return JSONResponse({'error': 'One or more selected users were not found'}, status_code=404)
+        if actor.get('id') in user_ids and req.operation == 'delete':
+            return JSONResponse({'error': 'Cannot delete the current user'}, status_code=400)
+        changes = dict(req.changes or {})
+        if req.operation == 'delete':
+            guard = _traffic_removal_guard(data, user_ids=set(user_ids))
+            if guard is not None:
+                return guard
+            data['users'] = [u for u in users if u.get('id') not in user_ids]
+        elif req.operation == 'toggle':
+            if not isinstance(changes.get('enabled'), bool):
+                return JSONResponse({'error': 'enabled must be a boolean'}, status_code=400)
+            for user in selected:
+                reconcile_user_state(user, datetime.now(), manual=changes['enabled'])
+        elif req.operation == 'reset_traffic':
+            now = datetime.now().isoformat()
+            for user in selected:
+                user['traffic_used'] = 0
+                user['last_reset_at'] = now
+                reconcile_user_state(user, datetime.now())
+        else:
+            allowed = {'email', 'description', 'telegramId', 'traffic_limit_gb',
+                       'traffic_reset_strategy', 'expiration_date', 'max_connections', 'enabled'}
+            unknown = sorted(set(changes) - allowed)
+            if unknown:
+                return JSONResponse({'error': 'Unsupported bulk fields: ' + ', '.join(unknown)}, status_code=400)
+            if 'telegramId' in changes:
+                try:
+                    changes['telegramId'] = _normalize_telegram_id(changes['telegramId'])
+                except ValueError as exc:
+                    return JSONResponse({'error': str(exc)}, status_code=400)
+            if 'traffic_limit_gb' in changes:
+                try:
+                    changes['traffic_limit_gb'] = float(changes['traffic_limit_gb'])
+                    if changes['traffic_limit_gb'] < 0:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    return JSONResponse({'error': 'traffic_limit_gb must be a non-negative number'}, status_code=400)
+            if 'traffic_reset_strategy' in changes and changes['traffic_reset_strategy'] not in ('never', 'daily', 'weekly', 'monthly'):
+                return JSONResponse({'error': 'Invalid traffic reset strategy'}, status_code=400)
+            if 'max_connections' in changes:
+                try:
+                    changes['max_connections'] = int(changes['max_connections'])
+                    if not 0 <= changes['max_connections'] <= 100:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    return JSONResponse({'error': 'max_connections must be between 0 and 100'}, status_code=400)
+            if 'enabled' in changes and not isinstance(changes['enabled'], bool):
+                return JSONResponse({'error': 'enabled must be a boolean'}, status_code=400)
+            for user in selected:
+                for field in ('email', 'description', 'telegramId', 'expiration_date', 'max_connections'):
+                    if field in changes:
+                        user[field] = changes[field]
+                if 'traffic_limit_gb' in changes:
+                    user['traffic_limit'] = int(changes['traffic_limit_gb'] * 1024**3)
+                if 'traffic_reset_strategy' in changes:
+                    user['traffic_reset_strategy'] = changes['traffic_reset_strategy']
+                    user['last_reset_at'] = datetime.now().isoformat()
+                if 'enabled' in changes:
+                    reconcile_user_state(user, datetime.now(), manual=changes['enabled'])
+        save_data(data)
+    return {'status': 'success', 'operation': req.operation, 'updated': len(selected)}
 
 
 @app.post('/api/users/add', tags=["Users"])

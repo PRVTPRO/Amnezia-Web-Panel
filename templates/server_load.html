@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+
+{% block title_extra %} — {{ _('server_load_button') }}{% endblock %}
+{% block page_class %}page page--server-load{% endblock %}
+
+{% block head_extra %}
+<link rel="stylesheet" href="/static/css/server-load.css?v={{ static_v }}">
+{% endblock %}
+
+{% block content %}
+<section id="serverLoadPage" class="server-load-page">
+    <div class="card page-header page-header--card server-load-page__header">
+        <div>
+            <h1 class="section-title page-header__title">
+                {{ ui_icon('activity', 22) }}
+                {{ _('server_load_button') }}
+            </h1>
+            <p class="server-load-subtitle" id="serverLoadSubtitle"></p>
+        </div>
+        <div class="page-header__actions">
+            <button type="button" class="btn btn-secondary" onclick="refreshServerLoad()"
+                aria-label="{{ _('server_load_refresh') }}" title="{{ _('server_load_refresh') }}">
+                {{ ui_icon('refresh', 16) }}
+                <span>{{ _('server_load_refresh') }}</span>
+            </button>
+        </div>
+    </div>
+
+    <div class="server-load-grid" id="serverLoadGrid"></div>
+
+    <div class="server-load-page__footer">
+        <span class="server-load-hint">{{ _('server_load_auto') }}</span>
+    </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    window.SERVER_LOAD_SERVERS = {{ servers | tojson }};
+    window.SERVER_LOAD_I18N = {{ {
+        'button': _('server_load_button'), 'title': _('server_load_title'), 'refresh': _('server_load_refresh'),
+        'updated': _('server_load_updated'), 'auto': _('server_load_auto'), 'uptime': _('server_load_uptime'),
+        'offline': _('server_load_offline'), 'loading': _('server_load_loading'), 'critical': _('server_load_critical'),
+        'disk_low': _('server_load_disk_low'), 'ram_high': _('server_load_ram_high'), 'cpu_high': _('server_load_cpu_high'),
+        'error': _('server_load_error'), 'empty': _('server_load_empty'), 'retry': _('server_load_retry'),
+        'cpu': _('server_load_cpu'), 'ram': _('server_load_ram'), 'disk': _('server_load_disk'), 'net': _('server_load_net'),
+        'loadavg': _('server_load_loadavg'), 'swap': _('server_load_swap'), 'traffic': _('server_load_traffic'),
+        'download': _('server_load_download'), 'upload': _('server_load_upload'), 'ipv6': _('server_load_ipv6'),
+        'disk_usage': _('server_load_disk_usage'), 'no_protocols': _('no_protocols'),
+        'status_online': _('server_load_status_online'), 'status_offline': _('server_load_status_offline'),
+        'status_total': _('server_load_status_total')
+    } | tojson }};
+</script>
+<script src="/static/js/server-load.js?v={{ static_v }}" defer></script>
+{% endblock %}

@@ -14,7 +14,8 @@ from managers.ssh_manager import SSHManager
 
 
 VALUES = {'cpu': '7.26', 'ram': '250 1000', 'disk': '600 1000',
-          'swap': '100 500', 'network': '123456 987654', 'uptime': 'up 2 days, 3 hours',
+          'swap': '100 500', 'network': '123456 987654',
+          'loadavg': '0.12 0.22 0.24', 'uptime': 'up 2 days, 3 hours',
           'ipv6': '2001:db8::1\n2001:db8:1::2'}
 
 
@@ -38,8 +39,14 @@ class HostStatsBatchTests(unittest.TestCase):
             'disk_used': 600, 'disk_total': 1000, 'disk_percent': 60.0,
             'swap_used': 100, 'swap_total': 500, 'swap_percent': 20.0,
             'net_rx': 123456, 'net_tx': 987654, 'uptime': 'up 2 days, 3 hours',
+            'loadavg': [0.12, 0.22, 0.24],
             'ipv6': ['2001:db8::1', '2001:db8:1::2']})
         self.assertEqual(ssh.run_command.call_count, 1)
+
+    def test_parses_three_load_average_values_when_the_host_provides_them(self):
+        result = server_stats.collect_host_stats(
+            self.ssh(dict(VALUES, loadavg='0.12 0.22 0.24')))
+        self.assertEqual(result['loadavg'], [0.12, 0.22, 0.24])
 
     def test_awk_probes_avoid_mawk_32bit_printf(self):
         # Debian's mawk clamps "%d" to 2^31-1, so a 5 GiB disk was reported as

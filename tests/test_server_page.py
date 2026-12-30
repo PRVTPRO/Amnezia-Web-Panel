@@ -256,9 +256,10 @@ class RknBlockUiWiringTests(unittest.TestCase):
         self.assertIn('/rknblock/options', self.page)
         for flag in ('BlockIn', 'BlockOut', 'LogIn', 'LogOut'):
             self.assertIn(f'id="rknOpt{flag}"', self.page)
-        # rainbow icon on the card and in the marketplace list
-        self.assertIn('<div class="protocol-icon">🌈</div>', self.page)
-        self.assertIn("icon: '🌈'", self.page)
+        # RKN Block uses the same local logo in the installed card and the
+        # dynamic marketplace data.
+        self.assertIn('/static/img/protocols/rkn-block.svg', self.page)
+        self.assertIn("logo: 'rkn'", self.page)
 
     def test_rknblock_translations_in_all_languages(self):
         keys = set(re.findall(r"_\('(rknblock_[a-z0-9_]+)'\)", self.page))

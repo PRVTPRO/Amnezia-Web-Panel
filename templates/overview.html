@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+{% from "_ui_icons.html" import ui_icon %}
+
+{% block title_extra %} — {{ _('overview_title') }}{% endblock %}
+{% block page_class %}page page--overview{% endblock %}
+
+{% block content %}
+<section class="overview-page" aria-labelledby="overviewTitle">
+    <header class="overview-hero card">
+        <div class="overview-hero__copy">
+            <div class="overview-eyebrow">{{ _('overview_eyebrow') }}</div>
+            <h1 id="overviewTitle" class="overview-hero__title">{{ _('overview_title') }}</h1>
+            <p class="overview-hero__subtitle">{{ _('overview_subtitle') }}</p>
+            <div class="overview-hero__actions">
+                {% if overview_is_privileged %}
+                <a class="btn btn-primary" href="/servers">{{ ui_icon('server', 17) }}<span>{{ _('overview_manage_servers') }}</span></a>
+                {% endif %}
+                <a class="btn btn-secondary" href="/my">{{ ui_icon('plug', 17) }}<span>{{ _('overview_connections') }}</span></a>
+            </div>
+        </div>
+        <div class="overview-hero__visual" aria-hidden="true">
+            <div class="overview-orbit overview-orbit--one"></div>
+            <div class="overview-orbit overview-orbit--two"></div>
+            <div class="overview-node overview-node--center"><span></span></div>
+            <div class="overview-node overview-node--top"><span></span></div>
+            <div class="overview-node overview-node--right"><span></span></div>
+            <div class="overview-node overview-node--bottom"><span></span></div>
+            <div class="overview-connection overview-connection--one"></div>
+            <div class="overview-connection overview-connection--two"></div>
+            <div class="overview-connection overview-connection--three"></div>
+        </div>
+    </header>
+
+    <section class="overview-metrics" aria-label="{{ _('overview_metrics') }}">
+        <article class="card overview-metric-card">
+            <div class="overview-metric-card__icon">{{ ui_icon('server', 19) }}</div>
+            <div><div class="overview-metric-card__label">{{ _('overview_servers') }}</div><strong>{{ overview_server_count }}</strong></div>
+        </article>
+        <article class="card overview-metric-card">
+            <div class="overview-metric-card__icon">{{ ui_icon('plug', 19) }}</div>
+            <div><div class="overview-metric-card__label">{{ _('overview_connections') }}</div><strong>{{ overview_connections_count }}</strong></div>
+        </article>
+        <article class="card overview-metric-card">
+            <div class="overview-metric-card__icon">{{ ui_icon('network', 19) }}</div>
+            <div><div class="overview-metric-card__label">{{ _('overview_active_protocols') }}</div><strong>{{ overview_protocols_count }}</strong></div>
+        </article>
+        {% if overview_is_privileged %}
+        <article class="card overview-metric-card">
+            <div class="overview-metric-card__icon">{{ ui_icon('users', 19) }}</div>
+            <div><div class="overview-metric-card__label">{{ _('overview_users') }}</div><strong>{{ overview_users_count }}</strong></div>
+        </article>
+        {% endif %}
+    </section>
+
+    <div class="overview-content-grid overview-services">
+        <section class="card overview-status-card" aria-labelledby="overviewStatusTitle">
+            <div class="overview-section-heading">
+                <div>
+                    <div class="overview-eyebrow">{{ _('overview_status_eyebrow') }}</div>
+                    <h2 id="overviewStatusTitle">{{ _('overview_server_status') }}</h2>
+                </div>
+                {% if overview_is_privileged %}<a class="overview-section-link" href="/servers">{{ _('overview_view_all') }} {{ ui_icon('chevron-down', 15) }}</a>{% endif %}
+            </div>
+            {% if overview_is_privileged and overview_servers %}
+            <div class="overview-server-list">
+                {% for server in overview_servers %}
+                <a class="overview-server-row" href="/server/{{ server.index }}">
+                    <span class="overview-server-row__status{% if not server.configured %} is-muted{% endif %}" aria-hidden="true"></span>
+                    <span class="overview-server-row__main"><strong>{{ server.name }}</strong><small>{{ server.host or _('overview_host_not_set') }}</small></span>
+                    <span class="overview-server-row__meta">{% if server.configured %}{{ server.protocols_count }} {{ _('overview_protocols_short') }}{% else %}{{ _('overview_not_configured') }}{% endif %}</span>
+                    {{ ui_icon('chevron-down', 16) }}
+                </a>
+                {% endfor %}
+            </div>
+            {% elif overview_is_privileged %}
+            <div class="overview-empty-state">
+                {{ ui_icon('server', 22) }}
+                <strong>{{ _('overview_no_servers') }}</strong>
+                <span>{{ _('overview_no_servers_desc') }}</span>
+                <a class="btn btn-primary btn-sm" href="/servers/new">{{ _('add_server') }}</a>
+            </div>
+            {% else %}
+            <div class="overview-empty-state overview-empty-state--compact">
+                {{ ui_icon('activity', 22) }}
+                <strong>{{ _('overview_user_status_title') }}</strong>
+                <span>{{ _('overview_user_status_desc') }}</span>
+            </div>
+            {% endif %}
+        </section>
+
+        <section class="card overview-quick-actions" aria-labelledby="overviewActionsTitle">
+            <div class="overview-eyebrow">{{ _('overview_actions_eyebrow') }}</div>
+            <h2 id="overviewActionsTitle">{{ _('overview_quick_actions') }}</h2>
+            <div class="overview-action-list">
+                {% if overview_is_privileged %}
+                <a href="/servers" class="overview-action-link">{{ ui_icon('server', 18) }}<span>{{ _('nav_servers') }}</span>{{ ui_icon('chevron-down', 15) }}</a>
+                <a href="/monitor" class="overview-action-link">{{ ui_icon('activity', 18) }}<span>{{ _('server_load_button') }}</span>{{ ui_icon('chevron-down', 15) }}</a>
+                {% endif %}
+                <a href="/my" class="overview-action-link">{{ ui_icon('plug', 18) }}<span>{{ _('nav_connections') }}</span>{{ ui_icon('chevron-down', 15) }}</a>
+                {% if current_user.role == 'admin' %}
+                <a href="/settings" class="overview-action-link">{{ ui_icon('settings', 18) }}<span>{{ _('nav_settings') }}</span>{{ ui_icon('chevron-down', 15) }}</a>
+                {% endif %}
+            </div>
+        </section>
+    </div>
+</section>
+{% endblock %}
