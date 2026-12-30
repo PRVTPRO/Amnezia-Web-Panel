@@ -142,13 +142,14 @@ class EgressHelpersTests(unittest.TestCase):
 
     def test_probe_containers_lists_the_vpn_protocols(self):
         server = {'protocols': {'xray': {'container_name': 'amnezia-xray'},
+                                'naive': {'container_name': 'amnezia-naive'},
                                 'nginx': {'container_name': 'amnezia-nginx'},
                                 'awg': {'container_name': 'amnezia-awg'},
                                 'awg2__1': {'container_name': 'amnezia-awg2'},
                                 'wireguard': {'container_name': 'amnezia-wireguard'}}}
         self.assertEqual(panel._egress_probe_containers(server),
-                         ['amnezia-xray', 'amnezia-awg', 'amnezia-awg2',
-                          'amnezia-wireguard'])
+                         ['amnezia-xray', 'amnezia-naive', 'amnezia-awg',
+                          'amnezia-awg2', 'amnezia-wireguard'])
 
     def test_snat_rules_own_everything_inside_docker_subnets(self):
         ssh = make_ssh(BRIDGE_SCRIPT)
@@ -297,6 +298,16 @@ class EgressEndpointTests(unittest.TestCase):
                          ['172.17.0.0/16', '172.18.0.0/16'])
         # only the managed /24 SNAT counts as a panel rule
         self.assertEqual(len(state['snat_rules']), 1)
+
+    def test_status_checks_naive_when_it_is_the_only_vpn(self):
+        self.data['servers'][0]['protocols'] = {
+            'naive': {'container_name': 'amnezia-naive'}}
+        self.data['servers'][0]['egress_ip'] = '198.51.100.7'
+        state = panel.api_ipv4_status(self.request(), 0)
+        self.assertTrue(state['container_ok'])
+        self.assertEqual(state['container_egress_ip'], '198.51.100.7')
+        self.assertTrue(any('docker exec amnezia-naive' in command
+                            for command in self.ssh.calls))
 
     def test_apply_replaces_a_stale_rule(self):
         result = asyncio.run(panel.api_ipv4_egress(
@@ -448,6 +459,26 @@ class IngressTests(unittest.TestCase):
             protocol_type='awg', ingress_ip='192.0.2.1')
         # the shared self-steal network is xray's concern only
         self.assertEqual(provisioned, [['amnezia-xray']])
+
+    def test_recreate_covers_naive(self):
+        data = state()
+        data['servers'][0]['protocols'] = {
+            'naive': {'container_name': 'amnezia-naive', 'port': 443}}
+        data['servers'][0]['ingress_ip'] = '192.0.2.1'
+        manager = Mock()
+        with patch.object(panel, 'load_data', return_value=data), \
+             patch.object(panel, '_check_admin', lambda request: True), \
+             patch.object(panel, '_install_ops_load', Mock()), \
+             patch.object(panel, '_install_running', Mock(return_value=False)), \
+             patch.object(panel, 'get_ssh', return_value=make_ssh(BRIDGE_SCRIPT)), \
+             patch.object(panel, 'get_protocol_manager', return_value=manager), \
+             patch.object(panel, '_ensure_selfsteal_network') as provision:
+            result = asyncio.run(
+                panel.api_ipv4_ingress_recreate(self.request(), 0))
+        self.assertEqual(result['recreated'], ['naive'])
+        manager.recreate_container.assert_called_once_with(
+            ingress_ip='192.0.2.1')
+        provision.assert_not_called()
 
 
 class AwgRecreateDanceTests(unittest.TestCase):
@@ -684,6 +715,7 @@ class ContainerRunCmdTests(unittest.TestCase):
         manager.image_name = 'amneziavpn/amnezia-xray'
         manager._config_dir = lambda: '/opt/amnezia/xray'
         manager._get_server_json = lambda: {}
+        manager._uses_cdn_certificate = lambda: False
         return manager
 
     def test_without_binding_ports_publish_on_all_addresses(self):

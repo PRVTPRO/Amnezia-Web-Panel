@@ -166,7 +166,8 @@ class ManagerAutoSyncTests(unittest.TestCase):
         out = mgr.get_client_config('awg3', 'peer', 'vpn.example.com',
                                     '55424', public_port='443')
         self.assertIn('Endpoint = vpn.example.com:443', out)
-        self.assertIn('I1 = <r 2><b 0x2222>', out)
+        self.assertIn('I1 = <r 2><b 0x1111>', out)
+        self.assertIn('ContentPaddingAddition = 8-24', out)
         self.assertIn('PublicKey = NEWSERVERPUB', out)
         self.assertIn('PresharedKey = NEWPSK', out)
         self.assertIn('Address = 10.8.1.6/32', out)
@@ -175,6 +176,27 @@ class ManagerAutoSyncTests(unittest.TestCase):
         # The stored customConfig is not mutated by serving the synced copy.
         self.assertIn('Endpoint = 192.0.2.10:55424',
                       mgr._get_clients_table('awg3')[0]['userData']['customConfig'])
+
+    def test_awg_export_keeps_profile_packets_and_external_port(self):
+        mgr = self.make_awg()
+        row = mgr._get_clients_table('awg3')[0]
+        saved = OLD_CONFIG.replace('I1 = <r 2><b 0x1111>\n',
+                                   'I1 = <r 2><b 0x1111>\nI2 = <r 24>\n')
+        saved = saved.replace('192.0.2.10:55424', 'vpn.example.com:5056')
+        row['userData']['customConfig'] = saved
+        mgr._get_clients_table = lambda proto: [row]
+        mgr._get_awg_params_from_config = lambda proto: {
+            'port': '3479', 'junk_packet_count': '10',
+        }
+
+        out = mgr.get_client_config('awg3', 'peer', 'vpn.example.com', '3479')
+
+        self.assertIn('I1 = <r 2><b 0x1111>\n', out)
+        self.assertIn('I2 = <r 24>\n', out)
+        self.assertIn('Endpoint = vpn.example.com:5056\n', out)
+        self.assertIn('Jc = 10\n', out)
+        self.assertIn('PublicKey = NEWSERVERPUB\n', out)
+        self.assertEqual(row['userData']['customConfig'], saved)
 
     def test_wireguard_get_client_config_autosyncs_old_custom_config(self):
         old = ('[Interface]\nAddress = 10.8.1.6/32\n'

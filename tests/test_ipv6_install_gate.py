@@ -219,6 +219,14 @@ class NonAwgInstallGateTests(InstallGateBase):
                 # Никакого ipv6_preference в чужой установщик не уходит.
                 self.assertNotIn('ipv6_preference', manager.calls[0])
 
+    def test_naive_install_receives_the_saved_ingress_ip(self):
+        self.write_server(base_server(
+            ipv6_new_instances=True, ingress_ip='192.0.2.10'))
+        manager = self._patches_without_probe()
+        res = self.install(self.admin(), 'naive')
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(manager.calls[0]['ingress_ip'], '192.0.2.10')
+
 
 if __name__ == '__main__':
     unittest.main()

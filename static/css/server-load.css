@@ -23,7 +23,26 @@
     50% { box-shadow: 0 0 0 4px transparent; }
 }
 
-/* ===== Modal shell ===== */
+/* ===== Monitor page shell ===== */
+.server-load-page__header {
+    align-items: flex-start;
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-card);
+    padding-block: var(--space-md);
+}
+
+.server-load-page__header .page-header__title {
+    font-size: var(--text-xl);
+}
+.server-load-page__footer {
+    margin-top: var(--space-md);
+    padding-top: var(--space-md);
+    border-top: 1px solid var(--border-color);
+}
+
+/* ===== Legacy modal shell (kept for compatibility with embedded consumers) ===== */
 .modal.server-load-modal {
     display: flex;
     flex-direction: column;

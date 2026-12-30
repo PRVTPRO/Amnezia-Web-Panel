@@ -54,3 +54,23 @@ jobs:
             if not result.wasSuccessful():
                 raise SystemExit(1)
         PY
+
+  naive-core:
+    name: Build NaiveProxy core
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Build sing-box with the production build tags
+      run: |
+        docker build --pull --progress=plain \
+          -t amnezia-naive-sing-box:ci \
+          -f protocol_naive/Dockerfile protocol_naive
+
+    - name: Verify the core and optional APIs
+      run: |
+        docker run --rm amnezia-naive-sing-box:ci version | tee version.txt
+        grep -q 'with_gvisor' version.txt
+        grep -q 'with_wireguard' version.txt
+        grep -q 'with_v2ray_api' version.txt

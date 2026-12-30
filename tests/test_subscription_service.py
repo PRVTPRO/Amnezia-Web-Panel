@@ -100,9 +100,22 @@ class SubscriptionPathTests(unittest.TestCase):
     def test_settings_defaults(self):
         self.assertEqual(panel.subscription_settings({'settings': {}}),
                          {'enabled': False, 'server_uid': None, 'path': 'sub',
-                          'name': '', 'include_awg': False})
+                          'name': '', 'include_awg': False,
+                          'update_interval_hours': 6})
         # AmneziaWG is opt-in: nothing stored means off.
         self.assertFalse(panel.subscription_settings(state())['include_awg'])
+
+    def test_update_interval_defaults_to_six_and_accepts_zero(self):
+        data = state()
+        data['settings'] = {'subscription': {'update_interval_hours': 0}}
+        self.assertEqual(panel.subscription_settings(data)['update_interval_hours'], 0)
+        data['settings']['subscription']['update_interval_hours'] = 12
+        self.assertEqual(panel.subscription_settings(data)['update_interval_hours'], 12)
+        for invalid in (None, True, -1, 8761, 1.5, 'garbage'):
+            with self.subTest(invalid=invalid):
+                data['settings']['subscription']['update_interval_hours'] = invalid
+                self.assertEqual(
+                    panel.subscription_settings(data)['update_interval_hours'], 6)
 
     def test_nginx_server_requires_an_nginx_protocol(self):
         data = state()
@@ -171,25 +184,41 @@ class UserinfoTests(unittest.TestCase):
                       block)
         self.assertIn('profile-title "My VPN"', block)
         self.assertNotIn('if ($http_user_agent', block)
+        self.assertIn('location = /sub/' + 't' * 32 + '.shadowrocket', block)
+        self.assertEqual(block.count('try_files $uri =404;'), 2)
         self.assertIn('try_files $uri$panel_subscription_suffix =404;', block)
         self.assertIn('add_header Cache-Control "no-store" always;', block)
-        self.assertIn('add_header Vary "User-Agent" always;', block)
-        # generic fallback location still present for unknown tokens
-        self.assertIn('location /sub/', block)
-        # exactly one exact-match location per entry
-        self.assertEqual(block.count('location = /sub/'), 1)
+        self.assertEqual(block.count('add_header Vary "User-Agent" always;'), 1)
+        # Unknown tokens use the same bare 404 as ordinary unknown pages.
+        generic = block.split('location /sub/ {', 1)[1]
+        self.assertNotIn('add_header', generic)
+        self.assertNotIn('profile-title', generic)
+        # Ordinary and Shadowrocket URLs are separate exact locations.
+        self.assertEqual(block.count('location = /sub/'), 2)
 
     def test_config_entries_cover_users_with_tokens_and_targets(self):
         data = state()
-        data['users'][0]['sub_token'] = 't' * 32
+        data['users'][0]['sub_token'] = 'a' * 32
         data['users'][0]['traffic_used'] = 450
         entries = panel._subscription_config_entries(data)
         self.assertEqual(len(entries), 1)
-        self.assertEqual(entries[0][0], 't' * 32)
+        self.assertEqual(entries[0][0], 'a' * 32)
         self.assertIn('download=450', entries[0][1])
+        data['users'][0]['sub_token'] = 'not-a-valid-token'
+        self.assertEqual(panel._subscription_config_entries(data), [])
+        data['users'][0]['sub_token'] = 'a' * 32
         # a user without xray targets is not listed even with a token
         data['user_connections'] = []
         self.assertEqual(panel._subscription_config_entries(data), [])
+
+    def test_config_block_carries_the_selected_update_interval(self):
+        entries = [('t' * 32, 'upload=0')]
+        for interval in (0, 12):
+            with self.subTest(interval=interval):
+                block = panel._subscription_config_block(
+                    'sub', 'My VPN', entries, update_interval_hours=interval)
+                header = f'add_header profile-update-interval "{interval}" always;'
+                self.assertEqual(block.count(header), 2)
 
 
 class SubscriptionTokenTests(unittest.TestCase):
@@ -538,7 +567,9 @@ class SubscriptionConfigTests(unittest.TestCase):
 
     def test_inject_replace_and_remove_are_idempotent(self):
         base = self._base_config()
-        injected = panel._apply_subscription_config_text(base, 'sub', 'My VPN')
+        entries = [('t' * 32, 'upload=0')]
+        injected = panel._apply_subscription_config_text(
+            base, 'sub', 'My VPN', entries=entries)
         self.assertIn('location /sub/', injected)
         self.assertIn('map $http_user_agent $panel_subscription_suffix {', injected)
         self.assertIn('~*Shadowrocket ".shadowrocket";', injected)
@@ -547,13 +578,13 @@ class SubscriptionConfigTests(unittest.TestCase):
         self.assertNotIn('if ($http_user_agent', injected)
         self.assertIn('add_header profile-title "My VPN" always;', injected)
         self.assertIn('profile-update-interval "6"', injected)
+        self.assertEqual(injected.count('server_tokens off;'), 2)
         self.assertEqual(panel._apply_subscription_config_text(
-            injected, 'sub', 'My VPN'), injected)
+            injected, 'sub', 'My VPN', entries=entries), injected)
 
         replaced = panel._apply_subscription_config_text(
-            injected, 'sub2', panel._subscription_profile_title('Другое имя'))
-        self.assertEqual(replaced.count(
-            'map $http_user_agent $panel_subscription_suffix {'), 1)
+            injected, 'sub2', panel._subscription_profile_title('Другое имя'),
+            entries=entries)
         self.assertNotIn('location /sub/', replaced)
         self.assertIn('location /sub2/', replaced)
         title = 'profile-title "base64:'
@@ -568,14 +599,86 @@ class SubscriptionConfigTests(unittest.TestCase):
         self.assertNotIn('$panel_subscription_suffix', removed)
         self.assertEqual(removed, base)
 
+    def test_ordinary_url_selects_the_shadowrocket_naive_payload(self):
+        token = 'a' * 32
+        injected = panel._apply_subscription_config_text(
+            self._base_config(), 'sub', 'My VPN',
+            entries=[(token, 'upload=0')])
+        ordinary = injected.split(
+            f'location = /sub/{token} ' + '{', 1)[1].split('}', 1)[0]
+        shadowrocket = injected.split(
+            f'location = /sub/{token}.shadowrocket ' + '{', 1)[1].split('}', 1)[0]
+        generic = injected.split('location /sub/ {', 1)[1]
+        self.assertIn('try_files $uri$panel_subscription_suffix =404;', ordinary)
+        self.assertIn('add_header Vary "User-Agent" always;', ordinary)
+        self.assertIn('try_files $uri =404;', shadowrocket)
+        self.assertNotIn('$panel_subscription_suffix', shadowrocket)
+        self.assertNotIn('$panel_subscription_suffix', generic)
+        self.assertNotIn('add_header', generic)
+
+    def test_injection_replaces_the_update_interval(self):
+        entries = [('t' * 32, 'upload=0')]
+        injected = panel._apply_subscription_config_text(
+            self._base_config(), 'sub', 'My VPN', entries=entries,
+            update_interval_hours=0)
+        self.assertEqual(injected.count('profile-update-interval "0"'), 2)
+        replaced = panel._apply_subscription_config_text(
+            injected, 'sub', 'My VPN', entries=entries, update_interval_hours=12)
+        self.assertNotIn('profile-update-interval "0"', replaced)
+        self.assertEqual(replaced.count('profile-update-interval "12"'), 2)
+
+    def test_existing_mask_is_hardened_without_spa_fallback(self):
+        legacy = self._base_config().replace(
+            'server_tokens off;', 'server_tokens on;').replace(
+            'try_files $uri $uri/ =404;', 'try_files $uri $uri/ /index.html;')
+        hardened = panel._apply_subscription_config_text(
+            legacy, 'sub', 'My VPN', entries=[('t' * 32, 'upload=0')])
+        self.assertNotIn('server_tokens on;', hardened)
+        self.assertNotIn('/index.html;', hardened)
+        self.assertEqual(hardened.count('server_tokens off;'), 2)
+        generic = hardened.split('location /sub/ {', 1)[1]
+        self.assertNotIn('add_header', generic)
+        self.assertIn('try_files $uri =404;', generic)
+
     def test_injection_targets_the_last_server_block(self):
         injected = panel._apply_subscription_config_text(
             self._base_config(), 'sub', 'My VPN')
         # The managed location must live inside the 443 server block
         # (after its location /), not after the final brace.
         self.assertLess(injected.index('location /sub/'),
-                        injected.rindex('try_files $uri $uri/ /index.html;') + 200)
+                        injected.rindex('try_files $uri $uri/ =404;') + 200)
         self.assertTrue(injected.rstrip().endswith('}'))
+
+
+class FakeBatch:
+    """Batch contract double; wire-level behavior is tested separately."""
+    def __init__(self, case):
+        self.case = case
+        self.changed = 0
+
+    def stage(self, token, payload, shadowrocket_payload):
+        root = f'{NginxManager.HTML_DIR}/sub'
+        files = {token: payload, token + '.shadowrocket': shadowrocket_payload}
+        unchanged = all(self.case.files.get(name) == content
+                        for name, content in files.items())
+        for name, content in files.items():
+            if self.case.files.get(name) != content:
+                self.case.uploads.append((content, f'{root}/{name}'))
+                self.case.files[name] = content
+                self.changed += 1
+        return unchanged
+
+    def commit(self, valid_tokens=None):
+        removed = 0
+        if valid_tokens is not None:
+            for name in list(self.case.files):
+                token = name.removesuffix('.shadowrocket')
+                if token not in valid_tokens:
+                    self.case.sudo.append(f'rm -f {NginxManager.HTML_DIR}/sub/{name}')
+                    del self.case.files[name]
+                    removed += 1
+        changed, self.changed = self.changed, 0
+        return {'changed': changed, 'removed': removed}
 
 
 class AutoPushTests(unittest.TestCase):
@@ -584,11 +687,20 @@ class AutoPushTests(unittest.TestCase):
         self.uploads = []
         self.saved = []
         self.sudo = []
+        self.files = {}
         self.ssh = Mock()
         self.ssh.upload_file_sudo = lambda content, path, mode=None: self.uploads.append((content, path))
         self.ssh.run_sudo_command = lambda *a, **k: (
             self.sudo.append(a[0] if a else '') or ('', '', 0))
         self.ssh.run_command = lambda *a, **k: ('', '', 0)
+        for target, replacement in (
+                ('_open_subscription_batch', lambda *a: (self.ssh, FakeBatch(self))),
+                ('_persist_subscription_results',
+                 lambda results: self.saved.append(results) or len(results)),
+                ('_apply_subscription_config', Mock(return_value=True))):
+            patcher = patch.object(panel, target, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_auto_push_writes_file_and_caches_the_url(self):
         self.data['settings'] = {'subscription': {
@@ -703,6 +815,8 @@ class AutoPushTests(unittest.TestCase):
         # a real token: the prune only removes files named like one
         token = panel.ensure_subscription_token(user)
         user['sub_url'] = f'https://mask.example/sub/{token}'
+        self.files[token] = 'b2xk'
+        self.files[token + '.shadowrocket'] = 'b2xk'
         self.data['settings'] = {'subscription': {
             'enabled': True, 'server_uid': 'mask', 'path': 'sub',
             'include_awg': False}}
@@ -881,8 +995,11 @@ class SubscriptionEndpointsTests(unittest.TestCase):
             panel.api_subscription_settings_save(
                 self.request(),
                 panel.SubscriptionSettingsRequest(enabled=False, path='sub',
-                                                  include_awg=True))
+                                                  include_awg=True,
+                                                  update_interval_hours=0))
         self.assertTrue(panel.subscription_settings(data)['include_awg'])
+        self.assertEqual(
+            panel.subscription_settings(data)['update_interval_hours'], 0)
         # a request that says nothing about it leaves it off
         data = state()
         with patch.object(panel, 'load_data', return_value=data), \
@@ -891,6 +1008,8 @@ class SubscriptionEndpointsTests(unittest.TestCase):
             panel.api_subscription_settings_save(
                 self.request(), panel.SubscriptionSettingsRequest(enabled=False, path='sub'))
         self.assertFalse(panel.subscription_settings(data)['include_awg'])
+        self.assertEqual(
+            panel.subscription_settings(data)['update_interval_hours'], 6)
 
     def test_status_reports_the_amneziawg_choice(self):
         data = opt_in(state())
@@ -1022,6 +1141,17 @@ class SubscriptionSettingsTemplateTests(unittest.TestCase):
         self.assertIn('Shadowrocket: ${row.shadowrocket_url}', source)
         self.assertIn('shadowrocket_url: u.shadowrocket_url', source)
 
+    def test_the_update_interval_is_editable_and_saved(self):
+        source = (Path(__file__).resolve().parents[1]
+                  / 'templates' / 'settings.html').read_text(encoding='utf-8')
+        field = source.index('id="subUpdateInterval"')
+        self.assertIn('min="0"', source[field:field + 200])
+        self.assertIn('value="{{ subscription_settings.update_interval_hours }}"',
+                      source[field:field + 300])
+        self.assertLess(source.index('id="subFields"'), field)
+        self.assertIn("update_interval_hours: parseInt(document.getElementById('subUpdateInterval').value || '6', 10)",
+                      source)
+
 
 class SettingsPageRenderTests(unittest.TestCase):
     """The real /settings page: a Jinja mistake in the option would otherwise
@@ -1037,7 +1167,7 @@ class SettingsPageRenderTests(unittest.TestCase):
         panel.DATA_FILE, panel._conn_monitor_started = self._saved
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _render_subscription_block(self, include_awg):
+    def _render_subscription_block(self, include_awg, update_interval_hours=6):
         data = {
             'servers': [dict(name='mask-node', host='198.51.100.9', ssh_port=22,
                              username='root', password='x', private_key='',
@@ -1048,7 +1178,8 @@ class SettingsPageRenderTests(unittest.TestCase):
             'user_connections': [],
             'settings': {'subscription': {
                 'enabled': True, 'server_uid': 'mask', 'path': 'sub',
-                'name': 'My VPN', 'include_awg': include_awg}},
+                'name': 'My VPN', 'include_awg': include_awg,
+                'update_interval_hours': update_interval_hours}},
         }
         with open(panel.DATA_FILE, 'w', encoding='utf-8') as f:
             json.dump(data, f)
@@ -1061,7 +1192,7 @@ class SettingsPageRenderTests(unittest.TestCase):
         html = page.text
         self.assertIn('Subscriptions (Xray / NaiveProxy / AmneziaWG)', html)
         block = html[html.index('id="subFields"'):]
-        return block[:block.index('id="subName"')]
+        return block[:block.index('id="subServer"')]
 
     def test_the_option_renders_checked_only_when_it_is_on(self):
         catalogue = json.loads((Path(__file__).resolve().parents[1]
@@ -1078,6 +1209,13 @@ class SettingsPageRenderTests(unittest.TestCase):
                 self.assertLess(label, hint)
                 self.assertNotIn('{{', block)
                 self.assertNotIn('{%', block)
+
+    def test_the_update_interval_renders_including_zero(self):
+        for interval in (0, 12):
+            with self.subTest(interval=interval):
+                block = self._render_subscription_block(False, interval)
+                field = block.index('id="subUpdateInterval"')
+                self.assertIn(f'value="{interval}"', block[field:field + 200])
 
 
 if __name__ == '__main__':

@@ -7342,9 +7342,9 @@ PersistentKeepalive = 25
         ud = client.get('userData', {})
         if ud.get('customConfig'):
             # Old saved configs keep server-owned fields stale after the
-            # instance changes (public endpoint, per-instance I1/AWG3 params,
-            # server keys). Refresh only those fields before serving the key;
-            # the stored customConfig itself stays intact.
+            # instance changes. Keep each profile's packet templates and
+            # forwarded port unless an instance-wide public port is set.
+            legacy = self._base_protocol(protocol_type) == self.AWG_LEGACY
             awg_params = None
             try:
                 awg_params = self._get_awg_params_from_config(protocol_type)
@@ -7355,8 +7355,6 @@ PersistentKeepalive = 25
             awg_fields = None
             if awg_params is not None:
                 awg_fields = []
-                legacy = (self._base_protocol(protocol_type) ==
-                          self.AWG_LEGACY)
                 for param_key, config_key in AWG_CLIENT_CONFIG_FIELDS:
                     val = awg_params.get(param_key)
                     if not val:
@@ -7381,7 +7379,9 @@ PersistentKeepalive = 25
                 ud['customConfig'], endpoint=endpoint,
                 server_pub_key=server_pub_key, psk=psk,
                 awg_fields=awg_fields,
-                awg_managed_keys=AWG_CLIENT_CONFIG_MANAGED)
+                awg_managed_keys=AWG_CLIENT_CONFIG_MANAGED,
+                preserve_awg_keys=() if legacy else SPECIAL_JUNK_KEYS,
+                preserve_endpoint_port=not public_port)
             return split_tunnel.apply_to_config(
                 warp_fix_saved_config(synced, warp_ctx))
         client_priv_key = ud.get('clientPrivateKey', '')
