@@ -934,7 +934,7 @@ ssh_trust.configure(DATA_FILE)
 smartroute_review.configure(DATA_FILE)
 # Client configs read the bypass list from whatever DATA_FILE is at call time.
 split_tunnel.configure(lambda: DATA_FILE)
-CURRENT_VERSION = "v1.8.25"
+CURRENT_VERSION = "v1.9.0"
 
 # Authoritative operational state for WARP lives outside data.json: dozens of
 # panel writers save their own snapshots and would overwrite it.
@@ -1183,6 +1183,7 @@ def load_data():
         'logo': '❤️',
         'subtitle': 'Web Panel'
     })
+    settings.setdefault('christmas', {'enabled': True})
     settings.setdefault('sync', {
         'remnawave_url': '',
         'remnawave_api_key': '',
@@ -4298,6 +4299,7 @@ def tpl(request, template, **kwargs):
         'default_protocol_labels': {p: protocol_display_name(p) for p in BASE_PROTOCOLS},
         'protocol_short_name': protocol_short_name,
         'site_settings': data.get('settings', {}).get('appearance', {}),
+        'holiday_settings': data.get('settings', {}).get('christmas', {'enabled': True}),
         'captcha_settings': data.get('settings', {}).get('captcha', {}),
         'telegram_settings': data.get('settings', {}).get('telegram', {}),
         'bot_running': tg_bot.is_running(),
@@ -4846,6 +4848,10 @@ class AppearanceSettings(BaseModel):
     subtitle: str = 'Web Panel'
 
 
+class ChristmasSettings(BaseModel):
+    enabled: bool = True
+
+
 class SyncSettings(BaseModel):
     remnawave_url: str = ''
     remnawave_api_key: str = ''
@@ -4954,6 +4960,7 @@ class PanelAccessSettings(BaseModel):
 
 class SaveSettingsRequest(BaseModel):
     appearance: AppearanceSettings
+    christmas: ChristmasSettings = Field(default_factory=ChristmasSettings)
     sync: SyncSettings
     captcha: CaptchaSettings
     ssh_jump: SSHJumpSettings = SSHJumpSettings()
@@ -19841,6 +19848,7 @@ async def _save_settings(request: Request, payload: SaveSettingsRequest):
     data = load_data()
     settings = data.setdefault('settings', {})
     settings['appearance'] = payload.appearance.dict()
+    settings['christmas'] = payload.christmas.dict()
     settings['sync'] = payload.sync.dict()
     settings['captcha'] = payload.captcha.dict()
     jump_host_uid = (payload.ssh_jump.jump_host_uid or '').strip()

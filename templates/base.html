@@ -20,6 +20,8 @@
     <script src="/static/js/qrcode.min.js"></script>
     <script src="/static/js/searchable-select.js" defer></script>
     <script src="/static/js/peer-queue.js" defer></script>
+    <script>document.documentElement.dataset.christmasMode = {{ ('on' if holiday_settings.enabled else 'off') | tojson }};</script>
+    <script src="/static/js/christmas.js?v={{ static_v }}" defer></script>
     {% block head_extra %}{% endblock %}
     <style>
 /* Lifecycle fence (#341): an unknown SSH outcome blocks managed

@@ -2130,5 +2130,9 @@
   "users_no_change": "Aucun changement",
   "users_confirm_delete": "Supprimer les utilisateurs sélectionnés ? Cette action est irréversible.",
   "users_connection_first": "Première connexion liée",
-  "users_connection_last": "Dernière connexion liée"
+  "users_connection_last": "Dernière connexion liée",
+  "christmas_title": "Joyeux Noël",
+  "christmas_enabled": "Activer le mode Nouvel An",
+  "christmas_description": "Ajoute une décoration festive légère dans tout le panneau.",
+  "christmas_snow_description": "La neige est purement décorative et ne modifie pas les données."
 }

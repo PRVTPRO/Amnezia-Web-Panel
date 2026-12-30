@@ -2130,5 +2130,9 @@
   "users_no_change": "不更改",
   "users_confirm_delete": "删除所选用户？此操作无法撤销。",
   "users_connection_first": "首次关联连接",
-  "users_connection_last": "最近关联连接"
+  "users_connection_last": "最近关联连接",
+  "christmas_title": "圣诞快乐",
+  "christmas_enabled": "启用新年模式",
+  "christmas_description": "为整个面板添加轻кую节日装饰。",
+  "christmas_snow_description": "降雪仅用于装饰，不会更改面板数据。"
 }

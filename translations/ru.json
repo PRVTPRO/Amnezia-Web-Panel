@@ -2130,5 +2130,9 @@
   "users_no_change": "Не менять",
   "users_confirm_delete": "Удалить выбранных пользователей? Это действие нельзя отменить.",
   "users_connection_first": "Первое подключённое соединение",
-  "users_connection_last": "Последнее подключённое соединение"
+  "users_connection_last": "Последнее подключённое соединение",
+  "christmas_title": "Merry Christmas",
+  "christmas_enabled": "Включить новогодний режим",
+  "christmas_description": "Добавляет лёгкое праздничное оформление на все разделы панели.",
+  "christmas_snow_description": "Снег носит только декоративный характер и не изменяет данные панели."
 }
