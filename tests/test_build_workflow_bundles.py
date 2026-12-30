@@ -100,6 +100,7 @@ class BuildWorkflowBundleTests(unittest.TestCase):
             with self.subTest(job=job):
                 self.assertEqual(spec['uses'], f'./.github/workflows/{filename}')
                 self.assertIn('workflow_call', workflow[True])  # YAML 1.1 parses "on" as True.
+                self.assertEqual(spec['if'], "startsWith(github.ref, 'refs/tags/v')")
                 self.assertNotIn('continue-on-error', spec)
                 self.assertIn(job, self.jobs['docker']['needs'])
                 self.assertIn(f"needs.{job}.result == 'success'", self.jobs['docker']['if'])
@@ -107,6 +108,8 @@ class BuildWorkflowBundleTests(unittest.TestCase):
         self.assertIn("needs.build.result == 'success'", self.jobs['docker']['if'])
         self.assertEqual(set(self.jobs['release']['needs']), {'build', 'docker', *test_workflows})
         self.assertEqual(self.jobs['release']['if'], "startsWith(github.ref, 'refs/tags/v')")
+        for job in ('docker', 'release'):
+            self.assertNotIn('continue-on-error', self.jobs[job])
 
     def test_archive_checker_parses_posix_and_windows_listings(self):
         names = sorted(path.name for path in RKN_DIR.iterdir()
@@ -120,7 +123,9 @@ class BuildWorkflowBundleTests(unittest.TestCase):
             f" 123, 1, 1, 1, 'b', 'scripts\\\\rknblock\\\\{name}'"
             for name in names
         ]
-        for listing in ('\n'.join(posix_lines), '\n'.join(windows_lines)):
+        brief_lines = [f'scripts/rknblock/{name}' for name in names]
+        for lines in (posix_lines, windows_lines, brief_lines):
+            listing = '\n'.join(lines)
             entries = checker.archive_entries(listing)
             self.assertIn('scripts/rknblock/rkn-extra-block.sh', entries)
             self.assertEqual(checker.missing_entries(listing, RKN_DIR), [])
