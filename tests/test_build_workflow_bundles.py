@@ -103,7 +103,9 @@ class BuildWorkflowBundleTests(unittest.TestCase):
                 self.assertNotIn('continue-on-error', spec)
                 self.assertIn(job, self.jobs['docker']['needs'])
                 self.assertIn(f"needs.{job}.result == 'success'", self.jobs['docker']['if'])
-        self.assertEqual(set(self.jobs['release']['needs']), {'build', *test_workflows})
+        self.assertIn('build', self.jobs['docker']['needs'])
+        self.assertIn("needs.build.result == 'success'", self.jobs['docker']['if'])
+        self.assertEqual(set(self.jobs['release']['needs']), {'build', 'docker', *test_workflows})
         self.assertEqual(self.jobs['release']['if'], "startsWith(github.ref, 'refs/tags/v')")
 
     def test_archive_checker_parses_posix_and_windows_listings(self):

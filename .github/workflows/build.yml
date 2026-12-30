@@ -119,12 +119,14 @@ jobs:
         path: dist/*
 
   docker:
-    needs: [release-tests, release-rkn-tests]
+    # Keep main-branch images independent; a version tag must pass the full release checks.
+    needs: [build, release-tests, release-rkn-tests]
     if: >-
       ${{
         !cancelled() && github.event_name != 'pull_request' &&
         (!startsWith(github.ref, 'refs/tags/v') ||
-         (needs.release-tests.result == 'success' && needs.release-rkn-tests.result == 'success'))
+         (needs.build.result == 'success' && needs.release-tests.result == 'success' &&
+          needs.release-rkn-tests.result == 'success'))
       }}
     runs-on: ubuntu-latest
 
@@ -214,7 +216,8 @@ jobs:
         } >> "$GITHUB_STEP_SUMMARY"
 
   release:
-    needs: [build, release-tests, release-rkn-tests]
+    # Do not publish the GitHub release if its Docker image failed to publish.
+    needs: [build, release-tests, release-rkn-tests, docker]
 
     # Docker Buildx also uploads *.dockerbuild artifacts by default. Keep the
     # release job scoped to the three binary artifacts produced by `build`.
