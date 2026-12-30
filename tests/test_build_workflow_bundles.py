@@ -1,0 +1,111 @@
+"""PyInstaller builds must bundle the RKN payload the panel reads at runtime.
+
+The panel reads scripts/rknblock from beside __file__ (inside PyInstaller's
+_MEI* extraction directory when frozen). The build workflow must add that
+directory to every platform's binary and verify the built archive; otherwise
+install/repair fails with FileNotFoundError for
+.../scripts/rknblock/rkn-extra-block.sh (issue #520).
+"""
+import importlib.util
+import re
+import unittest
+from pathlib import Path
+
+import yaml
+
+import app as panel
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / '.github' / 'workflows' / 'build.yml'
+RKN_DIR = ROOT / 'scripts' / 'rknblock'
+CHECKER_PATH = ROOT / 'scripts' / 'check_pyinstaller_archive.py'
+
+_spec = importlib.util.spec_from_file_location('check_pyinstaller_archive',
+                                                CHECKER_PATH)
+checker = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(checker)
+
+
+class BuildWorkflowBundleTests(unittest.TestCase):
+    def setUp(self):
+        data = yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))
+        self.steps = {}
+        for job in data.get('jobs', {}).values():
+            for step in job.get('steps', []):
+                name = step.get('name', '')
+                if name.startswith('Build ') or name.startswith('Verify '):
+                    self.steps[name] = step
+
+    def test_rknblock_is_bundled_for_every_platform(self):
+        expected = {
+            'Build Linux': '--add-data "scripts/rknblock:scripts/rknblock"',
+            'Build Windows': '--add-data "scripts/rknblock;scripts/rknblock"',
+            'Build macOS': '--add-data "scripts/rknblock:scripts/rknblock"',
+        }
+        for name, flag in expected.items():
+            self.assertIn(name, self.steps)
+            lines = [re.sub(r'[\\`]\s*$', '', line).strip()
+                     for line in self.steps[name].get('run', '').splitlines()]
+            self.assertIn(flag, lines)
+
+    def test_every_added_data_source_exists(self):
+        for name, step in self.steps.items():
+            if not name.startswith('Build '):
+                continue
+            run = step.get('run', '')
+            for source, _dest in re.findall(
+                    r'--add-data "([^:;"]+)[:;]([^"]+)"', run):
+                self.assertTrue((ROOT / source).exists(),
+                                f'{name}: missing --add-data source {source}')
+
+    def test_rkn_paths_point_to_bundled_dir(self):
+        self.assertEqual(Path(panel.RKN_BLOCK_DIR).resolve(), RKN_DIR.resolve())
+        install = Path(panel.RKN_INSTALL_CMD).resolve()
+        self.assertEqual(install.parent, RKN_DIR.resolve())
+        self.assertEqual(install.name, 'install-rkn-extra.sh')
+
+    def test_runtime_rkn_files_exist_in_repo(self):
+        payload = getattr(panel, 'RKN_PAYLOAD_FILES', panel.RKN_REPAIR_FILES)
+        required = [name for name, _dest, _mode in payload]
+        required.append(Path(panel.RKN_INSTALL_CMD).name)
+        for name in required:
+            self.assertTrue((RKN_DIR / name).is_file(), f'missing {name}')
+
+    def test_built_binary_is_verified_in_ci(self):
+        expected = {
+            'Verify Linux bundle': 'dist/Amnezia-Web-Panel-Linux',
+            'Verify Windows bundle': 'dist/Amnezia-Web-Panel-Windows.exe',
+            'Verify macOS bundle': 'dist/Amnezia-Web-Panel-macOS',
+        }
+        for name, binary in expected.items():
+            self.assertIn(name, self.steps)
+            run = self.steps[name].get('run', '')
+            self.assertIn('scripts/check_pyinstaller_archive.py', run)
+            self.assertIn(binary, run)
+
+    def test_archive_checker_parses_posix_and_windows_listings(self):
+        names = sorted(path.name for path in RKN_DIR.iterdir()
+                       if path.is_file())
+        self.assertTrue(names)
+        posix_lines = [
+            f" 123, 1, 1, 1, 'b', 'scripts/rknblock/{name}'"
+            for name in names
+        ]
+        windows_lines = [
+            f" 123, 1, 1, 1, 'b', 'scripts\\\\rknblock\\\\{name}'"
+            for name in names
+        ]
+        for listing in ('\n'.join(posix_lines), '\n'.join(windows_lines)):
+            entries = checker.archive_entries(listing)
+            self.assertIn('scripts/rknblock/rkn-extra-block.sh', entries)
+            self.assertEqual(checker.missing_entries(listing, RKN_DIR), [])
+
+    def test_archive_checker_reports_missing_entries(self):
+        listing = " 123, 1, 1, 1, 'b', 'scripts/rknblock/other.sh'\n"
+        missing = checker.missing_entries(listing, RKN_DIR)
+        self.assertIn('scripts/rknblock/rkn-extra-block.sh', missing)
+
+
+if __name__ == '__main__':
+    unittest.main()
