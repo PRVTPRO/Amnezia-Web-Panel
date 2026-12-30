@@ -646,6 +646,178 @@ class BatchDisableEnableTests(BatchBase):
         self.assertEqual(ssh.table_write_calls, 0)
         self.assertEqual(ssh.files[config_path('awg')], original)
 
+    async def test_enable_ignores_stale_ips_for_new_and_existing_blocks(self):
+        table = table_rows()
+        # A uses .2 in the config, not C's .4 or B's .3 from stale metadata.
+        table[0]['userData'].update(clientIp='10.8.1.4', allowedIps='10.8.1.3/32')
+        self.write_data(self.base_data())
+        ssh = self.make_ssh(table=table)
+        self.install_ssh(ssh)
+        result = await self.post({
+            'protocol': 'awg', 'action': 'enable', 'client_ids': [KEY_C, KEY_B],
+        })
+        self.assertEqual(self.body(result)['results'], [
+            {'client_id': KEY_C, 'status': 'success'},
+            {'client_id': KEY_B, 'status': 'success'},
+        ])
+        config = ssh.files[config_path('awg')]
+        self.assertIn(f'PublicKey = {KEY_C}\nPresharedKey = {PSK_C}\nAllowedIPs = 10.8.1.4/32', config)
+        self.assertEqual(config.count(f'PublicKey = {KEY_B}'), 1)
+        self.assertEqual(ssh.syncconf_calls, 1)
+
+    async def test_enable_reads_all_allowed_ips_with_inline_comments(self):
+        table = table_rows()
+        table[0]['userData']['clientIp'] = '10.8.1.4'
+        config = server_config().replace('10.8.1.2/32', 'fd42::2/128').replace(
+            f'[Peer]\nPublicKey = {KEY_A}',
+            f'[Peer] # moved\nAllowedIPs = 10.8.1.2/32 # was 10.8.1.4/32\nPublicKey = {KEY_A}# A')
+        self.write_data(self.base_data())
+        ssh = self.make_ssh(table=table, config=config)
+        self.install_ssh(ssh)
+        result = await self.post({'protocol': 'awg', 'action': 'enable', 'client_ids': [KEY_C]})
+        self.assertEqual(self.body(result)['results'][0]['status'], 'success')
+        self.assertIn(KEY_C, ssh.live_peers)
+
+    async def test_enable_keeps_reservation_for_ipv6_only_peer_with_dotted_suffix(self):
+        self.write_data(self.base_data())
+        table = table_rows()
+        table[0]['userData']['clientIp'] = '10.8.1.4'
+        config = server_config().replace('10.8.1.2/32', '64:ff9b::192.0.2.1/128 # was 10.8.1.2')
+        ssh = self.make_ssh(table=table, config=config)
+        self.install_ssh(ssh)
+        before = ssh.files.copy()
+        result = await self.post({'protocol': 'awg', 'action': 'enable', 'client_ids': [KEY_C]})
+        item = self.body(result)['results'][0]
+        self.assertEqual(item['status'], 'failed')
+        self.assertEqual(item['code'], 'address_conflict')
+        self.assertIn('another reservation', item['error'])
+        self.assertEqual(ssh.files, before)
+        self.assertFalse(ssh.uploads)
+        self.assertEqual(ssh.syncconf_calls, 0)
+
+    async def test_enable_rejects_moved_peers_ipv6_before_writes(self):
+        self.write_data(self.base_data())
+        for saved in ('', 'fd42::4'):
+            with self.subTest(saved=saved):
+                table = table_rows()
+                table[0]['userData']['clientIp'] = '10.8.1.4'
+                table[2]['userData']['clientIpv6'] = saved
+                config = server_config().replace(
+                    '10.8.1.2/32', '10.8.1.2/32\nAllowedIPs = FD42:0:0:0:0:0:0:4/128 # retained')
+                if not saved:
+                    config = config.replace('10.8.1.1/24', '10.8.1.1/24, fd42::1/64')
+                ssh = self.make_ssh(table=table, config=config)
+                self.install_ssh(ssh)
+                before = ssh.files.copy()
+                result = await self.post({'protocol': 'awg', 'action': 'enable', 'client_ids': [KEY_C]})
+                item = self.body(result)['results'][0]
+                self.assertEqual(item['status'], 'failed')
+                self.assertEqual(item['code'], 'address_conflict')
+                self.assertRegex(item['error'], 'IPv6.*fd42::4')
+                self.assertEqual(ssh.files, before)
+                self.assertFalse(ssh.uploads)
+                self.assertEqual(ssh.syncconf_calls, 0)
+
+    async def test_enable_rejects_canonical_ipv6_collision_between_inserts(self):
+        table = table_rows()
+        table[2]['userData']['clientIpv6'] = 'fd42::4'
+        table[3]['userData']['clientIpv6'] = 'FD42:0:0:0:0:0:0:4'
+        self.write_data(self.base_data())
+        ssh = self.make_ssh(table=table)
+        self.install_ssh(ssh)
+        result = await self.post({'protocol': 'awg', 'action': 'enable', 'client_ids': [KEY_C, KEY_EXT2]})
+        first, second = self.body(result)['results']
+        self.assertEqual(first['status'], 'success')
+        self.assertEqual(second['status'], 'failed')
+        self.assertEqual(second['code'], 'address_conflict')
+        self.assertIn(KEY_C, ssh.live_peers)
+        self.assertNotIn(KEY_EXT2, ssh.live_peers)
+        self.assertEqual(json.loads(ssh.files[TABLE_PATH])[3], table[3])
+
+    async def test_enable_rejects_only_bandwidth_rules_targeting_restored_ip(self):
+        self.write_data(self.base_data())
+        for target, ip in ((KEY_C, '10.8.1.4'), (KEY_B, '10.8.1.3')):
+            with self.subTest(ip=ip):
+                table = table_rows()
+                table[0]['userData'].update(clientIp=ip, maxSpeed='5', allowedIps='10.8.1.8/32')
+                ssh = self.make_ssh(table=table)
+                self.install_ssh(ssh)
+                result = await self.post({
+                    'protocol': 'awg', 'action': 'enable', 'client_ids': [target, KEY_EXT2],
+                })
+                first, second = self.body(result)['results']
+                self.assertEqual(first['status'], 'failed')
+                self.assertIn(ip, first['error'])
+                self.assertRegex(first['error'], '(?i)(bandwidth|speed limit).*(remove|correct|update)')
+                self.assertEqual(second['status'], 'success')
+                self.assertNotIn(KEY_C, ssh.live_peers)
+                self.assertIn(KEY_EXT2, ssh.live_peers)
+                self.assertEqual(json.loads(ssh.files[TABLE_PATH])[:3], table[:3])
+                self.assertEqual(ssh.tc_calls, 0)
+
+    async def test_enable_rejects_only_another_clients_ipv6_speed_limit(self):
+        self.write_data(self.base_data())
+        for saved in ('', 'fd42::4'):
+            with self.subTest(saved=saved):
+                table = table_rows()
+                table[0]['userData'].update(allowedIps='10.8.1.4/32', maxSpeed='5',
+                                            clientIpv6='FD42:0:0:0:0:0:0:4')
+                table[2]['userData']['clientIpv6'] = saved
+                table[3]['userData'].update(clientIpv6='fd42::8', maxSpeed='3')
+                config = server_config().replace('10.8.1.1/24', '10.8.1.1/24, fd42::1/64')
+                ssh = self.make_ssh(table=table, config=config)
+                self.install_ssh(ssh)
+                result = await self.post({
+                    'protocol': 'awg', 'action': 'enable', 'client_ids': [KEY_C, KEY_EXT2],
+                })
+                first, second = self.body(result)['results']
+                self.assertEqual(first['status'], 'failed')
+                self.assertEqual(first['code'], 'address_conflict')
+                self.assertRegex(first['error'], 'fd42::4.*speed limit.*correct.*clientIpv6')
+                self.assertEqual(second['status'], 'success')
+                self.assertNotIn(KEY_C, ssh.live_peers)
+                self.assertIn(KEY_EXT2, ssh.live_peers)
+                self.assertEqual(json.loads(ssh.files[TABLE_PATH])[:3], table[:3])
+                self.assertEqual(ssh.tc_calls, 0)
+
+    async def test_enable_rejects_occupied_address_with_spaced_cidr(self):
+        self.write_data(self.base_data())
+        config = server_config().replace('10.8.1.2/32', '10.8.1.2/32, 10.8.1.4 /32')
+        ssh = self.make_ssh(config=config)
+        self.install_ssh(ssh)
+        before = ssh.files.copy()
+        result = await self.post({'protocol': 'awg', 'action': 'enable', 'client_ids': [KEY_C]})
+        item = self.body(result)['results'][0]
+        self.assertEqual(item['status'], 'failed')
+        self.assertEqual(item['code'], 'address_conflict')
+        self.assertIn('active server config', item['error'])
+        self.assertEqual(ssh.files, before)
+        self.assertFalse(ssh.uploads)
+        self.assertEqual(ssh.syncconf_calls, 0)
+
+    async def test_enable_checks_all_interface_and_peer_addresses(self):
+        self.write_data(self.base_data())
+        for field, replacement in (
+            ('10.8.1.1/24', '10.8.1.4/24 fd42::1/64'),
+            ('10.8.1.1/24', '10.8.1.1/24 fd42::4/64'),
+            ('10.8.1.2/32', '10.8.1.2/32\nallowedips = 10.8.1.4/32'),
+            ('10.8.1.2/32', '10.8.1.2/32\nALLOWEDIPS = fd42::4/128'),
+        ):
+            with self.subTest(replacement=replacement):
+                table = table_rows()
+                table[0]['userData']['clientIp'] = '10.8.1.4'
+                table[2]['userData']['clientIpv6'] = 'fd42::4'
+                ssh = self.make_ssh(table=table, config=server_config().replace(field, replacement))
+                self.install_ssh(ssh)
+                before = ssh.files.copy()
+                result = await self.post({'protocol': 'awg', 'action': 'enable', 'client_ids': [KEY_C]})
+                item = self.body(result)['results'][0]
+                self.assertEqual(item['status'], 'failed')
+                self.assertEqual(item['code'], 'address_conflict')
+                self.assertEqual(ssh.files, before)
+                self.assertFalse(ssh.uploads)
+                self.assertEqual(ssh.syncconf_calls, 0)
+
     async def test_enable_rejects_address_reservations_and_active_conflicts_individually(self):
         async def scenario():
             table = table_rows()
@@ -670,6 +842,21 @@ class BatchDisableEnableTests(BatchBase):
         self.assertIn(KEY_EXT2, peer_keys(config))
         self.assertEqual(ssh.config_write_calls, 1)
         self.assertEqual(ssh.syncconf_calls, 1)
+
+    async def test_enable_preserves_reservations_in_duplicate_rows(self):
+        table = table_rows()
+        table[0]['userData']['clientIp'] = '10.8.1.4'  # stale; A uses .2
+        table.append({'clientId': KEY_EXT2, 'userData': {'clientIp': '10.8.1.4'}})
+        self.write_data(self.base_data())
+        ssh = self.make_ssh(table=table)
+        self.install_ssh(ssh)
+        before = ssh.files.copy()
+        result = await self.post({'protocol': 'awg', 'action': 'enable', 'client_ids': [KEY_C]})
+        item = self.body(result)['results'][0]
+        self.assertEqual(item['status'], 'failed')
+        self.assertEqual(item['code'], 'address_conflict')
+        self.assertEqual(ssh.files, before)
+        self.assertEqual(ssh.syncconf_calls, 0)
 
     async def test_enable_rejects_other_table_reservation_and_ambiguous_ip(self):
         async def scenario():

@@ -1377,7 +1377,10 @@ class AWGManager:
         with 10.8.1.N deterministically gets <prefix>::<hex(N)>. Returns ''
         when the server tunnel has no IPv6 gateway configured.
         """
-        gateway = self._get_subnet_ipv6_ip(protocol_type)
+        return self._derive_client_ipv6(protocol_type, client_ip, self._get_subnet_ipv6_ip(protocol_type))
+
+    @staticmethod
+    def _derive_client_ipv6(protocol_type, client_ip, gateway):
         if not gateway:
             return ''
         try:
@@ -5379,6 +5382,59 @@ exit 0
             addresses.update(self._ipv4_addresses(user_data.get(key)))
         return addresses
 
+    def _enable_reservations(self, clients, configured_ipv4_ids):
+        """Map IPv4 reservations and address-based speed limits to their owners.
+
+        Native edits can leave stale addresses and enabled flags in clientsTable.
+        Only a readable IPv4 in the server config supersedes a saved reservation;
+        callers check configured addresses separately, including external peers.
+        """
+        reservations, limits, ipv6_limits = {}, {}, {}
+        for client in clients:
+            owner = client.get('clientId')
+            ud = client.get('userData') or {}
+            if owner not in configured_ipv4_ids:
+                for ip in self._client_ipv4_addresses(ud):
+                    reservations.setdefault(ip, set()).add(owner)
+            # tc targets the saved addresses regardless of the live peer block.
+            if not self._canonical_bwlimit_lines([client]):
+                continue
+            for ip in self._ipv4_addresses(ud.get('clientIp')):
+                limits.setdefault(ip, set()).add(owner)
+            if ud.get('clientIpv6'):
+                try:
+                    address = ipaddress.IPv6Address(str(ud['clientIpv6']).strip())
+                except ipaddress.AddressValueError:
+                    continue
+                ipv6_limits.setdefault(address, set()).add(owner)
+        return reservations, limits, ipv6_limits
+
+    @staticmethod
+    def _enable_reservation_error(ip, client_id, reservations, limits):
+        if reservations.get(ip, set()) - {client_id}:
+            return (f'Cannot enable client: IP {ip} is occupied by another reservation; '
+                    'resolve the conflict manually.')
+        if limits.get(ip, set()) - {client_id}:
+            return (f'Cannot enable client: IP {ip} is targeted by another client’s speed limit; '
+                    'remove that limit or correct its clientIp before retrying.')
+        return None
+
+    @staticmethod
+    def _reserve_enable_ipv6(client_ipv6, used_ipv6, client_id, ipv6_limits):
+        """Check config, earlier batch plans and other clients' tc targets."""
+        try:
+            address = ipaddress.IPv6Address(str(client_ipv6).strip())
+        except ipaddress.AddressValueError:
+            raise RuntimeError('Cannot enable client: invalid IPv6 address; correct it manually.') from None
+        if address in used_ipv6:
+            raise RuntimeError(
+                f'Cannot enable client: IPv6 address {address} is occupied; resolve the conflict manually.')
+        if ipv6_limits.get(address, set()) - {client_id}:
+            raise RuntimeError(
+                f'Cannot enable client: IPv6 address {address} is targeted by another client’s speed limit; '
+                'remove that limit or correct its clientIpv6 before retrying.')
+        used_ipv6.add(address)
+
     def _client_ip_from_userdata(self, user_data):
         """Return the saved address only when the record is unambiguous."""
         addresses = self._client_ipv4_addresses(user_data)
@@ -7524,11 +7580,12 @@ PersistentKeepalive = 25
 
         if enable:
             # Restore native addresses without silently replacing issued configs.
-            client = None
-            for c in clients_table:
-                if c.get('clientId') == client_id:
-                    client = c
-                    break
+            from managers.awg_batch import _enable_config_addresses, _index_client_rows, _split_sections
+
+            rows_by_id, duplicate_ids = _index_client_rows(clients_table)
+            if client_id in duplicate_ids:
+                raise RuntimeError('Cannot enable client: ambiguous client ID in clientsTable')
+            client = rows_by_id.get(client_id)
             if not client:
                 raise RuntimeError(f"Client {client_id} not found")
 
@@ -7549,20 +7606,28 @@ PersistentKeepalive = 25
             # A fresh read reduces stale-cache conflicts, but is not a transaction
             # with the official app or another panel process.
             self._invalidate_config_cache(protocol_type)
-            for other in clients_table:
-                if other.get('clientId') == client_id:
-                    continue
-                if client_ip in self._client_ipv4_addresses(other.get('userData') or {}):
-                    raise RuntimeError(
-                        f'Cannot enable client: IP {client_ip} is occupied by another reservation; '
-                        'resolve the conflict manually')
-            if client_ip in self._get_used_ips(protocol_type):
+            sections = _split_sections(self._get_server_config(protocol_type))
+            _, used_ipv6, gateway = _enable_config_addresses(sections)
+            if any(client_ip in s['ipv4s'] for s in sections):
                 raise RuntimeError(
                     f'Cannot enable client: IP {client_ip} is occupied in the active server config; '
                     'resolve the conflict manually')
+            if any(s['key'] == client_id for s in sections):
+                raise RuntimeError(
+                    'Cannot enable client: peer is already present with a different address; '
+                    'resolve the conflict manually')
+            configured = {s['key'] for s in sections if s['key'] and s['ipv4s']}
+            reservations, limits, ipv6_limits = self._enable_reservations(
+                clients_table, configured - duplicate_ids)
+            conflict = self._enable_reservation_error(client_ip, client_id, reservations, limits)
+            if conflict:
+                raise RuntimeError(conflict)
 
+            client_ipv6 = ud.get('clientIpv6', '') or self._derive_client_ipv6(
+                protocol_type, client_ip, gateway)
+            if client_ipv6:
+                self._reserve_enable_ipv6(client_ipv6, used_ipv6, client_id, ipv6_limits)
             ud['clientIp'] = client_ip
-            client_ipv6 = ud.get('clientIpv6', '') or self._get_client_ipv6(protocol_type, client_ip)
             allowed_ips = f'{client_ip}/32' + (f', {client_ipv6}/128' if client_ipv6 else '')
             ud['allowedIps'] = allowed_ips
             if client_ipv6:

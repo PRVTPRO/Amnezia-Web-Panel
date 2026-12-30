@@ -28,22 +28,33 @@ logger = logging.getLogger(__name__)
 BATCH_LIMIT = 25
 BATCH_ACTIONS = ('delete', 'enable', 'disable')
 
-_SECTION_RE = re.compile(r'^[ \t]*\[([^\]]+)\][ \t]*$')
-_PUBLIC_KEY_RE = re.compile(r'^[ \t]*PublicKey[ \t]*=[ \t]*(\S+)')
-_PRESHARED_KEY_RE = re.compile(r'^[ \t]*PresharedKey[ \t]*=[ \t]*([^\s#]+)')
-_ALLOWED_IPS_RE = re.compile(r'^[ \t]*AllowedIPs[ \t]*=[ \t]*(.*)$')
-_ADDRESS_RE = re.compile(r'^[ \t]*Address[ \t]*=[ \t]*(.*)$')
-_IPV4_RE = re.compile(r'(?<![\w.])\d+\.\d+\.\d+\.\d+(?![\w.])')
+_SECTION_RE = re.compile(r'^[ \t]*\[([^\]]+)\][ \t]*(?:#.*)?$')
+_PUBLIC_KEY_RE = re.compile(r'^[ \t]*PublicKey[ \t]*=[ \t]*([^\s#]+)', re.I)
+_PRESHARED_KEY_RE = re.compile(r'^[ \t]*PresharedKey[ \t]*=[ \t]*([^\s#]+)', re.I)
+_ALLOWED_IPS_RE = re.compile(r'^[ \t]*AllowedIPs[ \t]*=[ \t]*(.*)$', re.I)
 
 
-def _ipv4_addresses(value):
-    result = set()
-    for token in _IPV4_RE.findall(str(value or '')):
-        try:
-            result.add(str(ipaddress.IPv4Address(token)))
-        except ipaddress.AddressValueError:
+def _interface_addresses(lines):
+    """wg-quick accepts comma- or whitespace-separated Address entries."""
+    for line in lines:
+        key, _, value = line.partition('#')[0].partition('=')
+        if key.strip().lower() != 'address':
             continue
-    return result
+        value = re.sub(r'\s*/\s*', '/', value)
+        for token in value.replace(',', ' ').split():
+            try:
+                yield ipaddress.ip_address(token.partition('/')[0])
+            except ValueError:
+                continue
+
+
+def _peer_addresses(text):
+    """WireGuard strips whitespace inside AllowedIPs; only commas separate routes."""
+    for token in _peer_allowed_ips(text).split(','):
+        try:
+            yield ipaddress.ip_address(''.join(token.partition('/')[0].split()))
+        except ValueError:
+            continue
 
 
 def _split_sections(text):
@@ -65,7 +76,14 @@ def _split_sections(text):
         section['text'] = ''.join(section['lines'])
         section['kind'] = 'peer' if (section['name'] or '').lower() == 'peer' else 'other'
         section['key'] = _peer_key(section['text']) if section['kind'] == 'peer' else None
-        section['ipv4s'] = _peer_allowed_ipv4s(section['text']) if section['kind'] == 'peer' else set()
+        addresses = (_peer_addresses(section['text']) if section['kind'] == 'peer'
+                     else _interface_addresses(section['lines']))
+        section['ipv4s'], section['ipv6s'] = set(), []
+        for address in addresses:
+            if address.version == 4:
+                section['ipv4s'].add(str(address))
+            else:
+                section['ipv6s'].append(address)
     return sections
 
 
@@ -88,8 +106,17 @@ def _peer_allowed_ips(text):
     return ', '.join(values)
 
 
-def _peer_allowed_ipv4s(text):
-    return _ipv4_addresses(_peer_allowed_ips(text))
+def _enable_config_addresses(sections):
+    """Use the same snapshot for collision checks and IPv6 derivation on restore."""
+    interface_ips, used_ipv6 = set(), set()
+    gateway = ''
+    for section in sections:
+        if section['kind'] != 'peer':
+            interface_ips.update(section['ipv4s'])
+            if not gateway and section['ipv6s']:
+                gateway = str(section['ipv6s'][0])
+        used_ipv6.update(section['ipv6s'])
+    return interface_ips, used_ipv6, gateway
 
 
 def _peer_psk(text):
@@ -415,11 +442,32 @@ def _verify_group(ssh, container, wg_bin, iface, config_path, plans):
     return verified, errors
 
 
-def _plan_enable(manager, protocol, client_ids, rows_by_id,
-                  duplicate_ids, peer_sections, blocks_by_key, interface_ips):
+def _index_client_rows(table):
+    """Keep the first row for lookups, but never trust a non-unique key."""
+    rows_by_id, duplicate_ids = {}, set()
+    for row in table:
+        if not isinstance(row, dict):
+            continue
+        cid = row.get('clientId')
+        if not isinstance(cid, str) or not cid:
+            continue
+        if cid in rows_by_id:
+            duplicate_ids.add(cid)
+        else:
+            rows_by_id[cid] = row
+    return rows_by_id, duplicate_ids
+
+
+def _plan_enable(manager, protocol, client_ids, table, rows_by_id,
+                 duplicate_ids, sections, blocks_by_key):
+    peer_sections = [section for section in sections if section['kind'] == 'peer']
+    interface_ips, used_ipv6, gateway = _enable_config_addresses(sections)
     results, plans = {}, {}
     allocated_ips, planned_active_ips = set(), set()
     server_psk, psk_loaded = None, False
+    configured = {s['key'] for s in peer_sections if s['key'] and s['ipv4s']}
+    # A lookup by key loses reservations from later rows with the same ID.
+    reservations, limits, ipv6_limits = manager._enable_reservations(table, configured - duplicate_ids)
 
     for cid in client_ids:
         if cid in duplicate_ids:
@@ -466,21 +514,15 @@ def _plan_enable(manager, protocol, client_ids, rows_by_id,
             if not client_ip and len(block_ipv4s) == 1:
                 client_ip = next(iter(block_ipv4s))
 
-            other_reserved = set()
-            for other_id, other_row in rows_by_id.items():
-                if other_id != cid:
-                    other_reserved |= manager._client_ipv4_addresses(
-                        other_row.get('userData') or {})
             active_ips = set(interface_ips)
             for section in peer_sections:
                 if section['key'] != cid:
                     active_ips |= section['ipv4s']
-            if client_ip and (client_ip in other_reserved
-                               or client_ip in active_ips
-                               or client_ip in planned_active_ips):
+            conflict = manager._enable_reservation_error(client_ip, cid, reservations, limits)
+            if conflict or client_ip in active_ips or client_ip in planned_active_ips:
                 results[cid] = _result(
                     cid, 'failed', 'address_conflict',
-                    f'Cannot enable client: IP {client_ip} is already in use; resolve the conflict manually.')
+                    conflict or f'Cannot enable client: IP {client_ip} is already in use; resolve the conflict manually.')
                 continue
             plans[cid] = {
                 'expected_present': True,
@@ -505,7 +547,7 @@ def _plan_enable(manager, protocol, client_ids, rows_by_id,
             used = set(interface_ips)
             for section in peer_sections:
                 used |= section['ipv4s']
-            for other in rows_by_id.values():
+            for other in table:
                 used |= manager._client_ipv4_addresses(other.get('userData') or {})
             used |= allocated_ips
             prefix = _subnet_prefix(manager, protocol)
@@ -522,15 +564,9 @@ def _plan_enable(manager, protocol, client_ids, rows_by_id,
             client_ip = free_ip
             allocated_ips.add(client_ip)
 
-        other_reserved = set()
-        for other_id, other_row in rows_by_id.items():
-            if other_id != cid:
-                other_reserved |= manager._client_ipv4_addresses(
-                    other_row.get('userData') or {})
-        if client_ip in other_reserved:
-            results[cid] = _result(
-                cid, 'failed', 'address_conflict',
-                f'Cannot enable client: IP {client_ip} is occupied by another reservation; resolve the conflict manually.')
+        conflict = manager._enable_reservation_error(client_ip, cid, reservations, limits)
+        if conflict:
+            results[cid] = _result(cid, 'failed', 'address_conflict', conflict)
             continue
         active_ips = set(interface_ips)
         for section in peer_sections:
@@ -566,12 +602,14 @@ def _plan_enable(manager, protocol, client_ids, rows_by_id,
             psk = server_psk
             psk_added = True
 
-        client_ipv6 = ud.get('clientIpv6', '') or ''
-        if not client_ipv6:
+        client_ipv6 = ud.get('clientIpv6', '') or manager._derive_client_ipv6(
+            protocol, client_ip, gateway)
+        if client_ipv6:
             try:
-                client_ipv6 = manager._get_client_ipv6(protocol, client_ip) or ''
-            except Exception:
-                client_ipv6 = ''
+                manager._reserve_enable_ipv6(client_ipv6, used_ipv6, cid, ipv6_limits)
+            except RuntimeError as exc:
+                results[cid] = _result(cid, 'failed', 'address_conflict', str(exc))
+                continue
         allowed_ips = f'{client_ip}/32' + (
             f', {client_ipv6}/128' if client_ipv6 else '')
         updates = {'clientIp': client_ip, 'allowedIps': allowed_ips, 'enabled': True}
@@ -713,18 +751,7 @@ def _batch_locked(manager, ssh, protocol, container, config_path, wg_bin, iface,
         return _all_failed(client_ids, 'clients_table_read_failed',
                             'The clients table has an unsupported format.')
 
-    rows_by_id, duplicate_ids = {}, set()
-    for row in table:
-        if not isinstance(row, dict):
-            continue
-        cid = row.get('clientId')
-        if not isinstance(cid, str) or not cid:
-            continue
-        if cid in rows_by_id:
-            duplicate_ids.add(cid)
-        else:
-            rows_by_id[cid] = row
-
+    rows_by_id, duplicate_ids = _index_client_rows(table)
     sections = _split_sections(config_out)
     peer_sections = [section for section in sections if section['kind'] == 'peer']
     blocks_by_key = {}
@@ -732,14 +759,6 @@ def _batch_locked(manager, ssh, protocol, container, config_path, wg_bin, iface,
         if section['key']:
             blocks_by_key.setdefault(section['key'], []).append(section)
     config_keys = set(blocks_by_key)
-    interface_ips = set()
-    for section in sections:
-        if section['kind'] != 'other':
-            continue
-        for line in section['text'].splitlines():
-            match = _ADDRESS_RE.match(line)
-            if match:
-                interface_ips |= _ipv4_addresses(match.group(1))
 
     results = {}
     for cid, reason in (rejected_ids or {}).items():
@@ -756,8 +775,8 @@ def _batch_locked(manager, ssh, protocol, container, config_path, wg_bin, iface,
     plans, observed, quiescent = {}, {}, {}
     if action == 'enable':
         plans, plan_results = _plan_enable(
-            manager, protocol, active_ids, rows_by_id, duplicate_ids,
-            peer_sections, blocks_by_key, interface_ips)
+            manager, protocol, active_ids, table, rows_by_id, duplicate_ids,
+            sections, blocks_by_key)
     elif action == 'disable':
         plans, plan_results = _plan_disable(
             manager, client_ids=active_ids, rows_by_id=rows_by_id,
