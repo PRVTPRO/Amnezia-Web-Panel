@@ -934,7 +934,7 @@ ssh_trust.configure(DATA_FILE)
 smartroute_review.configure(DATA_FILE)
 # Client configs read the bypass list from whatever DATA_FILE is at call time.
 split_tunnel.configure(lambda: DATA_FILE)
-CURRENT_VERSION = "v1.9.0"
+CURRENT_VERSION = "v1.9.1"
 
 # Authoritative operational state for WARP lives outside data.json: dozens of
 # panel writers save their own snapshots and would overwrite it.
