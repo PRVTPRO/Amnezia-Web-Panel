@@ -4292,6 +4292,7 @@ def tpl(request, template, **kwargs):
     ctx = {
         'request': request,
         'static_v': static_version(),
+        'current_version': CURRENT_VERSION,
         'protocol_display_name': protocol_display_name,
         'server_protocol_names': server_protocol_names,
         'server_protocol_labels': [server_protocol_names(s) for s in kwargs.get('servers', [])],
@@ -5166,6 +5167,17 @@ def _subscription_monitor_snapshot(data):
 
 
 def _subscription_monitor_pass(now=None):
+    # Fingerprint and publish the same post-lock snapshot, including any
+    # tokens just issued or reset by the previous build.
+    if not _SUBSCRIPTION_BUILD_LOCK.acquire(blocking=False):
+        return {'status': 'busy'}
+    try:
+        return _subscription_monitor_pass_locked(now)
+    finally:
+        _SUBSCRIPTION_BUILD_LOCK.release()
+
+
+def _subscription_monitor_pass_locked(now):
     global _subscription_monitor_users, _subscription_monitor_settings
     global _subscription_last_full
     data = load_data()
@@ -5179,7 +5191,7 @@ def _subscription_monitor_pass(now=None):
     full_due = (now - _subscription_last_full >=
                 SUBSCRIPTION_FULL_RECONCILE_INTERVAL)
     if full_due or settings_hash != _subscription_monitor_settings:
-        outcome = auto_push_subscriptions(data)
+        outcome = _auto_push_subscriptions_locked(data, None)
         if outcome.get('status') == 'success':
             _subscription_last_full = now
             # Tokens and cached URLs are minted by the push itself: fingerprint
@@ -5190,26 +5202,21 @@ def _subscription_monitor_pass(now=None):
     changed = [uid for uid in set(users) | set(_subscription_monitor_users)
                if users.get(uid) != _subscription_monitor_users.get(uid)]
     if changed:
-        outcome = auto_push_subscriptions(data, changed)
+        outcome = _auto_push_subscriptions_locked(data, changed)
         if outcome.get('status') == 'success' and not outcome.get('failed_users'):
             (_subscription_monitor_settings,
              _subscription_monitor_users) = _subscription_monitor_snapshot(data)
         return outcome
     # Quota/expiry headers still get a cheap NGINX-only refresh between full
-    # rebuilds. Skip rather than overlap a manual or event-driven build.
-    if not _SUBSCRIPTION_BUILD_LOCK.acquire(blocking=False):
-        return {'status': 'busy'}
-    try:
-        settings = subscription_settings(data)
-        server = subscription_nginx_server(data, settings)
-        nginx_key = _subscription_nginx_key(server) if server is not None else None
-        if nginx_key:
-            _apply_subscription_config(
-                server, nginx_key, settings,
-                entries=_subscription_config_entries(data))
-        return {'status': 'headers_refreshed'}
-    finally:
-        _SUBSCRIPTION_BUILD_LOCK.release()
+    # rebuilds.
+    settings = subscription_settings(data)
+    server = subscription_nginx_server(data, settings)
+    nginx_key = _subscription_nginx_key(server) if server is not None else None
+    if nginx_key:
+        _apply_subscription_config(
+            server, nginx_key, settings,
+            entries=_subscription_config_entries(data))
+    return {'status': 'headers_refreshed'}
 
 
 def _subscriptions_monitor_loop():
@@ -17265,11 +17272,15 @@ def api_toggle_connection(request: Request, server_id: int, req: ToggleConnectio
 
 @app.get('/api/users', tags=["Users"])
 def api_list_users(request: Request, search: str = '', page: int = 1, size: int = 10):
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    if not actor:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     data = load_data()
     all_users = data.get('users', [])
     conns = data.get('user_connections', [])
+    sub = subscription_settings(data)
+    subscriptions = (sub['enabled'] and actor.get('role') == 'admin'
+                     and subscription_nginx_server(data, sub) is not None)
     
     # Filter
     filtered = []
@@ -17290,6 +17301,7 @@ def api_list_users(request: Request, search: str = '', page: int = 1, size: int 
     
     users = []
     for u in page_items:
+        can_rebuild = subscriptions and bool(_subscription_user_targets(data, u))
         user_connections = [
             conn for conn in conns
             if conn.get('user_id') == u['id'] and conn.get('created_at')
@@ -17321,7 +17333,8 @@ def api_list_users(request: Request, search: str = '', page: int = 1, size: int 
             'share_enabled': u.get('share_enabled', False),
             'share_token': u.get('share_token'),
             'has_share_password': bool(u.get('share_password_hash')),
-            'sub_url': u.get('sub_url'),
+            'can_rebuild_subscription': can_rebuild,
+            'sub_url': _cached_subscription_url(u, sub) if can_rebuild else None,
             'source': 'Remnawave' if u.get('remnawave_uuid') else 'Local'
         })
     return {
@@ -18488,7 +18501,6 @@ def settings_page(request: Request):
         servers=data.get('servers', []),
         # Полные записи остаются для Jinja; браузер получает только белый список.
         servers_public=public_servers(data.get('servers', [])),
-        current_version=CURRENT_VERSION,
         backup_csrf=backup_csrf,
         storage_status=storage_status,
         self_service_protocol_choices=self_service_protocol_choices(),
@@ -18992,6 +19004,18 @@ async def api_batch_connection_actions(request: Request, server_id: int,
                              'code': 'peer_batch_failed'}, status_code=500)
 
 
+def _cached_subscription_url(user, settings):
+    """Never turn a stale path or a previous token into a QR code."""
+    url = user.get('sub_url')
+    token = user.get('sub_token')
+    if not isinstance(url, str) or not re.fullmatch(r'[0-9a-f]{32}', str(token)):
+        return None
+    path = re.escape(settings['path'])
+    if re.fullmatch(rf'https://[a-zA-Z0-9.-]+(?::[0-9]+)?/{path}/{token}', url):
+        return url
+    return None
+
+
 def ensure_subscription_token(user):
     token = user.get('sub_token')
     if not token or not re.fullmatch(r'[0-9a-f]{32}', str(token)):
@@ -19126,14 +19150,16 @@ def shadowrocket_naive_link(link):
 
 
 def push_user_subscription(data, user, sub_settings, nginx_server,
-                           build_context=None, file_batch=None):
+                           build_context=None, file_batch=None, connection_groups=None):
     """Build one user's two base64 representations. With a file batch the
     mask is touched once per rebuild; without it retain the single-user API."""
     from managers.nginx_manager import NginxManager
     token = ensure_subscription_token(user)
     links = []
     errors = []
-    for server, conns in _subscription_user_targets(data, user):
+    if connection_groups is None:
+        connection_groups = _subscription_user_targets(data, user)
+    for server, conns in connection_groups:
         instance_names = server_protocol_names(server)
         try:
             ssh = get_ssh(server)
@@ -19203,23 +19229,27 @@ def _subscription_nginx_key(server):
                  if protocol_base(key) == 'nginx'), None)
 
 
-def _subscription_result_row(user, original_token):
+def _subscription_result_row(user, original_token, server_uid):
     return {'user_id': user.get('id'), 'original_token': original_token,
+            'server_uid': server_uid,
             'sub_token': user.get('sub_token'), 'sub_url': user.get('sub_url')}
 
 
 def _persist_subscription_results(results):
     """Merge only token/URL fields into the latest document. A token reset
-    that happened during SSH work wins the compare-and-swap check."""
+    or host switch during SSH work wins the compare-and-swap check."""
     rows = [row for row in results if row.get('user_id')]
     if not rows:
         return 0
     from peer_recovery import STATE_FILE_LOCK
     with STATE_FILE_LOCK:
         latest = load_data()
+        server_uid = subscription_settings(latest)['server_uid']
         users = {user.get('id'): user for user in latest.get('users', [])}
         changed = 0
         for row in rows:
+            if row.get('server_uid') != server_uid:
+                continue
             user = users.get(row['user_id'])
             if user is None or user.get('sub_token') != row.get('original_token'):
                 continue
@@ -19259,6 +19289,15 @@ def auto_push_subscriptions(data, user_ids=None):
     if not _SUBSCRIPTION_BUILD_LOCK.acquire(blocking=False):
         logger.info('subscription auto-push skipped: another rebuild is running')
         return {'status': 'busy'}
+    try:
+        if user_ids is None:
+            data = load_data()
+        return _auto_push_subscriptions_locked(data, user_ids)
+    finally:
+        _SUBSCRIPTION_BUILD_LOCK.release()
+
+
+def _auto_push_subscriptions_locked(data, user_ids):
     started = time.monotonic()
     ssh = None
     try:
@@ -19274,12 +19313,12 @@ def auto_push_subscriptions(data, user_ids=None):
         domain = _subscription_mask_domain(nginx_server)
         domain_seconds = time.monotonic() - domain_started
         users_by_id = {u.get('id'): u for u in data.get('users', [])}
-        targets = (list(users_by_id.values()) if user_ids is None else
-                   [users_by_id[uid] for uid in dict.fromkeys(user_ids)
-                    if uid in users_by_id])
+        users = (users_by_id.values() if user_ids is None else
+                 (users_by_id[uid] for uid in dict.fromkeys(user_ids) if uid in users_by_id))
+        targets = [(user, _subscription_user_targets(data, user)) for user in users]
         full_sync = user_ids is None
         batch = None
-        if full_sync or any(_subscription_user_targets(data, u) for u in targets):
+        if full_sync or any(groups for _, groups in targets):
             ssh, batch = _open_subscription_batch(nginx_server, sub_settings)
         from subscription_runtime import SubscriptionBuildContext
         context = SubscriptionBuildContext()
@@ -19287,12 +19326,13 @@ def auto_push_subscriptions(data, user_ids=None):
         results = []
         updated = 0
         failed = []
+        partial = []
         links_started = time.monotonic()
-        for user in targets:
+        for user, groups in targets:
             original_token = user.get('sub_token')
-            if not _subscription_user_targets(data, user):
+            if not groups:
                 user.pop('sub_url', None)
-                results.append(_subscription_result_row(user, original_token))
+                results.append(_subscription_result_row(user, original_token, sub_settings['server_uid']))
                 continue
             token = ensure_subscription_token(user)
             if full_sync:
@@ -19301,10 +19341,13 @@ def auto_push_subscriptions(data, user_ids=None):
             try:
                 token, count, errors, unchanged = push_user_subscription(
                     data, user, sub_settings, nginx_server,
-                    build_context=context, file_batch=batch)
-                if errors:
-                    logger.warning('subscription auto-push partial for %s: %s',
-                                   user.get('username'), '; '.join(errors))
+                    build_context=context, file_batch=batch, connection_groups=groups)
+                eligible = sum(len(conns) for _, conns in groups)
+                if errors or count < eligible:
+                    partial.append(user.get('id'))
+                    logger.warning('subscription auto-push partial for %s: %d/%d links, %s',
+                                   user.get('username'), count, eligible,
+                                   '; '.join(errors) or 'missing config')
                 if domain:
                     user['sub_url'] = (f"https://{domain}/{sub_settings['path']}/"
                                        f"{token}")
@@ -19314,7 +19357,7 @@ def auto_push_subscriptions(data, user_ids=None):
                 failed.append(user.get('id'))
                 logger.warning("subscription auto-push failed for %s: %s",
                                user.get('username'), e)
-            results.append(_subscription_result_row(user, original_token))
+            results.append(_subscription_result_row(user, original_token, sub_settings['server_uid']))
         links_seconds = time.monotonic() - links_started
         commit_started = time.monotonic()
         committed = (batch.commit(valid_tokens if full_sync else None)
@@ -19339,26 +19382,31 @@ def auto_push_subscriptions(data, user_ids=None):
             commit_seconds, config_seconds, len(targets), updated,
             committed['changed'], committed['removed'], len(failed))
         return {'status': 'success', 'updated': updated, 'failed_users': failed,
-                **committed}
+                'domain': domain, 'partial_users': partial, **committed}
     except Exception as e:
         logger.warning('subscription auto-push failed: %s', e, exc_info=True)
         return {'status': 'error', 'error': str(e)}
     finally:
         if ssh is not None:
             ssh.disconnect()
-        _SUBSCRIPTION_BUILD_LOCK.release()
 
 
-def push_all_subscriptions(data):
-    # Manual and background jobs may wait for an event-driven rebuild; two
-    # rebuilds never read or write the same mask concurrently.
+class _SubscriptionsDisabled(RuntimeError):
+    pass
+
+
+def push_all_subscriptions():
+    # Pruning uses the complete token set. A snapshot taken before waiting
+    # can remove a newly issued file or restore a revoked one.
     with _SUBSCRIPTION_BUILD_LOCK:
-        return _push_all_subscriptions(data)
+        return _push_all_subscriptions(load_data())
 
 
 def _push_all_subscriptions(data):
     started = time.monotonic()
     sub_settings = subscription_settings(data)
+    if not sub_settings['enabled']:
+        raise _SubscriptionsDisabled('Subscriptions are disabled')
     nginx_server = subscription_nginx_server(data, sub_settings)
     if nginx_server is None:
         raise ValueError('No NGINX server selected for subscriptions')
@@ -19381,7 +19429,7 @@ def _push_all_subscriptions(data):
             original_token = original_tokens.get(user.get('id'))
             if not _subscription_user_targets(data, user):
                 user.pop('sub_url', None)
-                results.append(_subscription_result_row(user, original_token))
+                results.append(_subscription_result_row(user, original_token, sub_settings['server_uid']))
                 continue
             try:
                 token, count, user_errors, unchanged = push_user_subscription(
@@ -19399,7 +19447,7 @@ def _push_all_subscriptions(data):
                 })
             except Exception as e:
                 errors.append(f"{user.get('username')}: {e}")
-            results.append(_subscription_result_row(user, original_token))
+            results.append(_subscription_result_row(user, original_token, sub_settings['server_uid']))
         links_seconds = time.monotonic() - links_started
         commit_started = time.monotonic()
         committed = batch.commit(valid_tokens)
@@ -19508,6 +19556,12 @@ def api_subscription_status(request: Request):
 def api_subscription_settings_save(request: Request, req: SubscriptionSettingsRequest):
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    # The settings write replaces the whole document, including user tokens.
+    with _SUBSCRIPTION_BUILD_LOCK:
+        return _save_subscription_settings_locked(req)
+
+
+def _save_subscription_settings_locked(req):
     try:
         data = load_data()
         sub_path = normalize_subscription_path(req.path)
@@ -19527,11 +19581,15 @@ def api_subscription_settings_save(request: Request, req: SubscriptionSettingsRe
         settings['name'] = sub_name
         settings['include_awg'] = req.include_awg
         settings['update_interval_hours'] = req.update_interval_hours
+        if old['server_uid'] != req.server_uid:
+            # The path and token can still match a URL hosted by the old mask.
+            for user in data.get('users', []):
+                user.pop('sub_url', None)
         save_data(data)
         result = {'status': 'success', 'enabled': req.enabled, 'path': sub_path,
                   'pushed': [], 'errors': []}
         if req.enabled:
-            outcome = push_all_subscriptions(data)
+            outcome = _push_all_subscriptions(data)
             result['pushed'] = outcome['pushed']
             result['errors'] = outcome['errors']
             result['domain'] = outcome.get('domain')
@@ -19561,7 +19619,7 @@ def api_subscription_settings_save(request: Request, req: SubscriptionSettingsRe
             for user in data.get('users', []):
                 original_token = user.get('sub_token')
                 user.pop('sub_url', None)
-                results.append(_subscription_result_row(user, original_token))
+                results.append(_subscription_result_row(user, original_token, req.server_uid))
             _persist_subscription_results(results)
         return result
     except ValueError as e:
@@ -19589,10 +19647,7 @@ def _update_subscription_push_job(job_id, **fields):
 def _run_subscription_push_job(job_id):
     _update_subscription_push_job(job_id, status='running')
     try:
-        data = load_data()
-        if not subscription_settings(data)['enabled']:
-            raise RuntimeError('Subscriptions are disabled')
-        outcome = push_all_subscriptions(data)
+        outcome = push_all_subscriptions()
         _update_subscription_push_job(job_id, status='success', result=outcome)
     except Exception as e:
         logger.exception('background subscription push failed')
@@ -19623,14 +19678,14 @@ def api_subscription_push(request: Request,
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
-        data = load_data()
-        if not subscription_settings(data)['enabled']:
-            return JSONResponse({'error': 'Subscriptions are disabled'},
-                                status_code=409)
         if req.background:
+            if not subscription_settings(load_data())['enabled']:
+                return JSONResponse({'error': 'Subscriptions are disabled'}, status_code=409)
             return _start_subscription_push_job()
-        outcome = push_all_subscriptions(data)
+        outcome = push_all_subscriptions()
         return {'status': 'success', **outcome}
+    except _SubscriptionsDisabled as e:
+        return JSONResponse({'error': str(e)}, status_code=409)
     except ValueError as e:
         return JSONResponse({'error': str(e)}, status_code=400)
     except Exception as e:
@@ -19654,10 +19709,52 @@ def api_subscription_push_status(request: Request, job_id: str):
     return result
 
 
+@app.post('/api/users/{user_id}/subscription/rebuild', tags=["Users"])
+def api_user_subscription_rebuild(request: Request, user_id: str):
+    """Refresh only this user's files, without revoking an issued URL."""
+    if not _require_admin_strict(request):
+        return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    # Read the token only after excluding resets, not before waiting for SSH.
+    if not _SUBSCRIPTION_BUILD_LOCK.acquire(blocking=False):
+        return JSONResponse({'error': 'Subscription build busy', 'code': 'busy'}, status_code=409)
+    try:
+        return _rebuild_user_subscription_locked(user_id)
+    finally:
+        _SUBSCRIPTION_BUILD_LOCK.release()
+
+
+def _rebuild_user_subscription_locked(user_id):
+    data = load_data()
+    user = next((u for u in data.get('users', []) if u.get('id') == user_id), None)
+    if user is None:
+        return JSONResponse({'error': 'User not found'}, status_code=404)
+    settings = subscription_settings(data)
+    if (not settings['enabled'] or subscription_nginx_server(data, settings) is None
+            or not _subscription_user_targets(data, user)):
+        return JSONResponse({'error': 'No subscription available'}, status_code=409)
+
+    outcome = _auto_push_subscriptions_locked(data, [user_id])
+    if (outcome['status'] != 'success' or outcome.get('failed_users') or not outcome.get('domain')):
+        return JSONResponse({'error': 'Subscription build failed'}, status_code=502)
+
+    # A reset during SSH work wins the token compare-and-swap. Never return
+    # the stale snapshot's link when the new file was not adopted.
+    latest = load_data()
+    current = next((u for u in latest.get('users', []) if u.get('id') == user_id), None)
+    token = user.get('sub_token')
+    url = f"https://{outcome['domain']}/{settings['path']}/{token}"
+    if (not current or _cached_subscription_url(current, settings) != url
+            or subscription_settings(latest) != settings or not _subscription_user_targets(latest, current)):
+        return JSONResponse({'error': 'Subscription changed during rebuild'}, status_code=409)
+    return {'status': 'success', 'url': url, 'partial': bool(outcome.get('partial_users'))}
+
+
 @app.post('/api/users/{user_id}/subscription/reset', tags=["Settings"])
 def api_subscription_reset(request: Request, user_id: str):
     if not _check_admin(request):
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    if not _SUBSCRIPTION_BUILD_LOCK.acquire(blocking=False):
+        return JSONResponse({'error': 'Subscription build busy', 'code': 'busy'}, status_code=409)
     try:
         data = load_data()
         sub_settings = subscription_settings(data)
@@ -19684,6 +19781,8 @@ def api_subscription_reset(request: Request, user_id: str):
     except Exception as e:
         logger.exception("subscription token reset failed")
         return JSONResponse({'error': str(e)}, status_code=500)
+    finally:
+        _SUBSCRIPTION_BUILD_LOCK.release()
 
 
 # Settings keys that must never reach a read-only support session: reusable

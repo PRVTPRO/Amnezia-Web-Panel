@@ -159,7 +159,10 @@ class ServerPageTests(unittest.TestCase):
             page = client.get('/server/0').text
             self.assertIn('<div class="protocol-name">AmneziaWG 3.1 (amnezia-awg2)</div>', page)
             self.assertIn('const PROTOCOL_LABELS = {"awg2": "AmneziaWG 3.1 (amnezia-awg2)"}', page)
-            self.assertIn('AWG3.1', client.get('/').text)
+            listing = client.get('/servers')
+            self.assertEqual(listing.status_code, 200)
+            payload = listing.text.split('window.SERVER_LOAD_SERVERS = ', 1)[1].split(';', 1)[0]
+            self.assertIn({'name': 'AWG3.1', 'version': '3.1'}, json.loads(payload)[0]['protocols'])
         live, saved = self.check(True, '3.x')
         self.assertEqual(live['display_name'], 'AmneziaWG 3.x (amnezia-awg2)')
         self.assertEqual(saved['protocol_version'], '3.x')

@@ -35,6 +35,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
 
@@ -44,7 +45,8 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: '3.11'
+        python-version: '3.13'
+        cache: pip
 
     - name: Install dependencies
       run: |
@@ -117,6 +119,7 @@ jobs:
       with:
         name: binaries-${{ runner.os }}
         path: dist/*
+        if-no-files-found: error
 
   docker:
     # Keep main-branch images independent; a version tag must pass the full release checks.
@@ -238,9 +241,9 @@ jobs:
 
     - name: Prepare release assets
       run: |
-        test -f artifacts/Amnezia-Web-Panel-Linux
-        test -f artifacts/Amnezia-Web-Panel-macOS
-        test -f artifacts/Amnezia-Web-Panel-Windows.exe
+        test -s artifacts/Amnezia-Web-Panel-Linux
+        test -s artifacts/Amnezia-Web-Panel-macOS
+        test -s artifacts/Amnezia-Web-Panel-Windows.exe
         chmod +x artifacts/Amnezia-Web-Panel-Linux artifacts/Amnezia-Web-Panel-macOS
         ls -lh artifacts
 
@@ -253,4 +256,20 @@ jobs:
           artifacts/Amnezia-Web-Panel-Linux
           artifacts/Amnezia-Web-Panel-macOS
           artifacts/Amnezia-Web-Panel-Windows.exe
+
+    - name: Verify published binaries
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        release=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets)
+        for file in artifacts/Amnezia-Web-Panel-*; do
+          name=$(basename "$file")
+          size=$(wc -c < "$file")
+          jq -e --arg name "$name" --argjson size "$size" \
+            'any(.assets[]; .name == $name and .state == "uploaded" and .size == $size)' \
+            <<< "$release" > /dev/null || {
+              echo "::error::Missing or incomplete release asset: $name (expected $size bytes)"
+              exit 1
+            }
+        done
 

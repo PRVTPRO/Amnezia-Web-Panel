@@ -20,7 +20,7 @@
     <script src="/static/js/qrcode.min.js"></script>
     <script src="/static/js/searchable-select.js" defer></script>
     <script src="/static/js/peer-queue.js" defer></script>
-    <script>document.documentElement.dataset.christmasMode = {{ ('on' if holiday_settings.enabled else 'off') | tojson }};</script>
+    <script>document.documentElement.dataset.christmasMode = {{ ('on' if holiday_settings and holiday_settings.enabled else 'off') | tojson }};</script>
     <script src="/static/js/christmas.js?v={{ static_v }}" defer></script>
     {% block head_extra %}{% endblock %}
     <style>
@@ -124,7 +124,7 @@
                 </button>
                 <button class="theme-toggle" onclick="toggleTheme()" title="{{ _('toggle_theme') }}" id="themeToggle">🌙</button>
                 <div class="nav-profile-menu" id="navProfileMenu">
-                    <button type="button" class="nav-profile-trigger" id="navProfileTrigger" aria-expanded="false" aria-controls="navProfileDropdown">
+                    <button type="button" class="nav-profile-trigger" id="navProfileTrigger" aria-expanded="false" aria-controls="navProfileDropdown" aria-label="{{ current_user.username }}">
                         <span class="nav-profile-avatar">{{ current_user.username[:1] | upper }}</span>
                         <span class="nav-profile-copy"><strong>{{ current_user.username }}</strong><small>{{ current_user.email or _('profile_email_missing') }}</small></span>
                         {{ ui_icon('chevron-down', 15) }}
@@ -221,7 +221,7 @@
                 <div class="sidebar-status-line">
                     <span class="sidebar-status-dot" aria-hidden="true"></span>
                     <span>{{ _('panel_online') }}</span>
-                    <span class="sidebar-version">{{ current_version | default('v1.8.25') }}</span>
+                    <span class="sidebar-version">{{ current_version }}</span>
                 </div>
                 <button type="button" class="sidebar-toggle" id="sidebarToggle"
                     aria-label="{{ _('toggle_navigation') }}" aria-controls="appSidebar" aria-expanded="true">

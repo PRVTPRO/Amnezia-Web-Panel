@@ -5,6 +5,7 @@ import pathlib
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -90,6 +91,9 @@ class FilesystemSSH:
             # Execute the actual commit shell script against synthetic files.
             mapped = (self.root / container / 'opt').as_posix()
             script = script.replace('/opt', mapped)
+            if sys.platform == 'darwin':
+                # BSD chmod treats a separator after the mode as a filename.
+                script = script.replace('chmod 600 -- ', 'chmod 600 ')
             if self.fail == 'backup':
                 script = 'cp() { return 37; }\n' + script
             if self.fail == 'rename':

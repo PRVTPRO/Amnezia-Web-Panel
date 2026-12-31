@@ -74,10 +74,10 @@ class WorkerTemplatesTest(unittest.TestCase):
         self.assertNotIn('value="secret-token"', render(
             'worker.html', worker_configured=False, worker_token='secret-token'))
 
-    def test_configured_worker_omits_inline_section_navigation(self):
+    def test_configured_worker_has_mobile_section_navigation(self):
         html = render('worker.html', worker_configured=True)
         self.assertIn('data-configured="true"', html)
-        self.assertNotIn('class="worker-nav"', html)
+        self.assertIn('id="workerMobileNav"', html)
 
     def test_configured_worker_navigation_moves_to_global_sidebar(self):
         detail = render('server.html', worker_configured=True)
@@ -91,7 +91,8 @@ class WorkerTemplatesTest(unittest.TestCase):
         for section in ('containers', 'images', 'networks', 'volumes', 'stacks', 'events', 'host'):
             self.assertIn(f'href="/server/7/worker?section={section}"', detail)
         self.assertNotIn('id="workerSidebarNav"', unconfigured)
-        self.assertNotIn('class="worker-nav"', worker_page)
+        self.assertIn('id="workerSidebarNav"', worker_page)
+        self.assertNotIn('id="workerMobileNav"', detail)
 
     def test_worker_page_keeps_docker_navigation_visible(self):
         configured = render('worker.html', worker_configured=True)
@@ -103,6 +104,8 @@ class WorkerTemplatesTest(unittest.TestCase):
             self.assertIn(f'href="/server/7/worker?section={section}"', configured)
         self.assertNotIn('id="workerSidebarNav"', unconfigured)
         self.assertNotIn('id="workerSidebarNav"', support)
+        self.assertNotIn('id="workerMobileNav"', unconfigured)
+        self.assertNotIn('id="workerMobileNav"', support)
 
     def test_sidebar_server_and_monitor_items_share_alignment_and_narrow_width(self):
         stylesheet = (Path(panel.__file__).resolve().parent / 'static' / 'css' / 'style.css').read_text(encoding='utf-8')

@@ -1,7 +1,12 @@
 {% if worker_configured | default(false) and current_user and current_user.role == 'admin' %}
+{% set mobile = mobile_worker_nav | default(false) %}
+{% if mobile %}
+<nav class="worker-nav card" id="workerMobileNav" aria-label="{{ _('worker_sections') }}">
+{% else %}
 <div class="sidebar-divider" role="separator"></div>
 <div class="sidebar-section-label">{{ _('worker_sections') }}</div>
 <div class="sidebar-nav sidebar-nav--worker" id="workerSidebarNav">
+{% endif %}
     {% set worker_sections = [
         ('containers', 'box', _('worker_containers')), ('images', 'image', _('worker_images')),
         ('networks', 'network', _('worker_networks')), ('volumes', 'hard-drive', _('worker_volumes')),
@@ -10,9 +15,9 @@
     ] %}
     {% for section, icon, label in worker_sections %}
     <a href="/server/{{ server_id }}/worker?section={{ section }}"
-       class="nav-link" data-tooltip="{{ label }}" aria-label="{{ label }}">
+       class="{{ 'btn' if mobile else 'nav-link' }}" data-section="{{ section }}" data-tooltip="{{ label }}" aria-label="{{ label }}">
         {{ ui_icon(icon, 18) }}<span>{{ label }}</span>
     </a>
     {% endfor %}
-</div>
+{% if mobile %}</nav>{% else %}</div>{% endif %}
 {% endif %}

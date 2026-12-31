@@ -21,7 +21,7 @@
 
     --text-primary: #f5f6f8;
     --text-secondary: #a4a7b0;
-    --text-muted: #777b86;
+    --text-muted: #83839c;
     --text-accent: #b7a4ff;
 
     --accent: #8b6cf6;
@@ -3499,6 +3499,24 @@ body,
 .nav-profile-heading { display: grid; gap: 2px; padding: 8px 10px 10px; border-bottom: 1px solid var(--border-color); }
 .nav-profile-dropdown a { display: flex; align-items: center; gap: 9px; padding: 10px; border-radius: 8px; color: var(--text-secondary); font-size: .8rem; }
 .nav-profile-dropdown a:hover { background: var(--bg-card-hover); color: var(--text-primary); }
+.nav-profile-dropdown { right: auto; inset-inline-end: 0; max-width: calc(100vw - 32px); }
+.nav-profile-heading strong { overflow-wrap: anywhere; }
+.nav-profile-copy { max-width: 180px; }
+.nav-profile-copy strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.app-logo, .app-logo > div:last-child { min-width: 0; }
+.app-logo .logo-icon { flex-shrink: 0; }
+.logo-text, .logo-subtitle { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+@media (max-width: 1024px) {
+    .nav-profile-trigger { width: 40px; padding: 0; justify-content: center; }
+    .nav-profile-copy, .nav-profile-trigger > svg { display: none; }
+    .app-logo { gap: var(--space-sm); }
+    .app-header .nav-user { flex-shrink: 0; margin-inline-start: auto; }
+}
+
+@media (max-width: 374px) {
+    .app-logo > div:last-child { display: none; }
+}
 
 
 .sidebar-toggle {
@@ -4112,6 +4130,7 @@ body:has(.app-container) .app-sidebar {
 
     .tab-item {
         flex: 1;
+        min-width: 0;
         display: flex;
         flex-direction: column;
         align-items: center;
@@ -4208,6 +4227,18 @@ body:has(.app-container) .app-sidebar {
 
     .app-container {
         padding-bottom: calc(var(--space-xl) + 84px + env(safe-area-inset-bottom));
+    }
+
+    /* Keep the scrollable list above the fixed tabs, even mid-scroll. */
+    .app-container:has(> .page--users) {
+        height: calc(100vh - 84px - env(safe-area-inset-bottom));
+        height: calc(100dvh - 84px - env(safe-area-inset-bottom));
+        overflow-y: auto;
+        scroll-padding-top: calc(76px + env(safe-area-inset-top));
+        padding-bottom: var(--space-md);
+    }
+    .app-container:has(> .page--users):has(.modal-backdrop.active, dialog[open], .bulk-actions-drawer:not([hidden]), #mobileSearchOverlay:not([hidden])) {
+        overflow-y: hidden;
     }
 
     .row-between > * {

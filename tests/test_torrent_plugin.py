@@ -629,16 +629,18 @@ class TemplateTests(unittest.TestCase):
                       '<path stroke-width="1.8" d="m9.5 9.5 5 5"/>', registry)
         self.assertNotIn('<g transform=', registry)
         page = self.read('templates/server.html')
-        # Все три места: плитка инстанса, TP_ICON_SVG и шапка панели плагина.
+        # Плитка инстанса и шапка панели плагина.
         self.assertIn("ui_icon('torrent-guard', 35)", page)
         self.assertIn("ui_icon('torrent-guard', 35)",
                       self.read('templates/_torrent_plugin_modal.html'))
         # Старого щита у плагина не осталось ни в одном шаблоне.
         self.assertNotIn("ui_icon('shield', 18)", page)
-        # Карточка плагина в магазине берёт иконку из TP_ICON_SVG, а не из
-        # поля icon (для kind:'plugin' оно не рендерится как текст).
+        # В магазине используется отдельный SVG из реестра логотипов.
         self.assertIn('return renderMarketplacePluginCard(app);', page)
-        self.assertIn('${TP_ICON_SVG}', page)
+        self.assertRegex(page, r"kind: 'plugin', id: 'torrent_guard', [^}]*logo: 'shield'")
+        self.assertIn("shield: '/static/img/protocols/torrent-guard.svg'", page)
+        self.assertIn('${marketplaceLogo(app.logo, _(app.titleKey))}', page)
+        self.assertIn('<svg', self.read('static/img/protocols/torrent-guard.svg'))
 
     def test_install_shim_reports_partial_errors(self):
         page = (ROOT / 'templates' / 'server.html').read_text(encoding='utf-8')

@@ -32,10 +32,12 @@ class CheburcheckCounterBrowserTests(unittest.TestCase):
     def setUp(self):
         from playwright.sync_api import sync_playwright
         self._pw = sync_playwright().start()
+        self.addCleanup(self._pw.stop)
         options = {}
         if os.environ.get('PANEL_BROWSER_EXECUTABLE'):
             options['executable_path'] = os.environ['PANEL_BROWSER_EXECUTABLE']
         self.browser = self._pw.chromium.launch(headless=True, **options)
+        self.addCleanup(self.browser.close)
         self.page = self.browser.new_page()
         self.errors = []
         self.page.on('pageerror', lambda error: self.errors.append(str(error)))
@@ -45,10 +47,6 @@ class CheburcheckCounterBrowserTests(unittest.TestCase):
             '<button id="cheburcheckBtn" type="button"></button>'
             '<table><tbody id="rows"></tbody></table>'
             '<script>' + STUBS + _cheburcheck_block() + '</script>')
-
-    def tearDown(self):
-        self.browser.close()
-        self._pw.stop()
 
     def _record(self, **probe):
         return {'status': 'clean', 'checked_at': None,

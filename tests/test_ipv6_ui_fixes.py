@@ -409,6 +409,9 @@ PROTOCOL_UNINSTALL_KEYS = {
 }
 
 SUBSCRIPTION_KEYS = {
+    'subscription_user', 'subscription_download_qr', 'subscription_share_qr',
+    'subscription_generate_hint', 'subscription_private_hint', 'subscription_updated',
+    'subscription_update_failed', 'subscription_busy', 'subscription_partial',
     'subscription_title', 'subscription_desc', 'subscription_enable',
     'subscription_server_label', 'subscription_server_hint',
     'subscription_path_label', 'subscription_path_hint', 'subscription_push',
@@ -891,6 +894,38 @@ RELEASE_FEATURE_KEYS = {
 }
 
 
+REDESIGN_KEYS = {
+    'drag_server', 'mobile_recently_opened', 'mobile_search', 'mobile_search_cancel',
+    'mobile_search_no_results', 'mobile_search_placeholder', 'nav_more', 'nav_overview',
+    'navigation_search_placeholder', 'overview_actions_eyebrow', 'overview_active_protocols',
+    'overview_connections', 'overview_eyebrow', 'overview_fleet_status',
+    'overview_host_not_set', 'overview_manage_servers', 'overview_metrics',
+    'overview_no_servers', 'overview_no_servers_desc', 'overview_not_configured',
+    'overview_protocols_short', 'overview_quick_actions', 'overview_server_status',
+    'overview_servers', 'overview_status_eyebrow', 'overview_subtitle', 'overview_title',
+    'overview_user_status_desc', 'overview_user_status_title', 'overview_users',
+    'overview_view_all', 'panel_online', 'panel_version', 'primary_navigation',
+    'profile_access_log', 'profile_account', 'profile_email_missing', 'quick_actions',
+    'quick_domain', 'quick_order_vps', 'quick_support_ticket', 'quick_topup',
+    'recently_opened', 'search_open', 'search_results', 'search_select',
+    'server_load_disk_usage', 'server_load_download', 'server_load_ipv6',
+    'server_load_loadavg', 'server_load_status_offline', 'server_load_status_online',
+    'server_load_status_total', 'server_load_swap', 'server_load_traffic',
+    'server_load_upload', 'show_service_description', 'toggle_navigation',
+    'users_bulk_action', 'users_bulk_actions', 'users_bulk_apply', 'users_bulk_danger',
+    'users_bulk_delete', 'users_bulk_reset_traffic', 'users_bulk_update', 'users_columns',
+    'users_confirm_delete', 'users_connection_first', 'users_connection_last',
+    'users_created_at', 'users_first_connection', 'users_no_change', 'users_select_all',
+    'users_selected_count', 'users_status_active', 'users_status_disabled',
+    'users_traffic_current', 'users_traffic_total',
+}
+
+CHRISTMAS_KEYS = {
+    'christmas_description', 'christmas_enabled', 'christmas_snow_description',
+    'christmas_title',
+}
+
+
 class TestC6Translations(unittest.TestCase):
     def test_key_sets_are_equal_and_keep_existing_keys(self):
         sets = {locale: set(translation(locale)) for locale in LOCALES}
@@ -922,7 +957,8 @@ class TestC6Translations(unittest.TestCase):
                                     - SRV_WARP_CASCADE_KEYS - CONN_MONITOR_KEYS
                                     - SUPPORT_READ_ONLY_UI_KEYS
                                     - RKN_SCANLOG_KEYS
-                                    - AWG_PLUGIN_REBOOT_KEYS - RELEASE_FEATURE_KEYS))
+                                    - AWG_PLUGIN_REBOOT_KEYS - RELEASE_FEATURE_KEYS
+                                    - REDESIGN_KEYS - CHRISTMAS_KEYS))
         self.assertEqual(hashlib.sha256(previous.encode('utf-8')).hexdigest(),
                          PRE_PANEL_ACCESS_KEYS_SHA256,
                          'Existing catalogue changed outside the declared additions')
@@ -943,7 +979,8 @@ class TestC6Translations(unittest.TestCase):
                         | XRAY_WARP_EGRESS_KEYS | CONFIG_NAME_KEYS
                         | SRV_WARP_CASCADE_KEYS | CONN_MONITOR_KEYS
                         | SUPPORT_READ_ONLY_UI_KEYS | RKN_SCANLOG_KEYS
-                        | AWG_PLUGIN_REBOOT_KEYS | RELEASE_FEATURE_KEYS):
+                        | AWG_PLUGIN_REBOOT_KEYS | RELEASE_FEATURE_KEYS
+                        | REDESIGN_KEYS | CHRISTMAS_KEYS):
                 self.assertIn(key, data)
                 self.assertTrue(str(data[key]).strip(), "%s empty in %s" % (key, locale))
 

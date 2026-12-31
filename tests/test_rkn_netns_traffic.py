@@ -507,6 +507,8 @@ class Sandbox:
             'BASELINE_FILE': _p(self.conf / 'baseline'),
             'UPDATE_STATUS_FILE': _p(self.conf / 'update_status'),
             'ENSURE_STATUS_FILE': _p(self.tmp / 'ensure.status'),
+            'LOGROTATE_FILE': _p(self.tmp / 'logrotate-rkn-extra-block'),
+            'DOCKER_CACHE_FILE': _p(self.tmp / 'docker-layer.cache'),
             'CACHE_DIR': _p(self.cache),
             'SETS_DUMP': _p(self.cache / 'sets.dump'),
             'CACHE_MAP': _p(self.cache / 'nets.map'),
@@ -1347,6 +1349,7 @@ rkn() {
         LAST_ERROR_FILE="$CONF/last_error" BASELINE_FILE="$CONF/baseline" \
         UPDATE_STATUS_FILE="$CONF/update_status" \
         ENSURE_STATUS_FILE="$W/ensure.status" CACHE_DIR="$W/cache" \
+        LOGROTATE_FILE="$W/logrotate-rkn-extra-block" DOCKER_CACHE_FILE="$W/docker-layer.cache" \
         SETS_DUMP="$W/cache/sets.dump" CACHE_MAP="$W/cache/nets.map" \
         MANIFEST="$W/cache/manifest.json" UNIT_SERVICE="$W/units/a.service" \
         UNIT_TIMER="$W/units/a.timer" SBIN_DIR="$W/sbin" BACKUP_ROOT="$W/backups" \

@@ -137,6 +137,12 @@
     const next = byId('next');
     const requestedSection = new URLSearchParams(window.location.search).get('section');
     let section = sectionKeys.includes(requestedSection) ? requestedSection : 'containers';
+    for (const link of document.querySelectorAll('#workerSidebarNav a, #workerMobileNav a')) {
+        if (link.dataset.section === section) {
+            link.setAttribute('aria-current', 'page');
+            link.classList.add('active');
+        }
+    }
     let items = null;
     let page = 1;
     let sortKey = null;

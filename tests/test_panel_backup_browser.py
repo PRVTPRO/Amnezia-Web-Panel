@@ -21,7 +21,7 @@ class BackupBrowserTests(StateFixture, unittest.TestCase):
         import app as panel
         root=Path(panel.__file__).parent
         strings=json.loads((root/'translations/en.json').read_text(encoding='utf-8'))
-        admin={'id':'admin','role':'admin'}
+        admin={'id':'admin','role':'admin','username':'admin'}
         with patch.object(panel,'DATA_FILE',str(self.data)), patch.object(panel,'_check_admin',return_value=admin), patch.object(panel,'get_current_user',return_value=admin):
             response=TestClient(panel.app).get('/settings')
         self.assertEqual(response.status_code,200)
@@ -39,6 +39,8 @@ class BackupBrowserTests(StateFixture, unittest.TestCase):
             try:
                 for width in [375,768,1440]:
                     page=browser.new_page(viewport={'width':width,'height':1000});page.route('**/*',lambda route:route.abort())
+                    # The local stylesheet imports Inter. Keep this test offline without failing the CSS load.
+                    page.route('https://fonts.googleapis.com/**',lambda route:route.fulfill(content_type='text/css',body=''))
                     errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
                     page.set_content(html);page.add_style_tag(content=(root/'static/css/style.css').read_text(encoding='utf-8'))
                     page.evaluate('(scripts)=>scripts.forEach(script=>new Function(script))',scripts)

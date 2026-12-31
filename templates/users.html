@@ -89,7 +89,94 @@
     .bulk-drawer-footer { display: flex; gap: var(--space-sm); justify-content: flex-end; padding-top: var(--space-lg); }
     @media (prefers-reduced-motion: reduce) { .bulk-actions-drawer { transition: none; } }
     @media (max-width: 700px) { .users-toolbar { align-items: stretch; } .users-toolbar > * { width: 100%; } }
-    @media (max-width: 700px) { .users-table { min-width: 920px; } .bulk-actions-drawer { width: 100vw; } }
+    @media (max-width: 700px) { .bulk-actions-drawer { width: 100vw; } }
+    .users-page-header .page-header__search { flex-basis: 210px; }
+    .users-page-header .page-header__actions { max-width: 100%; }
+    .users-column-picker { max-width: 100%; max-height: 60dvh; overflow-y: auto; }
+    #pagination { flex-wrap: wrap; }
+    #subscriptionDialog {
+        width: min(440px, calc(100% - 32px));
+        max-height: 90dvh;
+        margin: auto;
+        padding: clamp(16px, 4vw, 28px);
+        color: var(--text-primary);
+        background: var(--bg-card);
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius-lg);
+        box-shadow: var(--shadow-lg);
+        overflow-wrap: anywhere;
+    }
+    #subscriptionDialog::backdrop { background: var(--bg-modal); }
+    #subscriptionDialog [hidden] { display: none; }
+    #subscriptionDialog .modal-close { flex-shrink: 0; }
+    #subscriptionDialog .btn { padding: 10px 12px; line-height: 1.3; white-space: normal; }
+    #subscriptionDialog p { color: var(--text-secondary); font-size: .85rem; }
+    #subscriptionQr canvas { display: block; width: min(100%, 256px); height: auto; margin: var(--space-md) auto; border-radius: 8px; }
+    #subscriptionUrl { resize: vertical; font: .85rem/1.5 monospace; margin: var(--space-md) 0; }
+    .subscription-actions { display: flex; flex-wrap: wrap; gap: var(--space-sm); }
+    .subscription-actions .btn { flex: 1 1 auto; }
+    #subscriptionCopy { flex-basis: 100%; }
+    #subscriptionRebuild { width: 100%; margin-top: var(--space-sm); }
+    #subscriptionStatus:not(:empty) { margin-top: var(--space-sm); }
+    .row-actions [data-action="subscription"] { margin-inline-end: auto; }
+    @media (max-width: 768px) {
+        .page--users #userSearch { font-size: 16px; min-height: 44px; }
+    }
+    @media (max-width: 1024px) {
+        .users-page-header {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr);
+            grid-template-areas: 'title' 'search' 'actions';
+        }
+        .users-page-header .page-header__search { width: 100%; max-width: none; }
+        .users-page-header .page-header__actions { width: 100%; margin: 0; }
+        .users-page-header .btn { flex: 1 1 auto; padding: 8px 12px; white-space: normal; line-height: 1.3; }
+        .users-table-wrap { overflow: visible; border: 0; background: none; box-shadow: none; }
+        .users-table { display: block; min-width: 0; }
+        .users-table thead { display: none; }
+        .users-table tbody {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+            gap: var(--space-md);
+        }
+        .users-table tr {
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: var(--radius-lg);
+            padding: var(--space-md);
+            position: relative;
+        }
+        .users-table td:not([hidden]) {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: var(--space-sm);
+            padding: 7px 0;
+            white-space: normal;
+            overflow-wrap: anywhere;
+            text-align: end;
+            border: 0;
+        }
+        .users-table td[data-label]::before {
+            content: attr(data-label);
+            flex: 0 0 42%;
+            color: var(--text-secondary);
+            text-align: start;
+            font-size: .82rem;
+        }
+        .users-table td[data-table-column="select"] { position: absolute; inset-inline-start: var(--space-md); top: var(--space-md); }
+        .users-table td[data-table-column="select"] input { width: 18px; height: 18px; }
+        .users-table td:nth-child(1 of :not([hidden], [data-table-column="select"])) { padding-inline-start: 28px; min-height: 36px; }
+        .users-table td[data-table-column="username"] { text-align: start; font-size: 1rem; }
+        .users-table td[data-table-column="id"] .numeric { direction: ltr; unicode-bidi: isolate; }
+        .users-table td[data-table-column="actions"] { margin-top: auto; padding-bottom: 0; }
+        .users-table .row-actions { width: 100%; flex-wrap: wrap; border-top: 1px solid var(--border-color); padding-top: 12px; }
+        .users-table .row-actions .btn { min-height: 40px; min-width: 40px; }
+        .users-table .row-actions [data-action="subscription"] { flex-basis: 100%; }
+    }
     .conn-skeleton-block {
         background: linear-gradient(90deg, var(--border) 25%, rgba(255, 255, 255, 0.10) 37%, var(--border) 63%);
         background-size: 400% 100%;
@@ -268,6 +355,25 @@
 </section>
 
 {% if current_user.role == 'admin' %}
+<dialog id="subscriptionDialog" aria-labelledby="subscriptionTitle">
+    <div class="modal-header">
+        <div>
+            <h2 class="modal-title" id="subscriptionTitle">{{ _('subscription_user') }}</h2>
+            <p id="subscriptionUsername" dir="auto"></p>
+        </div>
+        <form method="dialog"><button class="modal-close" aria-label="{{ _('close') }}">×</button></form>
+    </div>
+    <div id="subscriptionQr" role="img" aria-label="{{ _('qr_code') }}"></div>
+    <p id="subscriptionHint"></p>
+    <textarea id="subscriptionUrl" class="form-input" dir="ltr" rows="3" readonly aria-label="URL"></textarea>
+    <div class="subscription-actions">
+        <button type="button" class="btn btn-primary" id="subscriptionCopy">{{ _('subscription_copy') }}</button>
+        <button type="button" class="btn btn-secondary" id="subscriptionDownload">{{ _('subscription_download_qr') }}</button>
+        <button type="button" class="btn btn-secondary" id="subscriptionShare">{{ _('subscription_share_qr') }}</button>
+    </div>
+    <button type="button" class="btn btn-secondary" id="subscriptionRebuild">{{ _('subscription_push') }}</button>
+    <p role="status" id="subscriptionStatus"></p>
+</dialog>
 <div class="bulk-drawer-backdrop" id="bulkActionsBackdrop" hidden onclick="closeBulkActionsDrawer()"></div>
 <aside class="bulk-actions-drawer" id="bulkActionsDrawer" hidden role="dialog" aria-modal="true"
        aria-labelledby="bulkActionsTitle">
@@ -844,16 +950,28 @@
             id: `<span class="numeric">${escapeHtml(u.id)}</span>`,
             status: `<span class="badge badge-${u.enabled ? 'success' : 'danger'}">${u.enabled ? _('users_status_active') : _('users_status_disabled')}</span>`,
             expiration_date: formatUserDate(u.expiration_date),
-            traffic_reset: `<div>${escapeHtml(_(`traffic_reset_${u.traffic_reset_strategy || 'never'}`))}</div><div class="user-secondary">${formatUserDate(u.last_reset_at)}</div>`,
+            traffic_reset: `<div>${escapeHtml(_(`traffic_reset_${u.traffic_reset_strategy || 'never'}`))}<div class="user-secondary">${formatUserDate(u.last_reset_at)}</div></div>`,
             traffic_current: `<span class="numeric">${formatUserGb(u.traffic_used)}</span>`,
             traffic_total: `<span class="numeric">${formatUserGb(u.traffic_total)}</span>`,
             created_at: formatUserDate(u.created_at),
             connections_count: `<button type="button" class="btn btn-secondary btn-sm" data-action="view-connections" data-user-id="${escapeHtml(u.id)}" data-username="${escapeHtml(username)}">${escapeHtml(u.connections_count || 0)}</button>`,
             first_connection: formatUserDate(u.first_connection),
             last_connection: formatUserDate(u.last_connection),
-            actions: `{% if current_user.role == 'admin' %}<div class="row-actions"><button class="btn btn-secondary btn-sm btn-icon" data-action="add-connection" data-user-id="${escapeHtml(u.id)}" data-username="${escapeHtml(username)}" title="${_('add_connection')}">+</button><button class="btn btn-secondary btn-sm btn-icon" data-action="edit-user" data-edit-user="${escapeHtml(JSON.stringify(editData))}" title="${_('edit')}">${ICON_PENCIL}</button><button class="btn btn-danger btn-sm btn-icon" data-action="delete-user" data-user-id="${escapeHtml(u.id)}" title="${_('delete')}">${ICON_TRASH}</button></div>{% endif %}`,
+            actions: `{% if current_user.role == 'admin' %}<div class="row-actions">
+                ${u.can_rebuild_subscription ? `<button type="button" class="btn btn-secondary btn-sm" data-action="subscription" aria-haspopup="dialog">${escapeHtml(_('subscription_user'))}</button>` : ''}
+                <button class="btn btn-secondary btn-sm btn-icon" data-action="add-connection" data-user-id="${escapeHtml(u.id)}" data-username="${escapeHtml(username)}" title="${_('add_connection')}">+</button>
+                <button type="button" class="btn btn-secondary btn-sm btn-icon" data-action="share-user" aria-haspopup="dialog"
+                        title="${escapeHtml(_('share_access'))}" aria-label="${escapeHtml(_('share_access'))}">${ICON_SHARE}</button>
+                <button type="button" class="btn btn-secondary btn-sm btn-icon" data-action="mail-user" aria-haspopup="dialog"
+                        ${u.email ? '' : 'disabled'} title="${escapeHtml(_(u.email ? 'mail_send_btn' : 'mail_no_email_hint'))}"
+                        aria-label="${escapeHtml(_('mail_send_btn'))}">${ICON_MAIL}</button>
+                <button class="btn btn-secondary btn-sm btn-icon" data-action="edit-user" data-edit-user="${escapeHtml(JSON.stringify(editData))}" title="${_('edit')}">${ICON_PENCIL}</button>
+                <button class="btn btn-danger btn-sm btn-icon" data-action="delete-user" data-user-id="${escapeHtml(u.id)}" title="${_('delete')}">${ICON_TRASH}</button>
+            </div>{% endif %}`,
         };
-        return `<td data-table-column="${column}">${cells[column] || '—'}</td>`;
+        const label = usersColumnDefinitions.find(item => item.key === column).label;
+        const caption = ['username', 'actions'].includes(column) ? '' : ` data-label="${escapeHtml(label)}"`;
+        return `<td data-table-column="${column}"${caption}>${cells[column] || '—'}</td>`;
     }
 
     function applyVisibleTableColumns() {
@@ -936,21 +1054,117 @@
         }[ch]));
     }
 
-    function copySubscriptionUrl(el) {
-        const url = el.dataset.suburl;
+    {% if current_user.role == 'admin' %}
+    const subscriptionDialog = document.getElementById('subscriptionDialog');
+    const subscriptionUrl = document.getElementById('subscriptionUrl');
+    const subscriptionQr = document.getElementById('subscriptionQr');
+    const subscriptionStatus = document.getElementById('subscriptionStatus');
+    const subscriptionCopy = document.getElementById('subscriptionCopy');
+    const subscriptionDownload = document.getElementById('subscriptionDownload');
+    const subscriptionShare = document.getElementById('subscriptionShare');
+    const subscriptionRebuild = document.getElementById('subscriptionRebuild');
+    let subscriptionUser = null;
+    let subscriptionFile = null;
+
+    function renderSubscription(user) {
+        const url = user.sub_url || '';
+        subscriptionQr.replaceChildren();
+        subscriptionFile = null;
+        subscriptionDownload.hidden = subscriptionShare.hidden = true;
+        subscriptionUrl.value = url;
+        subscriptionUrl.hidden = subscriptionCopy.hidden = subscriptionQr.hidden = !url;
+        document.getElementById('subscriptionHint').textContent = url
+            ? _('subscription_private_hint') : _('subscription_generate_hint');
         if (!url) return;
-        const done = () => {
-            const old = el.textContent;
-            el.textContent = '✓ ' + (_('copied') || 'Copied');
-            setTimeout(() => { el.textContent = old; }, 1500);
-        };
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(url).then(done)
-                .catch(() => window.prompt(_('subscription_copy'), url));
-        } else {
-            window.prompt(_('subscription_copy'), url);
+        try {
+            // Keep the bearer URL local and include a white quiet zone in the PNG itself.
+            const source = document.createElement('div');
+            new QRCode(source, {text: url, width: 512, height: 512, correctLevel: QRCode.CorrectLevel.M});
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = 640;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#fff';
+            ctx.fillRect(0, 0, 640, 640);
+            ctx.drawImage(source.querySelector('canvas'), 64, 64);
+            subscriptionQr.append(canvas);
+            subscriptionDownload.hidden = false;
+            if (navigator.share && navigator.canShare) {
+                canvas.toBlob(blob => {
+                    if (!blob || !subscriptionQr.contains(canvas)) return;
+                    const file = new File([blob], 'subscription.png', {type: 'image/png'});
+                    if (navigator.canShare({files: [file]})) {
+                        subscriptionFile = file;
+                        subscriptionShare.hidden = false;
+                    }
+                });
+            }
+        } catch {
+            subscriptionStatus.textContent = _('qr_error');
         }
     }
+
+    function openSubscription(user) {
+        subscriptionUser = user;
+        document.getElementById('subscriptionUsername').textContent = user.username || user.id;
+        subscriptionStatus.textContent = user.rebuilding ? _('loading') : '';
+        subscriptionRebuild.disabled = !!user.rebuilding;
+        renderSubscription(user);
+        subscriptionDialog.showModal();
+    }
+
+    subscriptionDialog.addEventListener('close', () => {
+        if (subscriptionDialog.open) return;
+        subscriptionUser = subscriptionFile = null;
+        subscriptionUrl.value = '';
+        subscriptionQr.replaceChildren();
+    });
+    subscriptionRebuild.addEventListener('click', async () => {
+        const user = subscriptionUser;
+        if (!user || user.rebuilding) return;
+        user.rebuilding = subscriptionRebuild.disabled = true;
+        subscriptionStatus.textContent = _('loading');
+        try {
+            const result = await apiCall(`/api/users/${encodeURIComponent(user.id)}/subscription/rebuild`, 'POST');
+            if (result.status !== 'success' || !result.url) throw new Error();
+            user.sub_url = result.url;
+            if (user !== subscriptionUser) return;
+            subscriptionStatus.textContent = result.partial ? _('subscription_partial') : _('subscription_updated');
+            renderSubscription(user);
+        } catch (error) {
+            const busy = error.payload?.code === 'busy';
+            // A changed host or revoked token invalidates the displayed link.
+            if (!busy) user.sub_url = null;
+            if (user !== subscriptionUser) return;
+            if (!busy) renderSubscription(user);
+            subscriptionStatus.textContent = busy ? _('subscription_busy') : _('subscription_update_failed');
+        } finally {
+            user.rebuilding = false;
+            if (user === subscriptionUser) subscriptionRebuild.disabled = false;
+        }
+    });
+    subscriptionCopy.addEventListener('click', async () => {
+        const user = subscriptionUser;
+        try {
+            await navigator.clipboard.writeText(subscriptionUrl.value);
+            if (user === subscriptionUser) subscriptionStatus.textContent = _('copied');
+        } catch {
+            if (user === subscriptionUser) window.prompt(_('subscription_copy'), subscriptionUrl.value);
+        }
+    });
+    subscriptionDownload.addEventListener('click', () => {
+        const link = document.createElement('a');
+        link.download = 'subscription.png';
+        link.href = subscriptionQr.querySelector('canvas').toDataURL('image/png');
+        link.click();
+    });
+    subscriptionShare.addEventListener('click', async () => {
+        const file = subscriptionFile;
+        try { await navigator.share({files: [file]}); }
+        catch (error) {
+            if (error.name !== 'AbortError' && file === subscriptionFile) subscriptionStatus.textContent = _('error');
+        }
+    });
+    {% endif %}
 
 
     /* ===== Send configs and links by email ===== */
@@ -1018,7 +1232,7 @@
         try {
             if (mailMode === 'single') {
                 options.recipient = document.getElementById('mailRecipient').value.trim();
-                const res = await apiCall(`/api/users/${mailUserId}/mail/send`, 'POST', options);
+                const res = await apiCall(`/api/users/${encodeURIComponent(mailUserId)}/mail/send`, 'POST', options);
                 showToast(_('mail_sent_ok').replace('{}', res.email), 'success');
                 closeModal('mailModal');
             } else {
@@ -1141,10 +1355,22 @@
                     strategy: u.traffic_reset_strategy || 'never',
                     expiration: u.expiration_date || ''
                 };
-                const cells = usersVisibleColumns.map(column => renderUserTableCell(column, u, editData, username)).join('');
+                const cells = usersColumnDefinitions.map(column => renderUserTableCell(column.key, u, editData, username)).join('');
                 return `<tr class="${u.enabled ? '' : 'is-disabled'}" data-user-row="${escapeHtml(u.id)}"><td data-table-column="select"><input type="checkbox" data-user-select="${escapeHtml(u.id)}" aria-label="${escapeHtml(username)}"></td>${cells}</tr>`;
             }).join('');
 
+            {% if current_user.role == 'admin' %}
+            // Keep subscription and share tokens out of the table markup.
+            grid.querySelectorAll('tr').forEach((row, i) => {
+                const user = data.users[i];
+                row.querySelector('[data-action="subscription"]')?.addEventListener('click',
+                    () => openSubscription(user));
+                row.querySelector('[data-action="share-user"]').addEventListener('click',
+                    () => openShareModal(user));
+                row.querySelector('[data-action="mail-user"]').addEventListener('click',
+                    () => openMailModal(user));
+            });
+            {% endif %}
             grid.querySelectorAll('input[data-user-select]').forEach(input => {
                 input.checked = usersSelectedIds.has(input.dataset.userSelect);
             });
@@ -2588,18 +2814,13 @@
         }
     }
 
-    function openShareModal(dataset) {
-        currentSharedUser = dataset.id;
-        document.getElementById('shareModalTitle').textContent = `${_('share_access')} — ${dataset.username}`;
-        document.getElementById('shareEnabled').checked = dataset.enabled === 'true';
+    function openShareModal(user) {
+        currentSharedUser = user;
+        document.getElementById('shareModalTitle').textContent = `${_('share_access')} — ${user.username || ''}`;
+        document.getElementById('shareEnabled').checked = user.share_enabled === true;
         document.getElementById('sharePassword').value = '';
-
-        let token = dataset.token;
-        if (!token || token === '') {
-            token = Math.random().toString(36).substring(2, 15);
-        }
-        const link = window.location.origin + '/share/' + token;
-        document.getElementById('shareLink').value = link;
+        document.getElementById('shareLink').value = user.share_token
+            ? window.location.origin + '/share/' + user.share_token : '';
 
         updateShareSetup();
         openModal('shareUserModal');
@@ -2620,17 +2841,19 @@
         spinner.classList.remove('hidden');
 
         try {
-            const body = {
-                enabled: document.getElementById('shareEnabled').checked,
-                password: document.getElementById('sharePassword').value
-            };
-            const result = await apiCall(`/api/users/${currentSharedUser}/share/setup`, 'POST', body);
-            if (result.share_token) {
-                const link = window.location.origin + '/share/' + result.share_token;
-                document.getElementById('shareLink').value = link;
-            }
+            const user = currentSharedUser;
+            const body = {enabled: document.getElementById('shareEnabled').checked};
+            // An empty string explicitly removes the existing password in the API.
+            const field = document.getElementById('sharePassword');
+            if (body.enabled && field.value) body.password = field.value;
+            const result = await apiCall(`/api/users/${encodeURIComponent(user.id)}/share/setup`, 'POST', body);
+            user.share_enabled = body.enabled;
+            if (result.share_token) user.share_token = result.share_token;
+            if (currentSharedUser !== user) return;
+            field.value = '';
+            document.getElementById('shareLink').value = user.share_token
+                ? window.location.origin + '/share/' + user.share_token : '';
             showToast(_('success'), 'success');
-            setTimeout(() => window.location.reload(), 1000);
         } catch (err) {
             showToast(err.message, 'error');
         } finally {

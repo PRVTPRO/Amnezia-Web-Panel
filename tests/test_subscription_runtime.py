@@ -180,7 +180,8 @@ class PersistenceAndCoordinationTests(unittest.TestCase):
                 raise RuntimeError('temporary SSH failure')
             return user['sub_token'], 1, [], True
 
-        with patch.object(panel, '_subscription_mask_domain', return_value='mask.example'), \
+        with patch.object(panel, 'load_data', return_value=data), \
+             patch.object(panel, '_subscription_mask_domain', return_value='mask.example'), \
              patch.object(panel, '_open_subscription_batch', return_value=(Mock(), batch)), \
              patch.object(panel, 'push_user_subscription', side_effect=push), \
              patch.object(panel, '_persist_subscription_results', Mock()), \
@@ -229,7 +230,7 @@ class PersistenceAndCoordinationTests(unittest.TestCase):
              patch.object(panel, '_subscription_monitor_settings', ''), \
              patch.object(panel, '_subscription_last_full', 0.0), \
              patch.object(panel, 'load_data', return_value=data), \
-             patch.object(panel, 'auto_push_subscriptions', auto), \
+             patch.object(panel, '_auto_push_subscriptions_locked', auto), \
              patch.object(panel, '_apply_subscription_config', Mock()) as apply:
             panel._subscription_monitor_pass(now=100)
             panel._subscription_monitor_pass(now=200)
@@ -237,9 +238,9 @@ class PersistenceAndCoordinationTests(unittest.TestCase):
             data['users'][0]['traffic_used'] = 123
             panel._subscription_monitor_pass(now=300)
             panel._subscription_monitor_pass(now=4000)
-        self.assertEqual(auto.call_args_list[0].args, (data,))
+        self.assertEqual(auto.call_args_list[0].args, (data, None))
         self.assertEqual(auto.call_args_list[1].args, (data, ['u1']))
-        self.assertEqual(auto.call_args_list[2].args, (data,))
+        self.assertEqual(auto.call_args_list[2].args, (data, None))
 
 
 class BackgroundJobTests(unittest.TestCase):

@@ -103,21 +103,13 @@ class PeerUiBrowserSmokeTests(unittest.TestCase):
         except ImportError:
             raise unittest.SkipTest('Playwright is not installed')
         cls._playwright = sync_playwright().start()
+        cls.addClassCleanup(cls._playwright.stop)
         try:
             cls.browser = cls._playwright.chromium.launch(headless=True)
         except Exception as exc:
-            cls._playwright.stop()
             raise unittest.SkipTest(f'Chromium is not installed: {type(exc).__name__}: {exc}')
+        cls.addClassCleanup(cls.browser.close)
         cls.strings = json.loads((ROOT / 'translations' / 'en.json').read_text(encoding='utf-8'))
-
-    @classmethod
-    def tearDownClass(cls):
-        browser = getattr(cls, 'browser', None)
-        if browser is not None:
-            browser.close()
-        playwright = getattr(cls, '_playwright', None)
-        if playwright is not None:
-            playwright.stop()
 
     def setUp(self):
         ssh_guard = patch.object(panel, 'get_ssh', side_effect=AssertionError('Unexpected SSH call'))

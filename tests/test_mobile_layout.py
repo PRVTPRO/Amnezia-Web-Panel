@@ -8,11 +8,20 @@ TEMPLATES = ROOT / 'templates'
 STYLE = (ROOT / 'static' / 'css' / 'style.css').read_text(encoding='utf-8')
 
 
+def responsive_rules(css, width, selector):
+    # Locate the media query containing this component, not a section comment.
+    query = rf'^([ \t]*)@media \(max-width: {width}px\)\s*\{{(.*?)^\1\}}'
+    for _, rules in re.findall(query, css, re.MULTILINE | re.DOTALL):
+        if selector in rules:
+            return rules
+    raise AssertionError(f'No {selector} rules at {width}px')
+
+
 class TestMobileLayout(unittest.TestCase):
     def test_navigation_containers_have_no_primary_background(self):
         settings = re.search(r'\.settings-nav\s*\{([^}]*)\}', STYLE).group(1)
         self.assertNotIn('background: var(--bg-primary)', settings)
-        mobile = STYLE.split('/* Sticky header', 1)[1]
+        mobile = responsive_rules(STYLE, 768, '.mobile-tabbar {')
         header = re.search(r'\.app-header\s*\{([^}]*)\}', mobile).group(1)
         self.assertNotIn('background: var(--bg-primary)', header)
 
@@ -39,7 +48,9 @@ class TestMobileLayout(unittest.TestCase):
             )
 
     def test_style_css_mobile_layer_markers(self):
-        self.assertIn('/* ===== Mobile & PWA layer ===== */', STYLE)
+        mobile = responsive_rules(STYLE, 768, '.mobile-tabbar {')
+        self.assertRegex(mobile, r'\.mobile-tabbar\s*\{[^}]*position:\s*fixed')
+        self.assertRegex(mobile, r'\.cards-grid-2\s*\{[^}]*grid-template-columns:\s*1fr;')
         for marker in (
             '.mobile-tabbar',
             '.cards-grid-2',
@@ -64,10 +75,11 @@ class TestMobileLayout(unittest.TestCase):
     def test_logout_uses_visible_icon_not_btn_before(self):
         """Logout must not rely on .btn::before (hover overlay has opacity:0)."""
         base = (TEMPLATES / 'base.html').read_text(encoding='utf-8')
-        self.assertIn('nav-logout', base)
-        self.assertIn('nav-logout-icon', base)
+        dropdown = base.split('id="navProfileDropdown"', 1)[1].split('</a>', 1)[0]
+        self.assertRegex(dropdown, r'''<a href="/logout">\s*\{\{ ui_icon\('log-out', \d+\)''')
+        self.assertIn("_('nav_logout')", dropdown)
         self.assertNotIn(".nav-user .btn::before", STYLE)
-        self.assertIn('.nav-logout-icon', STYLE)
+        self.assertRegex(STYLE, r'\.nav-profile-dropdown a\s*\{[^}]*display:\s*flex')
 
     def test_app_container_does_not_trap_modal_stacking(self):
         """Page modals live inside .app-container; z-index there hides them under the tabbar."""
@@ -79,18 +91,21 @@ class TestMobileLayout(unittest.TestCase):
         )
 
     def test_mobile_modal_covers_tabbar_and_full_width(self):
-        self.assertIn('max-width: 100% !important', STYLE)
-        self.assertIn('.tab-icon', STYLE)
-        # Tab icons need an explicit box; blur lives on ::before so glyphs are not clipped
-        self.assertRegex(
-            STYLE,
-            r'\.tab-icon\s*\{[^}]*height:\s*1\.75em',
-        )
-        self.assertRegex(
-            STYLE,
-            r'\.mobile-tabbar\s*\{[^}]*overflow:\s*visible',
-        )
-        self.assertIn('.mobile-tabbar::before', STYLE)
+        mobile = responsive_rules(STYLE, 768, '.mobile-tabbar {')
+        sheet = responsive_rules(STYLE, 640, '.modal-backdrop {')
+        self.assertRegex(sheet, r'\.modal\s*\{[^}]*max-width:\s*100% !important')
+        backdrop_z = re.search(r'\.modal-backdrop\s*\{[^}]*z-index:\s*(\d+)', sheet)
+        tabbar_z = re.search(r'\.mobile-tabbar\s*\{[^}]*z-index:\s*(\d+)', mobile)
+        self.assertGreater(int(backdrop_z[1]), int(tabbar_z[1]))
+        # The non-shrinking icon box must fit its SVG in both dimensions.
+        box = re.search(r'\.tab-icon\s*\{([^}]+)\}', mobile)[1]
+        svg = re.search(r'\.tab-icon \.ui-icon\s*\{([^}]+)\}', mobile)[1]
+        self.assertIn('flex-shrink: 0', box)
+        for axis in ('width', 'height'):
+            size = rf'\b{axis}:\s*(\d+)px'
+            self.assertGreaterEqual(int(re.search(size, box)[1]), int(re.search(size, svg)[1]))
+        self.assertRegex(mobile, r'\.mobile-tabbar\s*\{[^}]*overflow:\s*visible')
+        self.assertIn('.mobile-tabbar::before', mobile)
 
     def test_manage_link_has_no_inline_flex(self):
         src = (TEMPLATES / 'index.html').read_text(encoding='utf-8')
@@ -156,10 +171,12 @@ class TestMobileLayout(unittest.TestCase):
             STYLE,
             r'@media \(hover: hover\) and \(pointer: fine\)\s*\{[^}]*::-webkit-scrollbar\s*\{',
         )
-        mobile_layer = STYLE.split('/* ===== Mobile & PWA layer ===== */', 1)[-1]
+        # The desktop sidebar has its own scrollbar. Check the global and
+        # document scrollbar widths everywhere outside the fine-pointer rule.
+        outside = re.sub(r'(?ms)^@media \(hover: hover\) and \(pointer: fine\)\s*\{.*?^\}', '', STYLE)
         self.assertNotRegex(
-            mobile_layer,
-            r'::-webkit-scrollbar\s*\{[^}]*width:\s*6px',
+            outside,
+            r'(?m)^\s*(?:html|body)?::-webkit-scrollbar\s*\{[^}]*width:\s*[1-9]',
         )
 
     def test_touch_hides_scrollbar_gutters(self):
@@ -185,22 +202,22 @@ class TestMobileLayout(unittest.TestCase):
 
     def test_mobile_full_width_buttons_are_opt_in(self):
         """Users toolbar/actions must not inherit full-width button styling."""
-        mobile_layer = STYLE.split('/* ===== Mobile & PWA layer ===== */', 1)[-1]
+        mobile_layer = responsive_rules(STYLE, 768, '.mobile-tabbar {')
         self.assertNotIn('.btn.btn-primary', mobile_layer)
         self.assertNotIn('.row-between .btn', mobile_layer)
         self.assertIn('.btn-full-mobile .btn', mobile_layer)
 
-    def test_user_cards_have_tight_height(self):
-        """User cards must not reserve empty vertical space for optional data."""
+    def test_mobile_user_rows_have_tight_height(self):
+        """Mobile table rows become cards without reserving space for hidden cells."""
         users = (TEMPLATES / 'users.html').read_text(encoding='utf-8')
-        self.assertIn('user-card', users)
-        self.assertIn('user-card-body', users)
-        self.assertNotRegex(STYLE, r'\.user-card\s*\{[^}]*min-height:\s*220px')
-        self.assertNotRegex(STYLE, r'\.user-card-body\s*\{[^}]*min-height')
-        self.assertRegex(
-            STYLE,
-            r'\.user-card\s+\.client-actions\s*\{[^}]*margin-top:\s*var\(--space-sm\)',
-        )
+        mobile = responsive_rules(users, 1024, '.users-table tr {')
+        row = re.search(r'\.users-table tr\s*\{([^}]+)\}', mobile)[1]
+        self.assertIn('flex-direction: column', row)
+        self.assertNotIn('height:', row)
+        self.assertRegex(mobile, r'\.users-table td:not\(\[hidden\]\)\s*\{[^}]*display:\s*flex')
+        actions = re.search(r'\.users-table \.row-actions\s*\{([^}]+)\}', mobile)[1]
+        self.assertIn('flex-wrap: wrap', actions)
+        self.assertLessEqual(int(re.search(r'padding-top:\s*(\d+)px', actions)[1]), 12)
 
     def test_primary_pages_use_scoped_page_headers(self):
         expected = {
@@ -232,12 +249,14 @@ class TestMobileLayout(unittest.TestCase):
         ):
             self.assertIn(marker, STYLE, f'missing CSS marker {marker}')
 
-    def test_entity_cards_are_scoped_not_global_client_items(self):
+    def test_entity_actions_are_scoped_not_global_client_items(self):
         users = (TEMPLATES / 'users.html').read_text(encoding='utf-8')
         mine = (TEMPLATES / 'my_connections.html').read_text(encoding='utf-8')
-        self.assertIn('entity-card user-card', users)
+        self.assertIn('<table class="users-table"', users)
+        self.assertIn('<div class="row-actions">', users)
+        self.assertRegex(users, r'\.users-table \.row-actions\s*\{[^}]*display:\s*flex')
+        self.assertNotRegex(users, r'(?m)^\s*\.client-actions\s*\{')
         self.assertIn('entity-card connection-card', mine)
-        self.assertIn('entity-card-actions', users)
         self.assertIn('entity-card-actions', mine)
         self.assertIn('.entity-card', STYLE)
         self.assertIn('.entity-card-actions', STYLE)
@@ -267,7 +286,7 @@ class TestMobileLayout(unittest.TestCase):
             src = (TEMPLATES / name).read_text(encoding='utf-8')
             self.assertIn('page-header__actions', src, f'{name} missing actions container')
         self.assertRegex(STYLE, r'\.page-header__actions\s*\{[^}]*margin-left:\s*auto')
-        mobile_layer = STYLE.split('/* ===== Mobile & PWA layer ===== */', 1)[-1]
+        mobile_layer = responsive_rules(STYLE, 768, '.mobile-tabbar {')
         self.assertIn('"title actions"', mobile_layer)
         self.assertIn('"search search"', mobile_layer)
         self.assertNotIn('page-header--stack-mobile', STYLE)

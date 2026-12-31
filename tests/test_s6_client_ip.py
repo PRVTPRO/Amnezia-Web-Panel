@@ -12,6 +12,7 @@ import json
 import os
 import socket
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -243,11 +244,29 @@ class _RouteFixture(unittest.TestCase):
 
 
 class RealSocketClientIpTests(_RouteFixture):
+    @staticmethod
+    def _peer_ips():
+        if sys.platform != 'darwin':
+            return ('127.0.0.2', '127.0.0.3')
+        # macOS does not bind arbitrary 127/8 aliases. Use a second local
+        # source address; the front still listens exclusively on loopback.
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_STREAM):
+            ip = info[4][0]
+            if ip not in ('127.0.0.1', '0.0.0.0'):
+                try:
+                    with socket.socket() as probe:
+                        probe.bind((ip, 0))
+                except OSError:
+                    continue
+                return (ip, '127.0.0.1')
+        raise RuntimeError('Client IP tests need two distinct local IPv4 addresses')
+
     def test_http_and_https_carry_two_real_peer_ips(self):
+        peers = self._peer_ips()
         with _BackendServer() as http_backend, \
                 _FrontServer(http_backend.port, backend_tls=False) as front:
             os.environ['PANEL_FRONT'] = '1'
-            for source_ip in ('127.0.0.2', '127.0.0.3'):
+            for source_ip in peers:
                 sock, status, payload, _ = _raw_get(source_ip, front.port)
                 sock.close()
                 self.assertEqual(status, 200, payload)
@@ -260,7 +279,7 @@ class RealSocketClientIpTests(_RouteFixture):
             with _BackendServer((cert_file, key_file)) as https_backend, \
                     _FrontServer(https_backend.port, backend_tls=True) as front:
                 os.environ['PANEL_FRONT'] = '1'
-                for source_ip in ('127.0.0.2', '127.0.0.3'):
+                for source_ip in peers:
                     status, payload = _tls_get(source_ip, front.port)
                     self.assertEqual(status, 200, payload)
                     self.assertEqual(payload['ip'], source_ip,
@@ -282,15 +301,15 @@ class RealSocketClientIpTests(_RouteFixture):
         with _BackendServer() as backend, \
                 _FrontServer(backend.port, backend_tls=False) as front:
             os.environ['PANEL_FRONT'] = '1'
-            sock, status, first, leftover = _raw_get(
-                '127.0.0.2', front.port, keep_alive=True)
+            source_ip = self._peer_ips()[0]
+            sock, status, first, leftover = _raw_get(source_ip, front.port, keep_alive=True)
             self.assertEqual(status, 200, first)
-            self.assertEqual(first['ip'], '127.0.0.2')
+            self.assertEqual(first['ip'], source_ip)
             sock.sendall(b'GET /__s6_client_ip HTTP/1.1\r\n'
                          b'Host: panel.example.com\r\nConnection: close\r\n\r\n')
             status2, second, _ = _read_http_response(sock, leftover)
             self.assertEqual(status2, 200, second)
-            self.assertEqual(second['ip'], '127.0.0.2')
+            self.assertEqual(second['ip'], source_ip)
             sock.close()
             self.assertTrue(
                 _wait_until(lambda: registry.stats()['active'] == 0),

@@ -54,12 +54,17 @@ class ServerPageRenderTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, path)
         return response.text
 
-    def test_dashboard_renders_the_awg2_protocol_badge(self):
+    def test_servers_page_supplies_the_awg2_protocol_badge(self):
         with TestClient(panel.app) as client:
             login = client.post('/api/auth/login', json={'username': 'admin', 'password': 'admin'})
             self.assertEqual(login.status_code, 200, login.text)
-            page = self.render(client, '/')
-        self.assertRegex(page, r'<span class="badge-dot"></span>\s+AWG2\s+</span>')
+            page = self.render(client, '/servers')
+        self.assertIn('data-server-load-inline="0"', page)
+        self.assertIn('/static/js/server-load.js', page)
+        payload = page.split('window.SERVER_LOAD_SERVERS = ', 1)[1].split(';', 1)[0]
+        server = json.loads(payload)[0]
+        self.assertEqual(server['uid'], 'entry-uid')
+        self.assertEqual([item['name'] for item in server['protocols']], ['AWG2'])
 
     def test_server_pages_render_with_exit_node_ui(self):
         with TestClient(panel.app) as client:

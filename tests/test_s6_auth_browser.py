@@ -179,16 +179,12 @@ class S6AuthBrowserTests(unittest.TestCase):
         except ImportError:
             raise unittest.SkipTest('Playwright is not installed')
         cls._pw = sync_playwright().start()
+        cls.addClassCleanup(cls._pw.stop)
         try:
             cls.browser = cls._pw.chromium.launch(headless=True)
         except Exception as exc:
-            cls._pw.stop()
             raise unittest.SkipTest(f'Chromium is not installed: {type(exc).__name__}')
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.browser.close()
-        cls._pw.stop()
+        cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
         self.tmp_data = tempfile.mkdtemp()

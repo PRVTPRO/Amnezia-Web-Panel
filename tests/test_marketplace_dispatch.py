@@ -21,6 +21,7 @@ const MARKETPLACE_APPS = [%s];
 const rknBlockStatus = %s;
 const calls = [];
 function _(key) { return key; }
+function marketplaceLogo() { return ''; }
 function baseInstalled(proto) { return proto !== 'rknblock' && %s; }
 function isMultiInstanceBase() { return %s; }
 function closeModal(name) { calls.push(['close', name]); }
@@ -106,7 +107,7 @@ class MarketplaceBrowserTests(unittest.TestCase):
             <div id="rknblock-status"></div><div id="rknblock-info"><div id="rknblock-info-grid"></div></div>
             <div id="rknblock-actions"><button id="rknblock-install-btn"></button></div><div id="rknblock-installed-actions">
             <button id="rknblock-toggle-btn"></button><button id="rknblock-uninstall-btn"></button></div></div></div>
-            <div id="marketplaceContent"></div><button id="checkBtn"></button><span id="checkBtnText"></span><span id="checkSpinner"></span>
+            <div id="marketplaceContent"><div id="marketplaceDynamicContent"></div></div><button id="checkBtn"></button><span id="checkBtnText"></span><span id="checkSpinner"></span>
             <div id="serverStatus"></div><div id="statusBadges"></div><select id="connProtoSelect"></select>
             <div id="installModalTitle"></div><div id="installForm"></div><div id="installDone"></div><div id="installProgress"></div>
             <div id="installLog"></div><div id="installProgressFill"></div>'''
@@ -118,6 +119,7 @@ let smartRouteStatus=null, smartRoutePending=false, currentProtocolStatus={}, in
 const SMARTROUTE_RECORDED=false;
 let warpStatus=null;
 function warpIsInstalled() { return false; }
+function marketplaceLogo() { return ''; }
 const MARKETPLACE_APPS=[{proto:'rknblock',category:'security',title:'RKN Block',descKey:'description',icon:''}];
 const MARKETPLACE_CATEGORIES=[{id:'security',titleKey:'security',icon:''}];
 document.body.dataset.serverUid='fixture-node';
@@ -153,6 +155,7 @@ const apiCall=(url,method='GET')=>{calls.push({url,method});
                 for width in (375, 1440):
                     with self.subTest(width=width):
                         page = browser.new_page(viewport={'width': width, 'height': 900})
+                        page.set_default_timeout(5000)
                         page.set_content(html)
                         page.add_script_tag(content=prelude + '\n'.join(functions))
                         page.evaluate('applyInstalledAppsVisibility(); renderMarketplace()')
@@ -245,7 +248,7 @@ const apiCall=(url,method='GET')=>{calls.push({url,method});
                 for proto, installed, multi in [("rknblock", False, False), ("rknblock", True, False), ("awg", False, False), ("awg", True, False), ("awg", True, True)]:
                     with self.subTest(proto=proto, installed=installed, multi=multi):
                         page = browser.new_page()
-                        page.set_content('<div id="marketplaceContent"></div>')
+                        page.set_content('<div id="marketplaceContent"><div id="marketplaceDynamicContent"></div></div>')
                         page.add_script_tag(content=marketplace_script(installed, proto, multi))
                         page.evaluate("renderMarketplace()")
                         button = page.locator("button")

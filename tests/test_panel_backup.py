@@ -30,7 +30,7 @@ from credential_store import CredentialStore, default_key_path
 
 
 def fixture():
-    return {'users': [{'id': 'admin', 'role': 'admin', 'enabled': True, 'traffic_used': 510,
+    return {'users': [{'id': 'admin', 'username': 'admin', 'role': 'admin', 'enabled': True, 'traffic_used': 510,
                        'traffic_total': 910, 'traffic_limit': 500},
                       {'id': 'support', 'role': 'support', 'enabled': True},
                       {'id': 'owner', 'role': 'user', 'enabled': False}],
