@@ -9,9 +9,10 @@ import re
 import shutil
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -681,6 +682,105 @@ class FakeBatch:
         return {'changed': changed, 'removed': removed}
 
 
+class QueuedSubscriptionBuildTests(unittest.TestCase):
+    def setUp(self):
+        self.data = opt_in(state())
+        self.files, self.uploads, self.sudo = {}, [], []
+        self.ssh = Mock()
+        self.ssh.run_sudo_command.return_value = ('', '', 0)
+        self.ssh.upload_file_sudo.side_effect = lambda content, path, mode: self.files.update(
+            {Path(path).name: content})
+        self.jobs = {'job': {'status': 'queued'}}
+        self.req = SimpleNamespace()
+        for name, value in (
+                ('_SUBSCRIPTION_PUSH_JOBS', self.jobs),
+                ('_subscription_monitor_settings', ''), ('_subscription_monitor_users', {}),
+                ('_subscription_last_full', 0.0),
+                ('_check_admin', Mock(return_value={'role': 'admin'})),
+                ('_require_admin_strict', Mock(return_value={'role': 'admin'})),
+                ('load_data', lambda: deepcopy(self.data)),
+                ('save_data', lambda data: setattr(self, 'data', deepcopy(data))),
+                ('get_ssh', Mock(return_value=self.ssh)),
+                ('_open_subscription_batch', lambda *args: (self.ssh, FakeBatch(self))),
+                ('_apply_subscription_config', Mock()),
+                ('_subscription_mask_domain', Mock(return_value='mask.example')),
+                ('_subscription_connection_link', Mock(return_value='vless://ok'))):
+            patcher = patch.object(panel, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _queued(self, source, finish_previous):
+        # Complete the preceding operation exactly at lock handoff, without sleeps.
+        real_lock = panel._SUBSCRIPTION_BUILD_LOCK
+        lock = MagicMock()
+
+        def acquire(*args, **kwargs):
+            with patch.object(panel, '_SUBSCRIPTION_BUILD_LOCK', real_lock):
+                finish_previous()
+            return True
+
+        lock.__enter__.side_effect = lock.acquire.side_effect = acquire
+        with patch.object(panel, '_SUBSCRIPTION_BUILD_LOCK', lock):
+            if source == 'manual':
+                result = panel.api_subscription_push(self.req)
+            elif source == 'background':
+                panel._run_subscription_push_job('job')
+                result = self.jobs['job']
+            elif source == 'settings':
+                result = panel.api_subscription_settings_save(self.req, panel.SubscriptionSettingsRequest(
+                    enabled=True, server_uid='mask', name='Queued'))
+            else:
+                result = panel._subscription_monitor_pass(now=4000)
+        self.assertEqual(lock.__enter__.call_count + lock.acquire.call_count, 1)
+        return result
+
+    def _check_token_handoff(self, reset):
+        old, issued = 'a' * 32, 'b' * 32
+        for source in ('manual', 'background', 'settings', 'monitor'):
+            with self.subTest(source=source), \
+                 patch.object(panel.secrets, 'token_hex', side_effect=[issued, 'c' * 32]):
+                self.data = opt_in(state())
+                self.files.clear()
+                names_at_handoff = []
+                if reset:
+                    self.data['users'][0]['sub_token'] = old
+
+                def finish_previous():
+                    names_at_handoff.append(panel.subscription_settings(self.data)['name'])
+                    handler = panel.api_subscription_reset if reset else panel.api_user_subscription_rebuild
+                    self.assertEqual(handler(self.req, 'u1')['status'], 'success')
+                    self.assertEqual(set(self.files), {issued, issued + '.shadowrocket'})
+
+                result = self._queued(source, finish_previous)
+                self.assertEqual(result['status'], 'success')
+                self.assertEqual(names_at_handoff, [''])
+                self.assertEqual(self.data['users'][0]['sub_token'], issued)
+                self.assertEqual(set(self.files), {issued, issued + '.shadowrocket'})
+                if source == 'settings':
+                    self.assertEqual(panel.subscription_settings(self.data)['name'], 'Queued')
+
+    def test_queued_full_build_keeps_first_issued_files(self):
+        self._check_token_handoff(reset=False)
+
+    def test_queued_full_build_does_not_republish_reset_token(self):
+        self._check_token_handoff(reset=True)
+
+    def test_queued_full_build_rechecks_enabled_before_remote_access(self):
+        for source in ('manual', 'background', 'monitor'):
+            with self.subTest(source=source):
+                panel._subscription_mask_domain.reset_mock()
+                panel.get_ssh.reset_mock()
+                settings = self.data['settings']['subscription']
+                settings['enabled'] = True
+                result = self._queued(source, lambda: settings.update(enabled=False))
+                panel._subscription_mask_domain.assert_not_called()
+                panel.get_ssh.assert_not_called()
+                if source == 'manual':
+                    self.assertEqual(result.status_code, 409)
+                else:
+                    self.assertEqual(result['status'], 'failed' if source == 'background' else 'disabled')
+
+
 class AutoPushTests(unittest.TestCase):
     def setUp(self):
         self.data = state()
@@ -719,6 +819,33 @@ class AutoPushTests(unittest.TestCase):
         content, _ = self.uploads[0]
         self.assertIn('peer-1', base64.b64decode(content).decode())
 
+    def test_user_rebuild_preserves_token_and_other_files(self):
+        self.data['settings']['subscription'] = {'enabled': True, 'server_uid': 'mask'}
+        token = 'a' * 32
+        self.data['users'][0]['sub_token'] = token
+        self.files['b' * 32] = 'unrelated'
+        with patch.object(panel, '_require_admin_strict', return_value={'role': 'admin'}), \
+             patch.object(panel, 'load_data', return_value=self.data), \
+             patch.object(panel, 'get_ssh', return_value=self.ssh), \
+             patch.object(panel, '_subscription_mask_domain', return_value='mask.example'), \
+             patch.object(panel, '_subscription_connection_link', return_value='vless://example'):
+            result = panel.api_user_subscription_rebuild(SimpleNamespace(), 'u1')
+        self.assertEqual(result['url'], 'https://mask.example/sub/' + token)
+        self.assertEqual(set(self.files), {'b' * 32, token, token + '.shadowrocket'})
+        self.assertEqual(self.files['b' * 32], 'unrelated')
+        self.assertEqual(self.saved[0][0]['original_token'], token)
+
+    def test_auto_push_reports_partial_when_an_eligible_config_is_missing(self):
+        data = opt_in(mixed_state())
+        with patch.object(panel, 'get_ssh', return_value=self.ssh), \
+             patch.object(panel, '_subscription_mask_domain', return_value='mask.example'), \
+             patch.object(panel, '_subscription_connection_link',
+                          side_effect=['vless://example', None]):
+            result = panel.auto_push_subscriptions(data, ['u1'])
+        self.assertEqual(result['failed_users'], [])
+        self.assertEqual(result['partial_users'], ['u1'])
+        self.assertEqual(base64.b64decode(self.uploads[0][0]), b'vless://example')
+
     def test_auto_push_skips_identical_files_and_clears_dead_urls(self):
         self.data['settings'] = {'subscription': {
             'enabled': True, 'server_uid': 'mask', 'path': 'sub'}}
@@ -754,7 +881,8 @@ class AutoPushTests(unittest.TestCase):
         self.data = opt_in(self.data)
         manager = Mock()
         manager.get_client_config.return_value = 'vless://peer-1@entry:443'
-        with patch.object(panel, 'get_ssh', return_value=self.ssh), \
+        with patch.object(panel, 'load_data', return_value=self.data), \
+             patch.object(panel, 'get_ssh', return_value=self.ssh), \
              patch.object(panel, 'get_protocol_manager', return_value=manager), \
              patch.object(panel, '_subscription_mask_domain',
                           return_value='mask.example'), \
@@ -762,7 +890,7 @@ class AutoPushTests(unittest.TestCase):
                           side_effect=RuntimeError('nginx rejected the config')):
             with self.assertRaisesRegex(RuntimeError,
                                         'nginx rejected the config'):
-                panel.push_all_subscriptions(self.data)
+                panel.push_all_subscriptions()
 
     def test_auto_push_is_silent_when_disabled(self):
         self.data['settings'] = {'subscription': {
@@ -828,12 +956,13 @@ class AutoPushTests(unittest.TestCase):
             return ('', '', 0)
         self.ssh.run_sudo_command = lambda *a, **k: (
             self.sudo.append(a[0] if a else '') or ls(*a, **k))
-        with patch.object(panel, 'get_ssh', return_value=self.ssh), \
+        with patch.object(panel, 'load_data', return_value=self.data), \
+             patch.object(panel, 'get_ssh', return_value=self.ssh), \
              patch.object(panel, 'get_protocol_manager', return_value=fake_manager()), \
              patch.object(panel, '_subscription_mask_domain',
                           return_value='mask.example'), \
              patch.object(panel, '_apply_subscription_config', return_value=True):
-            outcome = panel.push_all_subscriptions(self.data)
+            outcome = panel.push_all_subscriptions()
 
         self.assertEqual(outcome['pushed'], [])
         self.assertEqual(self.uploads, [])
@@ -899,12 +1028,148 @@ class SubscriptionEndpointsTests(unittest.TestCase):
         data = state()
         data['settings'] = {'subscription': {
             'enabled': True, 'server_uid': 'mask', 'path': 'sub'}}
-        data['users'][0]['sub_url'] = 'https://mask.example/sub/tok'
+        data['users'][0]['sub_token'] = 'a' * 32
+        data['users'][0]['sub_url'] = 'https://mask.example/sub/' + 'a' * 32
         with patch.object(panel, 'load_data', return_value=data), \
-             patch.object(panel, '_check_admin', lambda request: True):
+             patch.object(panel, '_check_admin', return_value={'role': 'admin'}):
             result = panel.api_list_users(self.request(), search='', page=1, size=10)
         self.assertEqual(result['users'][0]['sub_url'],
-                         'https://mask.example/sub/tok')
+                         'https://mask.example/sub/' + 'a' * 32)
+        self.assertTrue(result['users'][0]['can_rebuild_subscription'])
+
+    def test_host_switch_hides_old_url_until_rebuild_succeeds(self):
+        data = opt_in(state())
+        data['servers'].append(dict(uid='new', host='198.51.100.10', protocols={'nginx': {}}))
+        token = 'a' * 32
+        data['users'][0].update(sub_token=token, sub_url='https://mask.example/sub/' + token)
+        snapshots = [data]
+        batch = Mock()
+        batch.commit.return_value = {'changed': 0, 'removed': 0}
+        req = panel.SubscriptionSettingsRequest(enabled=True, server_uid='new', path='sub')
+        with patch.object(panel, '_check_admin', return_value={'role': 'admin'}), \
+             patch.object(panel, 'load_data', side_effect=lambda: deepcopy(snapshots[-1])), \
+             patch.object(panel, 'save_data', side_effect=lambda d: snapshots.append(deepcopy(d))), \
+             patch.object(panel, 'get_ssh', return_value=Mock()), \
+             patch.object(panel, '_open_subscription_batch', return_value=(Mock(), batch)), \
+             patch.object(panel, '_apply_subscription_config'), \
+             patch.object(panel, '_subscription_mask_domain', return_value='new.example'), \
+             patch.object(panel, '_subscription_connection_link', side_effect=[None, 'vless://ok']):
+            failed = panel.api_subscription_settings_save(self.request(), req)
+            self.assertTrue(failed['errors'])
+            row = panel.api_list_users(self.request())['users'][0]
+            self.assertTrue(row['can_rebuild_subscription'])
+            self.assertIsNone(row['sub_url'])
+            self.assertIsNone(snapshots[1]['users'][0].get('sub_url'))
+            retry = panel.api_subscription_settings_save(self.request(), req)
+            self.assertEqual(retry['errors'], [])
+            row = panel.api_list_users(self.request())['users'][0]
+            self.assertEqual(row['sub_url'], 'https://new.example/sub/' + token)
+
+    def test_in_flight_push_cannot_restore_previous_hosts_url(self):
+        old = opt_in(state())
+        token = 'a' * 32
+        old['users'][0]['sub_token'] = token
+        latest = deepcopy(old)
+        latest['servers'][0]['uid'] = 'new'
+        latest['settings']['subscription']['server_uid'] = 'new'
+        latest['users'][0]['sub_url'] = 'https://new.example/sub/' + token
+        batch = Mock()
+        batch.commit.return_value = {'changed': 0, 'removed': 0}
+        for push, args in ((panel.auto_push_subscriptions, (deepcopy(old),)),
+                           (panel.push_all_subscriptions, ())):
+            with self.subTest(push=push.__name__), \
+                 patch.object(panel, 'load_data', side_effect=[deepcopy(old), deepcopy(latest)]), \
+                 patch.object(panel, 'save_data') as save, \
+                 patch.object(panel, 'get_ssh', return_value=Mock()), \
+                 patch.object(panel, '_open_subscription_batch', return_value=(Mock(), batch)), \
+                 patch.object(panel, '_apply_subscription_config'), \
+                 patch.object(panel, '_subscription_mask_domain', return_value='mask.example'), \
+                 patch.object(panel, '_subscription_connection_link', return_value='vless://ok'):
+                result = push(*args)
+                self.assertEqual(result['domain'], 'mask.example')
+                save.assert_not_called()
+
+    def test_subscription_controls_require_admin_and_eligible_connection(self):
+        for role, enabled, protocol in [('support', True, 'xray'), ('admin', False, 'xray'),
+                                        ('admin', True, 'awg')]:
+            with self.subTest(role=role, enabled=enabled, protocol=protocol):
+                data = state()
+                data['settings']['subscription'] = {'enabled': enabled, 'server_uid': 'mask'}
+                data['users'][0]['sub_token'] = 'a' * 32
+                data['users'][0]['sub_url'] = 'https://mask.example/sub/' + 'a' * 32
+                data['user_connections'][0]['protocol'] = protocol
+                with patch.object(panel, 'load_data', return_value=data), \
+                     patch.object(panel, '_check_admin', return_value={'role': role}), \
+                     patch.object(panel, 'get_ssh') as ssh:
+                    row = panel.api_list_users(self.request())['users'][0]
+                self.assertIsNone(row['sub_url'])
+                self.assertFalse(row['can_rebuild_subscription'])
+                ssh.assert_not_called()
+
+    def test_users_list_does_not_distribute_an_obsolete_url(self):
+        data = state()
+        data['settings']['subscription'] = {'enabled': True, 'server_uid': 'mask', 'path': 'new'}
+        user = data['users'][0]
+        user['sub_token'] = 'a' * 32
+        for stale in ('https://mask.example/old/' + user['sub_token'],
+                      'https://mask.example/new/' + 'b' * 32, 'not a URL'):
+            user['sub_url'] = stale
+            with patch.object(panel, 'load_data', return_value=data), \
+                 patch.object(panel, '_check_admin', return_value={'role': 'admin'}):
+                row = panel.api_list_users(self.request())['users'][0]
+            self.assertTrue(row['can_rebuild_subscription'])
+            self.assertIsNone(row['sub_url'])
+
+    def test_rebuild_refuses_unauthorized_disabled_and_missing_targets(self):
+        data = state()
+        req = SimpleNamespace(headers={'host': 'localhost'}, client=None, base_url='http://localhost/')
+        with patch.object(panel, 'load_data', return_value=data), \
+             patch.object(panel, '_check_admin', return_value={'role': 'support'}) as auth, \
+             patch.object(panel, '_auto_push_subscriptions_locked') as push:
+            def status(uid='u1'):
+                return panel.api_user_subscription_rebuild(req, uid).status_code
+            self.assertEqual(status(), 403)
+            auth.return_value = {'role': 'admin'}
+            req.headers['origin'] = 'https://other.example'
+            self.assertEqual(status(), 403)
+            req.headers.pop('origin')
+            self.assertEqual(status(), 409)
+            data['settings']['subscription'] = {'enabled': True, 'server_uid': 'mask'}
+            self.assertEqual(status('unknown'), 404)
+            data['user_connections'] = []
+            self.assertEqual(status(), 409)
+            push.assert_not_called()
+
+    def test_rebuild_and_reset_refuse_to_race_a_subscription_build(self):
+        with panel._SUBSCRIPTION_BUILD_LOCK, \
+             patch.object(panel, '_require_admin_strict', return_value={'role': 'admin'}), \
+             patch.object(panel, '_check_admin', return_value={'role': 'admin'}), \
+             patch.object(panel, 'load_data', return_value=opt_in(state())) as load, \
+             patch.object(panel, '_remove_subscription_files') as remove, \
+             patch.object(panel, 'push_user_subscription', side_effect=RuntimeError('unexpected write')):
+            for handler in (panel.api_user_subscription_rebuild, panel.api_subscription_reset):
+                with self.subTest(handler=handler.__name__):
+                    response = handler(self.request(), 'u1')
+                    self.assertEqual(response.status_code, 409)
+                    self.assertEqual(json.loads(response.body)['code'], 'busy')
+            load.assert_not_called()
+            remove.assert_not_called()
+
+    def test_rebuild_never_reports_stale_cache_as_success(self):
+        data = state()
+        data['settings']['subscription'] = {'enabled': True, 'server_uid': 'mask'}
+        data['users'][0].update(sub_token='a' * 32, sub_url='https://mask.example/sub/old')
+        with patch.object(panel, 'load_data', return_value=data), \
+             patch.object(panel, '_require_admin_strict', return_value={'role': 'admin'}), \
+             patch.object(panel, '_auto_push_subscriptions_locked') as push:
+            for outcome, status in [({'status': 'error'}, 502),
+                                    ({'status': 'success', 'failed_users': ['u1']}, 502),
+                                    ({'status': 'success', 'domain': 'mask.example'}, 409)]:
+                push.return_value = outcome
+                response = panel.api_user_subscription_rebuild(self.request(), 'u1')
+                self.assertEqual(response.status_code, status)
+                self.assertNotIn(b'https://', response.body)
+                push.assert_called_with(data, ['u1'])
 
     def test_server_scope_add_triggers_the_subscription_push(self):
         # Adding a connection from the server card

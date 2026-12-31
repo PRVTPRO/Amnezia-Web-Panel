@@ -274,12 +274,14 @@ class WarpImportUiGlobalsTests(unittest.TestCase):
                          body)
 
     def test_poller_prefers_the_flow_from_the_payload(self):
+        self.assertIn('onData: processInstallOpData', self.page)
         match = re.search(
-            r'async function pollInstallOp\(\)(.*?)\n    (?:async )?function ',
+            r'async function processInstallOpData\(data\)(.*?)\n    \}',
             self.page, re.S)
-        self.assertIsNotNone(match, 'pollInstallOp body not found')
-        self.assertIn('if (data.flow) installOp.flow = data.flow;',
-                      match.group(1))
+        self.assertIsNotNone(match, 'progress callback not found')
+        body = match.group(1)
+        self.assertLess(body.index('if (data.flow) installOp.flow = data.flow;'),
+                        body.index('setInstallOpProgress('))
 
     def test_the_import_stage_map_declares_source_and_handshake(self):
         block = re.search(r'\n        warp_import: \{(.*?)\n        \}',
@@ -304,10 +306,12 @@ class WarpStoreInstallTemplateTests(unittest.TestCase):
         """
         page = self.page
         # Shared progress endpoint.
-        self.assertIn("installOp.flow === 'warp' || installOp.flow === 'warp_import'",
-                      page)
+        self.assertIn('url: offset => installOperationUrl(installOp.flow, installOp.opId, offset)', page)
+        self.assertRegex(page, r"function installOperationUrl\(flow, opId, offset\) \{\s*"
+                               r"if \(flow === 'warp' \|\| flow === 'warp_import'\) \{\s*"
+                               r"return `/api/servers/\$\{SERVER_ID\}/install/progress\?operation_id=")
         # Terminal handling (success and error) + busy reset.
-        self.assertIn("flow === 'warp' || flow === 'warp_import'", page)
+        self.assertIn("if (flow === 'warp' || flow === 'warp_import') warpBusy = false;", page)
         # Stage translations for the import-only stages.
         self.assertIn("source: 'srv_warp_stage_source'", page)
         self.assertIn("handshake: 'srv_warp_stage_handshake'", page)

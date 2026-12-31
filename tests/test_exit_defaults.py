@@ -129,7 +129,7 @@ class DefaultExitNodeSettingsTests(unittest.TestCase):
         payload = re.search(r'body:\s*JSON\.stringify\(\s*\{([^{}]*)\}\s*\)', save)
         self.assertIsNotNone(payload, 'settings save must serialize its fields')
         fields = [field.strip() for field in payload.group(1).split(',')]
-        expected = {'appearance', 'sync', 'captcha', 'telegram', 'ssl', 'mail',
+        expected = {'appearance', 'christmas', 'sync', 'captcha', 'telegram', 'ssl', 'mail',
                     'auto_backup', 'self_service', 'ssh_jump', 'exit_nodes',
                     'panel_access'}
         self.assertEqual(set(fields), expected)

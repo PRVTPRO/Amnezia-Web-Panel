@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2458,7 +2459,7 @@ class CustomRoutesTransactionTests(unittest.TestCase):
             env = self._env_with_flock(td)
             mv = root / 'bin' / 'mv'
             mv.write_text('#!/bin/bash\nif [ "${!#}" = "smartroute/exit.cidr" ]; then exit 1; fi\n'
-                          'exec /usr/bin/mv "$@"\n', encoding='utf-8', newline='\n')
+                          f'exec {shlex.quote(shutil.which("mv"))} "$@"\n', encoding='utf-8', newline='\n')
             mv.chmod(0o755)
             proc = subprocess.run(['bash', '-c', script], cwd=root, env=env,
                                   text=True, capture_output=True, check=False)

@@ -60,6 +60,9 @@
 
     {% else %}
     <div class="worker-layout">
+        {% with mobile_worker_nav=true %}
+            {% include '_worker_sidebar_nav.html' %}
+        {% endwith %}
         <section class="card worker-inventory" aria-labelledby="worker-section-title">
             <div class="worker-toolbar">
                 <h2 id="worker-section-title">{{ _('worker_containers') }}</h2>

@@ -4,7 +4,7 @@ import unittest
 
 from playwright.sync_api import expect, sync_playwright
 
-from test_worker_ui import render
+from tests.test_worker_ui import render
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +39,7 @@ class WorkerBrowserCase(unittest.TestCase):
         browser = pw.chromium.launch(headless=True, **options)
         self.addCleanup(browser.close)
         self.page = browser.new_page(locale='en-US', timezone_id='UTC', viewport={'width': 1280, 'height': 850})
+        self.page.set_default_timeout(5000)
         self.requests = []
         self.fail_inventory = False
 
@@ -62,16 +63,16 @@ class WorkerBrowserCase(unittest.TestCase):
         self.page.route('http://worker.test/**', serve)
         self.page.goto('http://worker.test/server/7/worker')
         self.table = self.page.locator('#worker-table')
-        self.nav = self.page.locator('.worker-nav')
+        self.nav = self.page.locator('#workerSidebarNav:visible, #workerMobileNav:visible')
         if self.configured:
             expect(self.table).to_be_visible()
         else:
             expect(self.page.locator('#worker-setup-form')).to_be_visible()
 
     def select(self, name):
-        button = self.nav.get_by_role('button', name=name, exact=True)
-        button.click()
-        expect(button).to_have_attribute('aria-current', 'true')
+        link = self.nav.get_by_role('link', name=name, exact=True)
+        link.click()
+        expect(link).to_have_attribute('aria-current', 'page')
         expect(self.page.locator('#worker-section-title')).to_have_text(name)
         expect(self.table).to_be_visible()
 
@@ -140,17 +141,16 @@ class WorkerBrowserTest(WorkerBrowserCase):
 
     def test_inventory_toolbar_and_navigation_fit_on_desktop_and_mobile(self):
         expect(self.page.get_by_text('Docker inventory for', exact=False)).to_have_count(0)
-        buttons = self.nav.get_by_role('button')
-        expect(buttons).to_have_count(7)
-        for button in buttons.all():
-            expect(button.locator('svg > *').first).to_be_visible()
-            self.assertGreaterEqual(button.bounding_box()['height'], 44)
-
         search = self.page.get_by_role('searchbox', name='Search current section')
         refresh = self.page.get_by_role('button', name='Refresh', exact=True)
-        for width in (1280, 390, 320):
+        for width in (1280, 769, 768, 390, 320):
             with self.subTest(width=width):
                 self.page.set_viewport_size({'width': width, 'height': 850})
+                links = self.nav.get_by_role('link')
+                expect(links).to_have_count(7)
+                for link in links.all():
+                    expect(link.locator('svg > *').first).to_be_visible()
+                    self.assertGreaterEqual(link.bounding_box()['height'], 44)
                 search_box, refresh_box = search.bounding_box(), refresh.bounding_box()
                 self.assertAlmostEqual(search_box['y'] + search_box['height'] / 2,
                                        refresh_box['y'] + refresh_box['height'] / 2, delta=1)
@@ -185,9 +185,11 @@ class LocalizedWorkerLayoutTest(WorkerBrowserCase):
                 expect(self.page.locator('#worker-section-title')).to_have_text(title)
                 expect(self.table).to_be_visible()
                 self.assertEqual(document.evaluate('(el) => el.scrollWidth'), 320)
-                for label in self.nav.locator('button span').all():
+                labels = self.nav.locator('a span')
+                expect(labels).to_have_count(7)
+                for label in labels.all():
                     self.assertTrue(label.evaluate('''el => {
-                        const button = el.closest('button').getBoundingClientRect();
+                        const button = el.closest('a').getBoundingClientRect();
                         const text = el.getBoundingClientRect();
                         return text.left >= button.left && text.right <= button.right;
                     }'''))

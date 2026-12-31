@@ -11,6 +11,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -49,6 +50,10 @@ class SandboxSSH:
         self.scripts.append(script)
         work_prefix = _bash_path(self.sandbox) + '/amnezia-backup-'
         script = script.replace('/tmp/amnezia-backup-', work_prefix)
+        if sys.platform == 'darwin':
+            # BSD chmod interprets -- after a numeric mode as a filename.
+            for mode in ('0700', '0600'):
+                script = script.replace(f'chmod {mode} -- ', f'chmod {mode} ')
         script_path = self.sandbox / 'backup.sh'
         script_path.write_text(script, encoding='utf-8', newline='\n')
         env = dict(os.environ)

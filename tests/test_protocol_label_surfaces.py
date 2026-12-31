@@ -40,7 +40,7 @@ class ProtocolLabelSurfacesTests(unittest.TestCase):
         self.assertEqual(choice['name'], 'AmneziaWG 2.0 / 3.x')
 
     def test_users_and_settings_receive_python_computed_instance_labels(self):
-        admin = {'id': 'fixture', 'role': 'admin', 'enabled': True}
+        admin = {'id': 'fixture', 'username': 'fixture', 'role': 'admin', 'enabled': True}
         data = base_data()
         data['users'] = [admin]
         data['servers'][0]['protocols'] = {'awg2__2': self.record('3.1')}

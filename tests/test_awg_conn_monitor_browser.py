@@ -88,19 +88,15 @@ class ConnMonitorBrowserTests(unittest.TestCase):
         except ImportError:
             raise unittest.SkipTest('Playwright is not installed')
         cls._pw = sync_playwright().start()
+        cls.addClassCleanup(cls._pw.stop)
         options = {'headless': True}
         if os.environ.get('PANEL_BROWSER_EXECUTABLE'):
             options['executable_path'] = os.environ['PANEL_BROWSER_EXECUTABLE']
         try:
             cls.browser = cls._pw.chromium.launch(**options)
         except Exception as exc:
-            cls._pw.stop()
             raise unittest.SkipTest(f'Chromium is not installed: {type(exc).__name__}')
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.browser.close()
-        cls._pw.stop()
+        cls.addClassCleanup(cls.browser.close)
 
     def page(self):
         page = self.browser.new_page(viewport={'width': 1280, 'height': 900})
@@ -208,7 +204,8 @@ class ConnMonitorBrowserTests(unittest.TestCase):
         page.route('http://panel.test/**', serve)
         page.goto('http://panel.test/server/0', wait_until='domcontentloaded')
         page.add_style_tag(content=STYLE.read_text(encoding='utf-8'))
-        page.wait_for_timeout(300)
+        # Wait for the boot request to finish rendering before replacing apiCall.
+        page.wait_for_function("() => connRenderedProto === 'awg3'", timeout=10000)
         page.evaluate("""() => {
             const select = document.getElementById('connProtoSelect');
             for (const proto of ['awg3', 'awg3__2']) {
@@ -225,7 +222,11 @@ class ConnMonitorBrowserTests(unittest.TestCase):
     def _install_queue(self, page, responses):
         page.evaluate("""responses => {
             window.__apiQueue = responses;
+            const original = window.apiCall;
             window.apiCall = async (url, method, body) => {
+                if (!new URL(url, location.origin).pathname.endsWith('/connections')) {
+                    return original(url, method, body);
+                }
                 const next = window.__apiQueue.length
                     ? window.__apiQueue.shift()
                     : {body: {clients: [], conn_monitor: {status: 'ok'}}};
@@ -279,7 +280,8 @@ class ConnMonitorBrowserTests(unittest.TestCase):
         block.wait_for(state='visible', timeout=3000)
         self.assertIn(EN['conn_monitor_partial_ipv6'], block.inner_text())
         self._click_instance(page, 'awg3')
-        page.wait_for_timeout(150)
+        page.wait_for_function("text => document.getElementById('connMonitorStatus').innerText.includes(text)",
+                               arg=EN['conn_monitor_busy'], timeout=3000)
         self.assertIn(EN['conn_monitor_busy'], block.inner_text())
         self.assertEqual(errors, [])
         page.close()
@@ -444,8 +446,8 @@ class ConnMonitorBrowserTests(unittest.TestCase):
             document.body.appendChild(button);
         }""")
         page.click('#connMonitorTestEntry')
-        page.wait_for_timeout(300)
         block = page.locator('#connMonitorStatus')
+        block.wait_for(state='visible', timeout=5000)
         self.assertTrue(block.is_visible())
         self.assertIn(EN['conn_monitor_degraded'], block.inner_text())
         self.assertEqual(block.locator('.conn-monitor-line').count(), 2)

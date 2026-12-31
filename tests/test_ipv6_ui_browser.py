@@ -109,19 +109,15 @@ class Ipv6UiBrowserTests(unittest.TestCase):
         except ImportError:
             raise unittest.SkipTest('Playwright is not installed')
         cls._playwright = sync_playwright().start()
+        cls.addClassCleanup(cls._playwright.stop)
         options = {'headless': True}
         if os.environ.get('PANEL_BROWSER_EXECUTABLE'):
             options['executable_path'] = os.environ['PANEL_BROWSER_EXECUTABLE']
         try:
             cls.browser = cls._playwright.chromium.launch(**options)
         except Exception as exc:
-            cls._playwright.stop()
             raise unittest.SkipTest(f'Chromium is not installed: {type(exc).__name__}')
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.browser.close()
-        cls._playwright.stop()
+        cls.addClassCleanup(cls.browser.close)
 
     def _page(self, width=1280, theme=None, rtl=False):
         page = self.browser.new_page(viewport={'width': width, 'height': 900})

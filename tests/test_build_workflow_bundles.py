@@ -111,6 +111,33 @@ class BuildWorkflowBundleTests(unittest.TestCase):
         for job in ('docker', 'release'):
             self.assertNotIn('continue-on-error', self.jobs[job])
 
+    def test_binaries_use_the_python_version_covered_by_the_full_suite(self):
+        workflow = yaml.safe_load(WORKFLOW.with_name('test.yml').read_text(encoding='utf-8'))
+        job = workflow['jobs']['unittest']
+        self.assertNotIn('matrix', job.get('strategy', {}))
+        setup = next(step for step in job['steps'] if step.get('uses', '').startswith('actions/setup-python@'))
+        self.assertEqual(setup['with']['python-version'], '3.13')
+        self.assertEqual(self.steps['Set up Python']['with']['python-version'], '3.13')
+        self.assertTrue(any('unittest discover -s tests' in s.get('run', '') for s in job['steps']))
+
+    def test_release_checks_all_three_assets_before_and_after_upload(self):
+        self.assertFalse(self.jobs['build']['strategy']['fail-fast'])
+        self.assertEqual(self.steps['Upload artifacts']['with']['if-no-files-found'], 'error')
+        steps = {step['name']: step for step in self.jobs['release']['steps']}
+        publish = steps['Publish Release']['with']
+        assets = {'artifacts/Amnezia-Web-Panel-Linux', 'artifacts/Amnezia-Web-Panel-macOS',
+                  'artifacts/Amnezia-Web-Panel-Windows.exe'}
+        self.assertEqual(set(publish['files'].splitlines()), assets)
+        self.assertTrue(publish['fail_on_unmatched_files'])
+        for path in assets:
+            self.assertIn(f'test -s {path}', steps['Prepare release assets']['run'])
+        self.assertLess(list(steps).index('Publish Release'), list(steps).index('Verify published binaries'))
+        verify = steps['Verify published binaries']['run']
+        self.assertIn('gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets', verify)
+        self.assertIn('jq -e', verify)
+        self.assertIn('.state == "uploaded"', verify)
+        self.assertIn('.size == $size', verify)
+
     def test_archive_checker_parses_posix_and_windows_listings(self):
         names = sorted(path.name for path in RKN_DIR.iterdir()
                        if path.is_file())

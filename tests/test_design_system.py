@@ -8,6 +8,16 @@ TEMPLATES = ROOT / 'templates'
 STYLE = (ROOT / 'static' / 'css' / 'style.css').read_text(encoding='utf-8')
 
 
+def relative_luminance(color):
+    # WCAG relative luminance of an opaque sRGB hex token.
+    def linear(channel):
+        value = channel / 255
+        return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+    r, g, b = map(linear, bytes.fromhex(color))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
 class TestDesignSystem(unittest.TestCase):
     def test_global_focus_visible_outline(self):
         self.assertRegex(STYLE, r':focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent\)')
@@ -19,12 +29,15 @@ class TestDesignSystem(unittest.TestCase):
         self.assertIn('transition-duration: 0.01ms !important', STYLE)
 
     def test_muted_text_passes_aa_contrast(self):
-        dark = STYLE.split(':root', 1)[1].split('[data-theme="light"]', 1)[0]
-        self.assertIn('--text-muted: #83839c', dark)
-        self.assertIn('--text-secondary: #8b8ba0', dark)
-        light = STYLE.split('[data-theme="light"]', 1)[1]
-        self.assertIn('--text-muted: #6b6b83', light)
-        self.assertIn('--text-secondary: #5a5a78', light)
+        for theme in (':root', '[data-theme="light"]'):
+            block = STYLE.split(theme, 1)[1].split('}', 1)[0]
+            colors = dict(re.findall(r'(--[\w-]+):\s*#([\da-fA-F]{6});', block))
+            for text in ('--text-muted', '--text-secondary'):
+                for surface in ('--bg-primary', '--bg-secondary', '--bg-card'):
+                    with self.subTest(theme=theme, text=text, surface=surface):
+                        dark, light = sorted(relative_luminance(colors[key])
+                                             for key in (text, surface))
+                        self.assertGreaterEqual((light + 0.05) / (dark + 0.05), 4.5)
 
     def test_tabbar_and_section_icons_use_svg_not_emoji(self):
         for name in ('base.html', 'index.html', 'users.html', 'my_connections.html', 'settings.html'):

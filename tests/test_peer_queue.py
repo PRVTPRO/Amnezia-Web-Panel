@@ -41,12 +41,9 @@ class PeerQueueBrowserTests(unittest.TestCase):
     def setUpClass(cls):
         from playwright.sync_api import sync_playwright
         cls.pw = sync_playwright().start()
+        cls.addClassCleanup(cls.pw.stop)
         cls.browser = cls.pw.chromium.launch(headless=True)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.browser.close()
-        cls.pw.stop()
+        cls.addClassCleanup(cls.browser.close)
 
     def page(self, extra_stubs=''):
         page = self.browser.new_page()

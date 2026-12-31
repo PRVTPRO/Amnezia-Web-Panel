@@ -45,6 +45,7 @@ function makeElement(id) {
         dataset: {},
         style: {},
         children: [],
+        parentElement: { querySelector() { return null; } },
         classList: makeClassList(),
         appendChild(child) { this.children.push(child); return child; },
         insertAdjacentElement() {},

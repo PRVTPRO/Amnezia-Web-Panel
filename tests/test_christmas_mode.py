@@ -41,6 +41,16 @@ class ChristmasModeContractTests(unittest.TestCase):
         self.assertIn('holiday_settings', self.base_template)
         self.assertIn('christmasMode', self.script)
 
+    def test_base_renders_with_and_without_holiday_context(self):
+        from jinja2 import Environment, FileSystemLoader
+        env = Environment(loader=FileSystemLoader(ROOT / 'templates'), autoescape=True)
+        template = env.get_template('base.html')
+        for context, expected in (({}, 'off'), ({'holiday_settings': {'enabled': False}}, 'off'),
+                                  ({'holiday_settings': {'enabled': True}}, 'on')):
+            with self.subTest(context=context):
+                html = template.render(_=str, site_settings={}, current_user=None, **context)
+                self.assertIn(f'dataset.christmasMode = "{expected}";', html)
+
     def test_settings_save_payload_contains_christmas_settings(self):
         self.assertIn('const christmas = {', self.settings_template)
         self.assertIn('JSON.stringify({ appearance, christmas, sync', self.settings_template)

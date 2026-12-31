@@ -8,10 +8,12 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -105,13 +107,31 @@ class UsersPageSnapshotTests(DisplaySnapshotTestCase):
             response = client.get('/users')
         self.assertEqual(response.status_code, 200, response.text[:500])
         self.assertIn('page--users', response.text)
-        self.assertIn('admin-id', response.text)
+        self.assertEqual(response.context['current_user']['id'], 'admin-id')
+        self.assertIn('class="nav-profile-copy"><strong>admin</strong>', response.text)
+        self.assertIn('id="usersGrid"', response.text)
         self.assertIn('file-server', response.text)
+
+    def test_sidebar_matches_settings_after_a_version_change(self):
+        with TestClient(panel.app) as client:
+            self.login(client, 'admin')
+            for version in (panel.CURRENT_VERSION, 'v9.8.7-test'):
+                with mock.patch.object(panel, 'CURRENT_VERSION', version):
+                    for path in ('/users', '/servers', '/settings'):
+                        with self.subTest(path=path, version=version):
+                            response = client.get(path, follow_redirects=False)
+                            self.assertEqual(response.status_code, 200)
+                            self.assertIn(f'<span class="sidebar-version">{version}</span>', response.text)
+                            if path == '/settings':
+                                self.assertRegex(response.text, rf'id="currentVersionBadge"[^>]*>{re.escape(version)}</span>')
 
     def test_support_session_still_allowed_and_plain_user_redirected(self):
         with TestClient(panel.app) as client:
             self.login(client, 'support')
-            self.assertEqual(client.get('/users').status_code, 200)
+            response = client.get('/users')
+            self.assertEqual(response.status_code, 200)
+            for action in ('mail-user', 'share-user'):
+                self.assertNotIn(f'data-action="{action}"', response.text)
             client.cookies.clear()
             self.login(client, 'alice')
             redirected = client.get('/users', follow_redirects=False)
@@ -144,9 +164,9 @@ class UsersPageSnapshotTests(DisplaySnapshotTestCase):
     def test_render_does_not_persist_enrichment(self):
         with TestClient(panel.app) as client:
             self.login(client, 'admin')
-            before = open(panel.DATA_FILE, 'rb').read()
+            before = Path(panel.DATA_FILE).read_bytes()
             self.assertEqual(client.get('/users').status_code, 200)
-        after = open(panel.DATA_FILE, 'rb').read()
+        after = Path(panel.DATA_FILE).read_bytes()
         self.assertEqual(before, after)
         for user in self.read()['users']:
             self.assertNotIn('connections_count', user)
@@ -158,7 +178,7 @@ class SnapshotUnitTests(DisplaySnapshotTestCase):
         if snapshot is not None:
             state.display_data_snapshot = snapshot
         return SimpleNamespace(
-            method='GET', url=SimpleNamespace(path='/users'),
+            method='GET', path='/users', url=SimpleNamespace(path='/users'),
             session=session or {}, cookies={}, headers={}, state=state)
 
     def test_snapshot_alone_never_authenticates(self):
@@ -180,7 +200,8 @@ class SnapshotUnitTests(DisplaySnapshotTestCase):
             current_user={'id': 'admin-id', 'role': 'admin',
                           'username': 'admin'})
         body = response.body.decode('utf-8')
-        self.assertIn('nav-username">alice', body)
+        self.assertIn('class="nav-profile-copy"><strong>alice</strong>', body)
+        self.assertEqual(response.context['current_user']['id'], 'alice-id')
         self.assertNotIn('admin-id', body)
 
     def test_handler_enriches_copies_not_the_snapshot(self):
@@ -318,7 +339,7 @@ class SnapshotMiddlewareTests(DisplaySnapshotTestCase):
             return original()
 
         request = SimpleNamespace(
-            method='GET', url=SimpleNamespace(path='/users'),
+            method='GET', path='/users', url=SimpleNamespace(path='/users'),
             session={'user_id': 'admin-id'}, cookies={}, headers={},
             state=SimpleNamespace())
 
@@ -331,11 +352,6 @@ class SnapshotMiddlewareTests(DisplaySnapshotTestCase):
         self.assertEqual(response.status_code, 200)
         # 1 snapshot (middleware) + 1 fresh auth read (handler); tpl reuses both.
         self.assertEqual(calls['n'], 2)
-
-
-if __name__ == '__main__':
-    unittest.main()
-
 
     async def test_anonymous_request_reads_nothing_and_gets_no_snapshot(self):
         # Review MEDIUM: the snapshot used to be read before authorization,
@@ -375,3 +391,7 @@ if __name__ == '__main__':
 
         await panel.users_display_snapshot_middleware(request, call_next)
         self.assertEqual(seen, [None])
+
+
+if __name__ == '__main__':
+    unittest.main()

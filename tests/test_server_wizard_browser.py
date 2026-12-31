@@ -91,14 +91,15 @@ class CompactEnrollmentBrowserTests(unittest.TestCase):
             raise unittest.SkipTest('Playwright is not installed')
 
         cls._playwright = sync_playwright().start()
+        cls.addClassCleanup(cls._playwright.stop)
         launch_options = {'headless': True}
         if os.environ.get('PANEL_BROWSER_EXECUTABLE'):
             launch_options['executable_path'] = os.environ['PANEL_BROWSER_EXECUTABLE']
         try:
             cls.browser = cls._playwright.chromium.launch(**launch_options)
         except Exception as exc:
-            cls._playwright.stop()
             raise unittest.SkipTest(f'Chromium is not installed: {type(exc).__name__}')
+        cls.addClassCleanup(cls.browser.close)
 
         cls.strings = json.loads((ROOT / 'translations' / 'en.json').read_text(encoding='utf-8'))
         env = Environment(loader=FileSystemLoader(str(ROOT / 'templates')), autoescape=True)
@@ -136,15 +137,6 @@ class CompactEnrollmentBrowserTests(unittest.TestCase):
         start = base_source.index('function renderSshHelp(')
         end = base_source.index('/* ===== Download file ===== */', start)
         cls.help_js = 'function copyToClipboard() {}\n' + base_source[start:end]
-
-    @classmethod
-    def tearDownClass(cls):
-        browser = getattr(cls, 'browser', None)
-        if browser is not None:
-            browser.close()
-        playwright = getattr(cls, '_playwright', None)
-        if playwright is not None:
-            playwright.stop()
 
     def new_page(self, viewport=None):
         context = self.browser.new_context(viewport=viewport or {'width': 1280, 'height': 900})

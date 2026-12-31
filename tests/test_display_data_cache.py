@@ -338,7 +338,7 @@ class DisplayCacheTests(unittest.IsolatedAsyncioTestCase):
             return original()
 
         request = SimpleNamespace(
-            method='GET', url=SimpleNamespace(path='/users'),
+            method='GET', path='/users', url=SimpleNamespace(path='/users'),
             session={'user_id': 'admin-id'}, cookies={}, headers={},
             state=SimpleNamespace())
 

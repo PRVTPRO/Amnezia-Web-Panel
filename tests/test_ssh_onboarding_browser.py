@@ -17,7 +17,7 @@ class OnboardingBrowserTests(unittest.TestCase):
         env = Environment(loader=FileSystemLoader(str(root / 'templates')), autoescape=True)
         strings = json.loads((root / 'translations/en.json').read_text(encoding='utf-8'))
         html = env.get_template('index.html').render(servers=[], user={'role': 'admin'},
-            request=None, settings={}, site_settings={}, current_user={'role': 'admin'},
+            request=None, settings={}, site_settings={}, current_user={'role': 'admin', 'username': 'admin'},
             _=lambda key: strings.get(key, key))
         source = (root / 'templates/index.html').read_text(encoding='utf-8')
         base_source = (root / 'templates/base.html').read_text(encoding='utf-8')

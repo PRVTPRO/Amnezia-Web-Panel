@@ -93,12 +93,18 @@ class UsersTemplateStaticTests(unittest.TestCase):
         self.base = BASE_TEMPLATE.read_text(encoding='utf-8')
 
     def test_local_escape_html_is_used_for_every_user_field(self):
-        for field in ('escapeHtml(username)', "escapeHtml(u.id)",
-                      'escapeHtml(u.email)', 'escapeHtml(u.description)',
-                      "escapeHtml(u.source || '')",
-                      "escapeHtml((u.role || '').toUpperCase())",
+        cells = _chunk(self.source, 'function renderUserTableCell(',
+                       'function applyVisibleTableColumns(')
+        for field in ('escapeHtml(username)', 'escapeHtml(u.id)',
+                      "escapeHtml(u.role || '')", 'escapeHtml(u.connections_count || 0)',
                       'escapeHtml(JSON.stringify(editData))'):
-            self.assertIn(field, self.source, f'поле не экранировано: {field}')
+            self.assertIn(field, cells, f'поле не экранировано: {field}')
+        # Email and description are now carried in the escaped edit payload;
+        # source is no longer a column.
+        edit = _chunk(self.source, 'const editData = {', 'const cells = usersColumnDefinitions')
+        self.assertIn("email: u.email || ''", edit)
+        self.assertIn("desc: u.description || ''", edit)
+        self.assertNotIn('u.source', cells)
 
     def test_raw_user_interpolations_are_gone(self):
         for raw in ('${u.username}', '${u.email}', '${u.description}',
@@ -106,8 +112,8 @@ class UsersTemplateStaticTests(unittest.TestCase):
                     'u.username[0].toUpperCase()'):
             self.assertNotIn(raw, self.source, f'сырая вставка осталась: {raw}')
 
-    def test_avatar_survives_empty_and_missing_username(self):
-        self.assertIn("String(username).trim().charAt(0) || '?'", self.source)
+    def test_row_survives_empty_and_missing_username(self):
+        self.assertIn("const username = u.username || '';", self.source)
         self.assertNotIn('u.username[0]', self.source)
 
     def test_dangerous_inline_handlers_are_replaced_by_data_actions(self):
@@ -164,7 +170,7 @@ class UsersApiStoresRawValuesTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         data_file = Path(cls.tmp.name) / 'data.json'
         data_file.write_text(json.dumps(_api_users_seed()), encoding='utf-8')
-        with patch.object(app, 'DATA_FILE', str(data_file)):
+        with patch.multiple(app, DATA_FILE=str(data_file), _conn_monitor_started=True):
             with TestClient(app.app) as client:
                 login = client.post('/api/auth/login',
                                     json={'username': 'admin', 'password': 'admin',
@@ -212,7 +218,7 @@ class UsersPageBrowserTests(unittest.TestCase):
             'traffic_reset_strategy': 'never',
         })
         data_file.write_text(json.dumps(seed), encoding='utf-8')
-        with patch.object(app, 'DATA_FILE', str(data_file)):
+        with patch.multiple(app, DATA_FILE=str(data_file), _conn_monitor_started=True):
             with TestClient(app.app) as client:
                 login = client.post('/api/auth/login',
                                     json={'username': 'admin', 'password': 'admin',
@@ -233,14 +239,16 @@ class UsersPageBrowserTests(unittest.TestCase):
             'traffic_reset_strategy': 'never', 'source': 'Local',
         })
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.tmp.cleanup()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        pw = sync_playwright().start()
+        cls.addClassCleanup(pw.stop)
+        cls.browser = pw.chromium.launch(headless=True)
+        cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
-        self._pw = sync_playwright().start()
-        self.browser = self._pw.chromium.launch(headless=True)
-        self.page = self.browser.new_page()
+        self.page = self.browser.new_page(service_workers='block')
+        self.addCleanup(self.page.close)
+        self.page.set_default_timeout(5000)
         self.page_errors = []
         self.console_errors = []
         self.connection_requests = []
@@ -250,29 +258,20 @@ class UsersPageBrowserTests(unittest.TestCase):
                     if msg.type == 'error' else None)
         self.page.route('**/*', self._route)
 
-    def tearDown(self):
-        self.browser.close()
-        self._pw.stop()
-
     def _route(self, route):
         url = route.request.url
         path = urlsplit(url).path
         if path in self.html:
             route.fulfill(status=200, content_type='text/html; charset=utf-8',
                           body=self.html[path])
-        elif path == '/sw.js':
-            route.fulfill(status=200, content_type='application/javascript',
-                          body="self.addEventListener('install', () => {});")
+        elif path.startswith('/static/') and (ROOT / path[1:]).is_file():
+            route.fulfill(path=ROOT / path[1:])
+        elif urlsplit(url).hostname == 'fonts.googleapis.com':
+            route.fulfill(content_type='text/css', body='')
         elif path == '/api/users':
             route.fulfill(status=200, content_type='application/json',
                           body=json.dumps(self.users))
-        elif path == '/static/js/peer-queue.js':
-            # Очередь пиров к XSS не относится: заглушка, чтобы рендер строк
-            # connections не падал на отсутствующем PeerQueue.
-            route.fulfill(status=200, content_type='application/javascript',
-                          body='window.PeerQueue = {enqueue() {}, '
-                               'reapplyRowStates() {}};')
-        elif path.endswith('/connections'):
+        elif path == '/api/users/victim-id/connections':
             route.fulfill(status=200, content_type='application/json',
                           body=json.dumps(CONNECTIONS_PAYLOAD))
         elif (path == '/api/users/victim-id/connections/add'
@@ -288,14 +287,21 @@ class UsersPageBrowserTests(unittest.TestCase):
                           body=json.dumps({'status': 'success',
                                            'config': '[Interface]\nPrivateKey = secret',
                                            'vpn_link': 'awg://secret'}))
-        elif path.startswith('/api/'):
-            route.fulfill(status=200, content_type='application/json', body='{}')
+        elif route.request.method == 'GET' and path in {
+            '/api/recovery/status', '/api/users/mail/bulk/status',
+            '/api/my/connections', '/api/my/connections/options',
+            '/api/settings/tokens', '/api/settings/tunnels/status',
+            '/api/exit-nodes', '/api/settings/split-tunnel',
+        }:
+            route.fulfill(json={})
         else:
-            route.fulfill(status=200, body='')
+            route.abort()
+            self.fail(f'Unexpected request: {route.request.method} {path}')
 
     def _open_users(self):
         self.page.goto(self.BASE_URL + '/users', wait_until='load')
-        self.page.wait_for_selector('#usersGrid .user-card')
+        self.victim = self.page.locator('#usersGrid tr[data-user-row="victim-id"]')
+        self.victim.wait_for()
 
     def test_payload_is_rendered_as_text_not_markup(self):
         self._open_users()
@@ -303,52 +309,75 @@ class UsersPageBrowserTests(unittest.TestCase):
         self.assertEqual(grid.locator('img').count(), 0)
         self.assertEqual(grid.locator('script').count(), 0)
         self.assertIsNone(self.page.evaluate('window.__xss'))
-        text = grid.inner_text()
-        self.assertIn('onerror=window.__xss=1', text)
-        self.assertIn('onmouseover=', text)
+        self.assertEqual(grid.locator('[onmouseover], [onerror]').count(), 0)
+        self.assertEqual(self.victim.locator('.user-primary').inner_text(), USERNAME_XSS)
+        self.assertEqual(self.victim.locator('[data-user-select]').get_attribute('aria-label'), USERNAME_XSS)
+        edit = json.loads(self.victim.locator('[data-edit-user]').get_attribute('data-edit-user'))
+        self.assertEqual(edit['username'], USERNAME_XSS)
+        self.assertEqual(edit['email'], EMAIL_XSS)
+        self.assertEqual(edit['desc'], DESCRIPTION_XSS)
         self.assertEqual(self.page_errors, [])
         self.assertEqual(self.console_errors, [])
 
-    def test_empty_and_missing_username_render_avatar_fallback(self):
+    def test_empty_and_missing_username_render_editable_rows(self):
         self._open_users()
-        for user_id in ('user-empty-id', 'user-missing-id'):
-            avatar = self.page.locator(f'#{user_id} .client-avatar')
-            self.assertEqual(avatar.inner_text(), '?', user_id)
+        for user_id in ('empty-id', 'missing-id'):
+            row = self.page.locator(f'#usersGrid tr[data-user-row="{user_id}"]')
+            self.assertEqual(row.locator('.user-primary').text_content(), '', user_id)
+            self.assertEqual(row.locator('[data-table-column="id"]').inner_text(), user_id)
+            row.locator('[data-action="edit-user"]').click()
+            self.assertEqual(self.page.locator('#editUserId').input_value(), user_id)
+            self.assertEqual(self.page.locator('#editUserName').input_value(), '')
+            self.page.locator('#editUserModal .modal-close').click()
         self.assertEqual(self.page_errors, [])
 
-    def test_card_actions_open_the_real_modals(self):
+    def test_row_actions_open_the_real_modals(self):
         self._open_users()
-        card = self.page.locator('#user-victim-id')
-
-        card.locator('[data-action="view-connections"]').click()
+        self.victim.locator('[data-action="view-connections"]').click()
         self.assertIn('active', self.page.locator('#userConnsModal').get_attribute('class'))
-        # The list is filled from an async /connections response: wait for the
-        # first row instead of reading the skeleton placeholder once.
-        self.page.wait_for_function(
-            "() => (document.querySelector('#userConnsList')?.innerText || '')"
-            ".trim().length > 0")
-        self.assertNotEqual(self.page.locator('#userConnsList').inner_text().strip(), '')
+        self.page.locator('#userConnsList [data-conn-id="conn-entity"]').wait_for()
+        self.assertIn('Entity peer', self.page.locator('#userConnsList').inner_text())
+        self.assertIn(USERNAME_XSS, self.page.locator('#userConnsTitle').inner_text())
+        self.page.locator('#userConnsModal .modal-close').click()
 
-        card.locator('[data-action="edit-user"]').click()
+        self.victim.locator('[data-action="edit-user"]').click()
         self.assertIn('active', self.page.locator('#editUserModal').get_attribute('class'))
+        self.assertEqual(self.page.locator('#editUserId').input_value(), 'victim-id')
         self.assertEqual(self.page.locator('#editUserName').input_value(), USERNAME_XSS)
         self.assertEqual(self.page.locator('#editUserEmail').input_value(), EMAIL_XSS)
         self.assertEqual(self.page.locator('#editUserDesc').input_value(), DESCRIPTION_XSS)
+        self.assertIsNone(self.page.evaluate('window.__xss'))
+        self.assertEqual(self.page_errors, [])
+        self.assertEqual(self.console_errors, [])
 
-        card.locator('button:has-text("📤")').click()
+    def test_share_and_mail_dialogs_treat_user_fields_as_data(self):
+        self._open_users()
+        user = next(u for u in self.users['users'] if u['id'] == 'victim-id')
+        self.assertNotIn(user['share_token'], self.victim.inner_html())
+        self.victim.locator('[data-action="share-user"] svg').click()
         self.assertIn('active', self.page.locator('#shareUserModal').get_attribute('class'))
-        self.assertTrue(self.page.locator('#shareLink').input_value()
-                        .startswith(self.BASE_URL + '/share/'))
+        self.assertIn(USERNAME_XSS, self.page.locator('#shareModalTitle').inner_text())
+        self.assertEqual(self.page.locator('#shareEnabled').is_checked(), user['share_enabled'])
+        self.assertEqual(self.page.locator('#shareLink').input_value(),
+                         self.BASE_URL + '/share/' + user['share_token'])
+        self.page.locator('#shareUserModal .modal-close').click()
 
-        card.locator('button[data-email]').click()
+        self.victim.locator('[data-action="mail-user"] svg').click()
         self.assertIn('active', self.page.locator('#mailModal').get_attribute('class'))
+        self.assertIn(USERNAME_XSS, self.page.locator('#mailModalTitle').inner_text())
         self.assertEqual(self.page.locator('#mailRecipient').input_value(), EMAIL_XSS)
+        self.assertIsNone(self.page.evaluate('window.__xss'))
+        self.page.locator('#mailModal .modal-close').click()
+        self.page.locator('#bulkMailBtn').click()
+        self.assertTrue(self.page.locator('#mailModal.active').is_visible())
+        self.assertFalse(self.page.locator('#mailRecipient').is_visible())
+        self.assertTrue(self.page.locator('#mailBulkTargets').is_visible())
         self.assertEqual(self.page_errors, [])
         self.assertEqual(self.console_errors, [])
 
     def test_bulk_create_uses_selected_targets_and_shows_only_success(self):
         self._open_users()
-        self.page.locator('#user-victim-id [data-action="add-connection"]').click()
+        self.victim.locator('[data-action="add-connection"]').click()
         self.page.locator('#ucMode').select_option('bulk')
 
         self.assertTrue(self.page.locator('#ucBulkGroup').is_visible())
@@ -386,7 +415,7 @@ class UsersPageBrowserTests(unittest.TestCase):
 
     def test_bulk_retry_only_repeats_failed_target_with_same_operation(self):
         self._open_users()
-        self.page.locator('#user-victim-id [data-action="add-connection"]').click()
+        self.victim.locator('[data-action="add-connection"]').click()
         self.page.locator('#ucMode').select_option('bulk')
         self.page.locator('[data-bulk-server="0"]').check()
         self.page.locator('[data-bulk-protocol="xray"]').uncheck()
@@ -419,33 +448,34 @@ class UsersPageBrowserTests(unittest.TestCase):
         dialogs = []
         self.page.once('dialog', lambda dialog: (dialogs.append(dialog.message),
                                                  dialog.dismiss()))
-        self.page.locator('#user-victim-id [data-action="delete-user"]').click()
+        self.victim.locator('[data-action="delete-user"]').click()
         self.assertEqual(len(dialogs), 1)
         self.assertTrue(dialogs[0])
-        self.assertEqual(self.page.locator('#usersGrid .user-card').count(), 4)
+        self.assertEqual(self.page.locator('#usersGrid tr[data-user-row]').count(), 4)
+        self.assertTrue(self.victim.is_visible())
 
     def test_connection_actions_do_not_break_out_of_title_or_js(self):
         self._open_users()
         self.page.on('dialog', lambda dialog: dialog.dismiss())
-        self.page.locator('#user-victim-id [data-action="view-connections"]').click()
-        rows = self.page.locator('#userConnsList .client-item')
+        self.victim.locator('[data-action="view-connections"]').click()
+        rows = self.page.locator('#userConnsList [data-conn-id]')
         rows.first.wait_for()
 
         # Без escapeHtml имя пира в title вырывалось из атрибута и создавало
         # обработчик onmouseover на кнопке unlink.
         self.assertEqual(self.page.locator('#userConnsList [onmouseover]').count(), 0)
         self.assertEqual(self.page.locator('#userConnsList img').count(), 0)
-        unlink = rows.first.locator('.client-actions button').nth(3)
+        unlink = rows.first.locator('button[onclick^="unlinkUserConnection("]')
         tip = unlink.get_attribute('title') or ''
         self.assertIn(CONNECTION_NAME_XSS, tip)
         self.assertIn(USERNAME_XSS, tip)
         self.assertIsNone(unlink.get_attribute('onmouseover'))
-        rows.first.hover()
+        unlink.hover()
         self.assertIsNone(self.page.evaluate('window.__connXss'))
         self.assertIsNone(self.page.evaluate('window.__xss'))
 
         # `&#39;` в client_id должен остаться текстом, а не закрыть JS-строку.
-        rename = rows.nth(1).locator('.client-actions button').first
+        rename = rows.nth(1).locator('button[onclick^="renameUserConnection("]')
         onclick = rename.get_attribute('onclick') or ''
         self.assertIn("'x&#39;, window.__js=1, &#39;'", onclick)
         rename.click()
