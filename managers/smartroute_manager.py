@@ -3746,6 +3746,13 @@ class SmartRouteManager:
             return 'direct'
         return 'unknown'
 
+    def direct_ipv4_prefixes(self):
+        """Effective RU-direct prefixes. The aggregation already excludes forced-exit."""
+        return list(ipaddress.collapse_addresses(
+            net for net in self._read_prefix_list(
+                SMARTR_MERGED, 'merged prefix list', strict=True)
+            if net.version == 4))
+
     def instance_route_check(self, container, config_path, subnet_default):
         """Canary: ядро обязано выбирать eth0/eth1, а не exit0.
 

@@ -168,9 +168,9 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(ws.register_timestamps(stamps, now=self.NOW),
                          [self.NOW - 10])
 
-    def test_quota_exhausted_after_limit(self):
-        stamps = [{'ts': self.NOW - i} for i in range(1, 4)]
-        self.assertTrue(ws.quota_exhausted(stamps, now=self.NOW))
+    def test_quota_is_unlimited(self):
+        stamps = [{'ts': self.NOW - i} for i in range(1, 30)]
+        self.assertFalse(ws.quota_exhausted(stamps, now=self.NOW))
         self.assertFalse(ws.quota_exhausted(stamps[:2], now=self.NOW))
 
     def test_prune_keeps_last_entries(self):
@@ -423,11 +423,11 @@ class MergedRegisterTests(unittest.TestCase):
         self.assertEqual([entry['ts'] for entry in merged], [11])
         self.assertEqual(merged[0]['source'], '')
 
-    def test_quota_sees_both_sources(self):
+    def test_merged_registers_never_exhaust_the_quota(self):
         server = {'warp': {'registers_ts': [{'ts': self.NOW - 10}]}}
         state = {'servers': {'uid': {'registers_ts': [
             {'ts': self.NOW - 20}, {'ts': self.NOW - 30}]}}}
-        self.assertTrue(ws.quota_exhausted(
+        self.assertFalse(ws.quota_exhausted(
             ws.merged_registers(server, state, 'uid'), now=self.NOW))
 
     def test_old_entries_do_not_count_and_are_not_dropped_by_merge(self):

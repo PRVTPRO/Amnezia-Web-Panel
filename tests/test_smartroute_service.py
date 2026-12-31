@@ -5,6 +5,7 @@ SmartRouteManager; the service builds the latter itself, so the tests patch
 smartroute_service.SmartRouteManager."""
 
 import asyncio
+import ipaddress
 import re
 import threading
 import unittest
@@ -193,6 +194,45 @@ class FakeSRM:
                 'forced_exit_routes': FakeSRM.forced_exit_routes}
 
 
+class FakeExitManager:
+    def __init__(self):
+        self.info = {
+            'public_key': 'EXITPUBLICKEY',
+            'port': '55520',
+            'subnet': '10.9.0.0/24',
+            'obfuscation': True,
+            'protocol_version': '3.1',
+            'awg_params': {'junk_packet_count': 4,
+                            'init_packet_magic_header': 1},
+        }
+        self.peers = []
+        self.added = []
+        self.removed = []
+
+    def get_info(self):
+        return dict(self.info)
+
+    def list_peers(self):
+        return [dict(peer) for peer in self.peers]
+
+    def add_peer(self, peer_id, name, public_key):
+        self.added.append((peer_id, name, public_key))
+        self.peers = [peer for peer in self.peers
+                       if peer.get('peer_id') != peer_id]
+        peer = {'peer_id': peer_id, 'name': name,
+                'public_key': public_key, 'transit_ip': '10.9.0.50'}
+        self.peers.append(peer)
+        result = dict(self.info)
+        result.update({'transit_ip': peer['transit_ip'], 'psk': 'PEERPSK'})
+        return result
+
+    def remove_peer(self, public_key=None, peer_id=None):
+        self.removed.append((public_key, peer_id))
+        self.peers = [peer for peer in self.peers
+                       if peer.get('peer_id') != peer_id]
+        return True
+
+
 class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         FakeSRM.calls = []
@@ -219,6 +259,7 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
         self.awg = FakeAWG()
         self.dns_calls = []
         self.now = 1_700_000_000.0
+        self.warp_linked = set()
 
         async def apply_dns(server_id, protocol, enabled):
             self.dns_calls.append((server_id, protocol, enabled))
@@ -239,6 +280,7 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
             awg_protocols={'awg'},
             apply_dns_via_exit=apply_dns,
             time_fn=lambda: self.now,
+            warp_active=lambda server, protocol: protocol in self.warp_linked,
         )
         patcher = mock.patch.object(smartroute_service, 'SmartRouteManager', FakeSRM)
         patcher.start()
@@ -258,6 +300,244 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
     def test_split_instances_bad_server_id(self):
         self.assertEqual(split_instances(self.store['data'], 7), [])
         self.assertEqual(split_instances(self.store['data'], '0'), [])
+
+    async def test_warp_exceptions_require_the_plugin_and_matching_server(self):
+        with mock.patch.object(smartroute_service, 'SmartRouteWarpManager') as manager:
+            with self.assertRaises(SmartRouteError) as error:
+                await self.svc.set_warp_policy(
+                    0, 'srv-entry', [], ['shop.example.com'], True)
+            self.assertEqual(error.exception.code, 'smartroute_warp_required')
+            manager.assert_not_called()
+            self.assertNotIn('warp', self.store['data']['servers'][0]['smartroute'])
+
+            self.store['data']['servers'][0]['warp'] = {'installed': True}
+            with self.assertRaises(SmartRouteError) as error:
+                await self.svc.set_warp_policy(0, 'another-server', [], [], False)
+            self.assertEqual(error.exception.code, 'server_changed')
+            manager.assert_not_called()
+
+    async def test_clearing_warp_policy_without_warp_drops_exit_and_routes(self):
+        server = self.store['data']['servers'][0]
+        self.store['data']['servers'].append({
+            'uid': 'exit-node-uid', 'name': 'EXIT-NODE', 'host': '203.0.113.10',
+            'protocols': {'exit': {'installed': True, 'port': '55520',
+                                    'subnet': '10.9.0.0/24'}},
+        })
+        fake_exit = FakeExitManager()
+        self.svc.exit_manager_factory = lambda ssh: fake_exit
+        net = '198.51.100.0/24'
+        expected = ipaddress.IPv4Network(net)
+        with mock.patch.object(
+                smartroute_service.SmartRouteService, '_read_special_profile_meta',
+                return_value={}), \
+                mock.patch.object(
+                    smartroute_service.SmartRouteService, '_write_special_profile'
+                ), \
+                mock.patch.object(
+                    smartroute_service, 'generate_wg_keypair',
+                    return_value=('PRIVATEKEY', 'PUBLICKEY')), \
+                mock.patch.object(FakeSRM, 'direct_ipv4_prefixes', create=True,
+                                   return_value=[expected]), \
+                mock.patch.object(smartroute_service, 'SmartRouteWarpManager') as factory, \
+                mock.patch('smartroute_warp_policy.is_public_ipv4', return_value=True):
+            manager = factory.return_value
+            manager.sync.return_value = {'profile': True, 'healthy': True,
+                                          'active': [net]}
+            manager.clear.return_value = True
+            await self.svc.set_warp_policy(
+                0, 'srv-entry', [net], ['shop.example.com'], True,
+                exit_uid='exit-node-uid')
+            self.assertEqual(server['smartroute']['warp']['exit_uid'], 'exit-node-uid')
+
+            # Clearing every field, including the exit node, must persist even
+            # when Cloudflare WARP is not installed on this server.
+            result = await self.svc.set_warp_policy(
+                0, 'srv-entry', [], [], True, exit_uid='')
+            self.assertEqual(result['warp']['exit_uid'], '')
+            self.assertEqual(result['warp']['cidrs'], [])
+            self.assertEqual(result['warp']['domains'], [])
+            self.assertFalse(result['warp']['collect'])
+            self.assertEqual(server['smartroute']['warp']['exit_uid'], '')
+            self.assertEqual(server['smartroute']['warp']['cidrs'], [])
+            self.assertEqual(server['smartroute']['warp']['domains'], [])
+            self.assertFalse(server['smartroute']['warp']['collect'])
+            self.assertIn((None, 'smartroute:srv-entry:awg2'), fake_exit.removed)
+            manager.clear.assert_called_with('awg2')
+
+    async def test_warp_checks_collect_evidence_without_approving_a_route(self):
+        server = self.store['data']['servers'][0]
+        server['warp'] = {'installed': True}
+        net = '198.51.100.0/24'
+        expected = ipaddress.IPv4Network(net)
+        with mock.patch.object(FakeSRM, 'direct_ipv4_prefixes', create=True,
+                               return_value=[expected]), \
+                mock.patch.object(smartroute_service, 'SmartRouteWarpManager') as factory, \
+                mock.patch('smartroute_warp_policy.is_public_ipv4', return_value=True):
+            manager = factory.return_value
+            manager.sync.return_value = {'profile': True, 'healthy': True, 'active': []}
+            manager.sample.return_value = [('shop.example.com', '198.51.100.5')]
+            await self.svc.set_warp_policy(0, 'srv-entry', [], ['SHOP.example.com'], True)
+            await self.svc.reconcile_warp()
+            await self.svc.reconcile_warp()
+            manager.sample.assert_called_once_with('awg2', ['shop.example.com'])
+            self.assertEqual(server['smartroute']['warp']['cidrs'], [])
+            candidates = server['smartroute']['warp']['candidates']
+            self.assertEqual(candidates[0]['cidr'], net)
+            self.assertEqual(candidates[0]['sites'], {'shop.example.com': '198.51.100.5'})
+            self.assertTrue(all(call.args[1] == [] for call in manager.sync.call_args_list))
+
+            manager.sync.return_value = {'profile': True, 'healthy': True, 'active': [net]}
+            result = await self.svc.set_warp_policy(0, 'srv-entry', [net], [], False)
+            self.assertEqual(result['warp']['cidrs'], [net])
+            self.assertEqual(result['warp']['candidates'], [])
+            manager.sync.assert_called_with('awg2', [net], mock.ANY, probe=False)
+            self.assertEqual(result['warp']['instances']['awg2']['active'], [net])
+
+            manager.reset_mock()
+            manager.clear.return_value = False
+            result = await self.svc.set_warp_policy(0, 'srv-entry', [], [], False)
+            self.assertTrue(result['warp']['instances']['awg2']['cleanup_failed'])
+            manager.clear.assert_called_once_with('awg2')
+
+            manager.clear.return_value = True
+            await self.svc.reconcile_warp()
+            manager.sync.assert_not_called()
+            self.assertEqual(manager.clear.call_count, 2)
+            self.assertEqual((await self.svc.status(0))['warp']['instances'], {})
+
+    async def test_selected_exit_node_carries_special_networks(self):
+        self.store['data']['servers'].append({
+            'uid': 'exit-node-uid', 'name': 'EXIT-NODE', 'host': '203.0.113.10',
+            'protocols': {'exit': {'installed': True, 'port': '55520',
+                                    'subnet': '10.9.0.0/24'}},
+        })
+        fake_exit = FakeExitManager()
+        self.svc.exit_manager_factory = lambda ssh: fake_exit
+        net = '198.51.100.0/24'
+        expected = ipaddress.IPv4Network(net)
+        with mock.patch.object(
+                smartroute_service.SmartRouteService, '_read_special_profile_meta',
+                return_value={}), \
+                mock.patch.object(
+                    smartroute_service.SmartRouteService, '_write_special_profile'
+                ) as write_profile, \
+                mock.patch.object(
+                    smartroute_service, 'generate_wg_keypair',
+                    return_value=('PRIVATEKEY', 'PUBLICKEY')), \
+                mock.patch.object(FakeSRM, 'direct_ipv4_prefixes', create=True,
+                                   return_value=[expected]), \
+                mock.patch.object(smartroute_service, 'SmartRouteWarpManager') as factory, \
+                mock.patch('smartroute_warp_policy.is_public_ipv4', return_value=True):
+            manager = factory.return_value
+            manager.sync.return_value = {'profile': True, 'healthy': True,
+                                          'active': [net]}
+            result = await self.svc.set_warp_policy(
+                0, 'srv-entry', [net], [], False, exit_uid='exit-node-uid')
+
+            self.assertEqual(result['warp']['exit_uid'], 'exit-node-uid')
+            self.assertTrue(result['warp']['available'])
+            self.assertEqual(result['warp']['exit_nodes'][0]['uid'],
+                             'exit-node-uid')
+            self.assertEqual(fake_exit.added[0][0],
+                             'smartroute:srv-entry:awg2')
+            self.assertEqual(fake_exit.added[0][2], 'PUBLICKEY')
+            manager.sync.assert_called_once_with(
+                'awg2', [net], '77.88.8.8', probe=False,
+                profile_path='/opt/amnezia/awg/warp/awg2/special-exit.conf')
+            profile_text = write_profile.call_args.args[3]
+            self.assertIn('PrivateKey = PRIVATEKEY', profile_text)
+            self.assertIn('PublicKey = EXITPUBLICKEY', profile_text)
+            self.assertIn('PresharedKey = PEERPSK', profile_text)
+            self.assertIn('Address = 10.9.0.50/24', profile_text)
+            self.assertIn('Endpoint = 203.0.113.10:55520', profile_text)
+            self.assertIn('Table = off', profile_text)
+            self.assertIn('Jc = 4', profile_text)
+            self.assertIn('H1 = 1', profile_text)
+
+    async def test_selected_exit_profile_is_reused_when_peer_matches(self):
+        self.store['data']['servers'].append({
+            'uid': 'exit-node-uid', 'name': 'EXIT-NODE', 'host': '203.0.113.10',
+            'protocols': {'exit': {'installed': True, 'port': '55520',
+                                    'subnet': '10.9.0.0/24'}},
+        })
+        fake_exit = FakeExitManager()
+        fake_exit.peers.append({'peer_id': 'smartroute:srv-entry:awg2',
+                                 'public_key': 'PUBLICKEY',
+                                 'transit_ip': '10.9.0.50'})
+        self.svc.exit_manager_factory = lambda ssh: fake_exit
+        net = '198.51.100.0/24'
+        expected = ipaddress.IPv4Network(net)
+        meta = {'EXITUID': 'exit-node-uid', 'EXITPUB': 'EXITPUBLICKEY',
+                'ENTRYPUB': 'PUBLICKEY', 'ADDR': '10.9.0.50/24'}
+        with mock.patch.object(
+                smartroute_service.SmartRouteService, '_read_special_profile_meta',
+                return_value=meta), \
+                mock.patch.object(
+                    smartroute_service.SmartRouteService, '_write_special_profile'
+                ) as write_profile, \
+                mock.patch.object(FakeSRM, 'direct_ipv4_prefixes', create=True,
+                                   return_value=[expected]), \
+                mock.patch.object(smartroute_service, 'SmartRouteWarpManager') as factory, \
+                mock.patch('smartroute_warp_policy.is_public_ipv4', return_value=True):
+            manager = factory.return_value
+            manager.sync.return_value = {'profile': True, 'healthy': True,
+                                          'active': [net]}
+            await self.svc.set_warp_policy(
+                0, 'srv-entry', [net], [], False, exit_uid='exit-node-uid')
+            self.assertEqual(fake_exit.added, [])
+            write_profile.assert_not_called()
+            self.assertIsNotNone(manager.sync.call_args.kwargs.get('profile_path'))
+
+    async def test_unknown_exit_node_is_rejected(self):
+        self.store['data']['servers'][0]['warp'] = {'installed': True}
+        with mock.patch.object(smartroute_service, 'SmartRouteWarpManager'):
+            with self.assertRaises(SmartRouteError) as error:
+                await self.svc.set_warp_policy(
+                    0, 'srv-entry', [], [], False, exit_uid='missing-exit')
+        self.assertEqual(error.exception.code, 'smartroute_warp_exit_not_found')
+
+    async def test_warp_rejects_non_direct_network_and_resolver_overlap(self):
+        server = self.store['data']['servers'][0]
+        server['warp'] = {'installed': True}
+        server['smartroute']['direct_dns'] = '192.0.2.1'
+        with mock.patch.object(FakeSRM, 'direct_ipv4_prefixes', create=True,
+                               return_value=[ipaddress.IPv4Network('192.0.2.0/24')]), \
+                mock.patch('smartroute_warp_policy.is_public_ipv4', return_value=True):
+            for cidr, code in [('203.0.113.0/24', 'smartroute_warp_not_direct'),
+                               ('192.0.2.0/24', 'smartroute_warp_dns_conflict')]:
+                with self.subTest(cidr=cidr), self.assertRaises(SmartRouteError) as error:
+                    await self.svc.set_warp_policy(0, 'srv-entry', [cidr], [], False)
+                self.assertEqual(error.exception.code, code)
+        self.assertNotIn('warp', server['smartroute'])
+
+    async def test_warp_scan_does_not_block_settings_or_publish_after_collection_is_disabled(self):
+        server = self.store['data']['servers'][0]
+        server['warp'] = {'installed': True}
+        entered = threading.Event()
+        release = threading.Event()
+
+        def delayed_sample(protocol, domains):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError('settings were blocked by the scan')
+            return [('shop.example.com', '198.51.100.5')]
+
+        with mock.patch.object(FakeSRM, 'direct_ipv4_prefixes', create=True,
+                               return_value=[ipaddress.IPv4Network('198.51.100.0/24')]), \
+                mock.patch.object(smartroute_service, 'SmartRouteWarpManager') as factory, \
+                mock.patch('smartroute_warp_policy.is_public_ipv4', return_value=True):
+            manager = factory.return_value
+            manager.sync.return_value = {'profile': True, 'healthy': True, 'active': []}
+            manager.sample.side_effect = delayed_sample
+            await self.svc.set_warp_policy(0, 'srv-entry', [], ['shop.example.com'], True)
+            job = asyncio.create_task(self.svc.reconcile_warp())
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                await asyncio.wait_for(self.svc.set_warp_policy(0, 'srv-entry', [], [], False), 2)
+            finally:
+                release.set()
+                await job
+            self.assertEqual(server['smartroute']['warp']['candidates'], [])
 
     # ----- install / uninstall -----
 
@@ -565,6 +845,19 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
                       FakeSRM.calls)
         link = self.store['data']['servers'][0]['protocols']['awg2']['exit_link']
         self.assertFalse(link['smart_route'])
+
+    async def test_set_split_rejected_when_instance_uses_full_warp(self):
+        self.warp_linked.add('awg')
+        with self.assertRaises(SmartRouteError) as ctx:
+            await self.svc.set_split(0, 'awg', True)
+        self.assertEqual(ctx.exception.code, 'smartroute_warp_already_linked')
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertNotIn('enable_instance', [call[0] for call in FakeSRM.calls])
+
+    async def test_set_split_disable_allowed_when_instance_uses_full_warp(self):
+        self.warp_linked.add('awg2')
+        out = await self.svc.set_split(0, 'awg2', False)
+        self.assertFalse(out['smart_route'])
 
     async def test_set_split_idempotent(self):
         out = await self.svc.set_split(0, 'awg2', True)

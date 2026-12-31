@@ -132,6 +132,14 @@ SRV_WARP_KEYS = {
     'srv_warp_stage_remote',
     'srv_warp_stage_gateway',
     'srv_warp_stage_skip',
+    'srv_warp_gateway_title',
+    'srv_warp_gateway_hint',
+    'srv_warp_gateway_auto',
+    'srv_warp_gateway_confirm',
+    'srv_warp_gateway_checking',
+    'srv_warp_gateway_verifying',
+    'srv_warp_err_gateway_unavailable',
+    'srv_warp_err_gateway_connect_failed',
     'srv_warp_err_source_in_use',
     'srv_warp_err_identity_in_use',
     'srv_warp_err_cascade_exhausted',
@@ -541,6 +549,46 @@ class WarpTranslationsTests(unittest.TestCase):
                       block.group(1))
         self.assertIn("srv_warp_repair_failed: 'srv_warp_err_repair_failed'",
                       block.group(1))
+
+    def test_gateway_picker_modal_and_helper_are_present(self):
+        page = (ROOT / 'templates' / 'server.html').read_text(encoding='utf-8')
+        self.assertIn('id="warpGatewayModal"', page)
+        self.assertIn('id="warp-gateway-select"', page)
+        self.assertIn('id="warp-gateway-checking"', page)
+        self.assertIn('id="warp-gateway-error"', page)
+        self.assertIn('id="warpGatewayCheckingText"', page)
+        self.assertIn("warpPostWithTos('gateway/test'", page)
+        self.assertIn("errorEl.textContent = warpErrorMessage(err)", page)
+        self.assertIn('class="warp-gateway-spinner"', page)
+        self.assertIn('animation: warpGatewaySpin .55s linear infinite', page)
+        self.assertIn('@keyframes warpGatewaySpin', page)
+        self.assertIn('to { transform: rotate(360deg); }', page)
+        self.assertIn(
+            'background: conic-gradient(from 0deg, var(--accent), var(--success), var(--accent));',
+            page)
+        self.assertIn('mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));',
+                      page)
+        self.assertNotIn('#warp-gateway-checking > span:last-child', page)
+        spinner_rule = re.search(
+            r'\.warp-gateway-spinner\s*\{([^}]*)\}', page, re.S)
+        self.assertIsNotNone(spinner_rule, 'spinner rule missing')
+        self.assertIn('vertical-align: middle', spinner_rule.group(1))
+        self.assertIn('margin-right: 12px', spinner_rule.group(1))
+        self.assertNotIn('top: 3px', spinner_rule.group(1))
+        reduced = re.search(
+            r'@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*'
+            r'(?:/\*.*?\*/\s*)?\.warp-gateway-spinner\s*\{([^}]*)\}',
+            page, re.S)
+        self.assertIsNotNone(reduced, 'spinner reduced-motion rule missing')
+        self.assertIn('animation: warpGatewaySpin .9s linear infinite !important',
+                      reduced.group(1))
+        self.assertIn('async function warpPickGatewayIfNeeded(protocol)', page)
+        self.assertIn("srv_warp_gateway_unavailable: 'srv_warp_err_gateway_unavailable'",
+                      page)
+        helper = page[page.index('async function warpPickGatewayIfNeeded(protocol)'):]
+        helper = helper[:helper.index('async function pollWarpJob')]
+        self.assertLess(helper.index("openModal('warpGatewayModal')"),
+                        helper.index("await apiCall("))
 
 
 class ProjectCompileTests(unittest.TestCase):

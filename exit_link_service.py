@@ -195,7 +195,15 @@ class ExitLinkService:
                 await self._sleep(HANDSHAKE_POLL_SECONDS)
         return None
 
-    async def _rollback(self, awg, protocol, exit_manager, peer_id):
+    async def _clear_selective_warp(self, awg, entry, protocol):
+        if not ((entry or {}).get('smartroute') or {}).get('warp'):
+            return True
+        from managers.smartroute_warp import SmartRouteWarpManager
+        return await asyncio.to_thread(SmartRouteWarpManager(awg).clear, protocol)
+
+    async def _rollback(self, awg, protocol, exit_manager, peer_id, entry=None):
+        if not await self._clear_selective_warp(awg, entry, protocol):
+            logger.warning("exit link rollback: selective WARP cleanup not verified for %s", protocol)
         for what, call in (('entry unlink', lambda: awg.exit_unlink(protocol)),
                            ('exit remove_peer', lambda: exit_manager.remove_peer(peer_id=peer_id))):
             try:
@@ -545,7 +553,7 @@ class ExitLinkService:
                         logger.warning("exit link rollback: exit remove_peer failed: %s", err)
                     if restored:
                         return True
-                await self._rollback(awg, protocol, exit_manager, peer_id)
+                await self._rollback(awg, protocol, exit_manager, peer_id, entry=entry)
                 if previous.get('exit_uid'):
                     reason = 'switch_failed' if switching else 'relink_failed'
                     await self._update_record(entry['uid'], protocol,
@@ -665,6 +673,13 @@ class ExitLinkService:
                 return {'status': 'success', 'warnings': [], 'unlinked': False}
             # Entry first: direct egress must come back even when the exit is dead.
             awg = await self._awg(entry)
+            # Selective WARP is a separate rule set; leaving it behind
+            # after unlinking exit0 would point clients at an empty table.
+            if not await self._clear_selective_warp(awg, entry, protocol):
+                raise ExitLinkError(
+                    'smartroute_warp_cleanup_failed',
+                    'Could not verify selective WARP cleanup before unlinking the exit node',
+                    409)
             await asyncio.to_thread(awg.exit_unlink, protocol)
             try:
                 exit_srv, _ = self._exit(data, link.get('exit_uid'))
@@ -746,6 +761,11 @@ class ExitLinkService:
         if not info:
             return {}
         try:
+            if not await self._clear_selective_warp(awg, entry, protocol):
+                raise ExitLinkError(
+                    'smartroute_warp_cleanup_failed',
+                    'Could not verify selective WARP cleanup before removing the restored link',
+                    409)
             await asyncio.to_thread(awg.exit_unlink, protocol)
             return {'exit_link_restored': 'removed', 'exit_name': info.get('exit_name', '')}
         except Exception as err:
@@ -768,6 +788,11 @@ class ExitLinkService:
                     continue
                 try:
                     awg = await self._awg(entry)
+                    if not await self._clear_selective_warp(awg, entry, protocol):
+                        raise ExitLinkError(
+                            'smartroute_warp_cleanup_failed',
+                            'Could not verify selective WARP cleanup before detaching the exit link',
+                            409)
                     await asyncio.to_thread(awg.exit_unlink, protocol)
                     def remove_current(record):
                         if record.get('exit_link') != link:

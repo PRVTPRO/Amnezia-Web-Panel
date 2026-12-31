@@ -189,6 +189,73 @@ class SmartRouteCardBrowserTests(unittest.TestCase):
         self.assertIn('smartroute_card_version: smartroute_version_unknown', legacy)
         self.assertNotIn('smartroute_card_version_updater', legacy)
 
+    def test_warp_candidate_needs_an_explicit_save(self):
+        from jinja2 import Environment
+
+        modal = self.from_page(
+            r'<div class="modal-backdrop" id="smartRouteModal">.*?(?=\n<!-- ===== SOCKS5 Settings Modal)',
+            'the Smart Route settings modal')
+        base = (ROOT / 'templates/base.html').read_text(encoding='utf-8')
+        modal_helpers = base[base.index('        function openModal(id)'):
+                             base.index('        /* Close modal on backdrop click')]
+        functions = '\n'.join(
+            self.from_page(r'    (?:async )?function ' + name + r'\([^)]*\) \{.*?\n    \}',
+                           'function ' + name)
+            for name in ('formatSmartRouteTime', 'renderSmartRouteModal',
+                         'openSmartRouteModal', 'renderSmartRouteWarp', 'saveSmartRouteWarp'))
+        locale = json.loads((ROOT / 'translations/ru.json').read_text(encoding='utf-8'))
+        html = Environment(autoescape=True).from_string(modal).render(
+            _=lambda key: locale.get(key, key))
+        css = (ROOT / 'static/css/style.css').read_text(encoding='utf-8')
+        prelude = """
+            const SERVER_ID = 0, requests = [];
+            let smartRouteStatus = null;
+            let response = {installed: true, warp: {available: false}};
+            async function loadSmartRouteStatus() { return smartRouteStatus = response; }
+            function apiCall(url, method, body) {
+                requests.push({url, method, body});
+                return Promise.resolve({warp: {...response.warp, cidrs: body.cidrs, candidates: []}});
+            }
+            const escapeHtml = String, showToast = () => {}, getProtoTitle = String;
+        """
+        for width, theme in ((375, 'dark'), (1440, 'light')):
+            with self.subTest(width=width, theme=theme):
+                page = self.browser.new_page(viewport={'width': width, 'height': 850})
+                self.addCleanup(page.close)
+                exceptions = []
+                page.on('pageerror', lambda error: exceptions.append(str(error)))
+                page.set_content(
+                    f'<html data-theme="{theme}"><body data-server-uid="entry"><style>{css}</style>'
+                    '<button id="open" onclick="openSmartRouteModal()">Settings</button>'
+                    f'{html}</body></html>')
+                page.add_script_tag(content=prelude + '\n' + modal_helpers + '\n' + functions
+                                    + '\nconst labels = ' + json.dumps(locale)
+                                    + ';\nconst _ = key => labels[key] ?? key;')
+                page.locator('#open').click()
+                self.assertFalse(page.locator('#smartRouteWarpGroup').is_visible())
+                page.locator('#smartRouteModal .modal-close').click()
+                page.evaluate('() => {response.warp = {available: true, warp_available: true, '
+                              'exit_nodes: [{uid: "exit-uid-1", name: "EXIT", protocol_version: "3.1"}], '
+                              'exit_uid: "exit-uid-1", collect: true, '
+                              'domains: ["shop.example.com"], candidates: [{cidr: "198.51.100.0/24", '
+                              'sites: {"shop.example.com": "198.51.100.5"}, '
+                              'last_seen: "2026-01-01T12:00:00+00:00"}]};}')
+                page.locator('#open').click()
+                self.assertIn('shop.example.com', page.locator('#smartRouteWarpCandidates').inner_text())
+                self.assertEqual(page.locator('#smartRouteWarpExit').input_value(), 'exit-uid-1')
+                self.assertIn('EXIT', page.locator('#smartRouteWarpExit').inner_text())
+                page.locator('#smartRouteWarpCandidates button').click()
+                self.assertEqual(page.locator('#smartRouteWarpCidrs').input_value(), '198.51.100.0/24')
+                self.assertEqual(page.evaluate('requests.length'), 0)
+                page.locator('#smartRouteWarpSave').click()
+                self.assertEqual(page.evaluate('requests[0]'), {
+                    'url': '/api/servers/0/smartroute/warp', 'method': 'POST',
+                    'body': {'server_uid': 'entry', 'cidrs': ['198.51.100.0/24'],
+                             'domains': ['shop.example.com'], 'collect': True,
+                             'exit_uid': 'exit-uid-1'},
+                })
+                self.assertEqual(exceptions, [])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -75,7 +75,10 @@ WARP_MTU_MIGRATION_KEY = 'client_mtu_cap_1280_migrated'
 WARP_TRANSPORT_OVERHEAD = 60
 WARP_DEFAULT_LINK_MTU = 1500
 WARP_DNS_SLOTS = 7
-WARP_REGISTER_LIMIT = 3
+# Registration attempts are recorded for audit but are not capped by the
+# panel: 0 means unlimited. The window remains only for the used-count
+# reported in the status payload.
+WARP_REGISTER_LIMIT = 0
 WARP_REGISTER_WINDOW_SECONDS = 7 * 24 * 3600
 WARP_REGISTERS_KEEP = 20
 
@@ -368,40 +371,45 @@ SKIP_SAVE = object()
 
 
 def _active_identities(state):
-    """``{conf_hash: {server_uid, ...}}`` for every active warp link.
+    """``{conf_hash: {(server_uid, protocol), ...}}`` for every active link.
 
     Only the hash is used: it is a digest of the sanitized profile, never the
-    key itself. A link without a hash cannot participate in the guard; the
-    callers ensure the hash is actual before a link is written.
+    key itself. Each link counts on its own, so two instances of the same
+    server cannot share an active identity either. A link without a hash
+    cannot participate in the store guard; the callers ensure the hash is
+    actual before a link is written.
     """
     found = {}
     for uid, server in ((state or {}).get('servers') or {}).items():
-        for record in (server.get('protocols') or {}).values():
+        for proto, record in (server.get('protocols') or {}).items():
             if not warp_link(record):
                 continue
             digest = str((record.get('warp') or {}).get('conf_hash') or '')
             if not digest:
                 continue
-            found.setdefault(digest, set()).add(_norm_uid(uid))
+            found.setdefault(digest, set()).add((_norm_uid(uid), str(proto)))
     return found
 
 
 def find_active_identity_conflict(state, conf_hash, uid=None, protocol=None):
     """``(server_uid, protocol)`` of another active link of this identity.
 
-    ``uid`` is the server that is about to activate the identity: links of the
-    same uid are allowed (the sibling case), every other server is a conflict.
-    Pure: reads the state only.
+    Every active link counts, on the same server as well as on another one:
+    one Cloudflare identity cannot carry two live WARP tunnels at once. The
+    exact ``(uid, protocol)`` being checked is ignored, so a repair of an
+    existing link does not conflict with itself. Pure: reads the state only.
     """
     digest = str(conf_hash or '')
     if not digest:
         return None
     own = _norm_uid(uid) if uid else ''
+    own_proto = str(protocol or '')
     for server_uid, server in ((state or {}).get('servers') or {}).items():
-        if own and _norm_uid(server_uid) == own:
-            continue
         for proto, record in (server.get('protocols') or {}).items():
             if not warp_link(record):
+                continue
+            if (own and _norm_uid(server_uid) == own and own_proto
+                    and str(proto) == own_proto):
                 continue
             stored = str((record.get('warp') or {}).get('conf_hash') or '')
             if stored and stored != digest:
@@ -415,13 +423,13 @@ def find_active_identity_conflict(state, conf_hash, uid=None, protocol=None):
 
 
 def _new_identity_conflicts(before, after):
-    """Identity hashes that the mutation spread onto a new second server."""
+    """Identity hashes that the mutation gave a new second active link."""
     fresh = {}
-    for digest, uids in after.items():
-        if len(uids) < 2:
+    for digest, links in after.items():
+        if len(links) < 2:
             continue
-        if digest not in before or len(uids) > len(before[digest]):
-            fresh[digest] = uids
+        if digest not in before or len(links) > len(before[digest]):
+            fresh[digest] = links
     return fresh
 
 
@@ -621,7 +629,7 @@ class WarpStateStore:
         """Load, mutate in place, save atomically. Returns fn's result.
 
         Before anything is written, the result is checked for one identity
-        active on two different servers: the store, not each caller, is the
+        active on more than one link: the store, not each caller, is the
         last line of defence, so a new link path cannot forget the guard.
         """
         with self._lock:
@@ -819,7 +827,8 @@ def registers_prune(registers, keep=WARP_REGISTERS_KEEP):
 
 
 def quota_exhausted(registers, now=None):
-    return len(register_timestamps(registers, now)) >= WARP_REGISTER_LIMIT
+    return WARP_REGISTER_LIMIT > 0 and \
+        len(register_timestamps(registers, now)) >= WARP_REGISTER_LIMIT
 
 
 def _normalize_register(item):

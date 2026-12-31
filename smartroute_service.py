@@ -10,16 +10,24 @@ and uninstalling the app safely rolls every split instance back to
 """
 
 import asyncio
+import ipaddress
 import logging
+import os
+import shlex
 import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
 
-from managers.awg_manager import AWG_DEFAULTS
+from managers.awg_manager import (
+    AWG_DEFAULTS, generate_wg_keypair, transit_param_lines)
 from managers.smartroute_manager import (
     SMARTR_MIN_PREFIXES,
     SmartRouteManager, normalize_cidrs, validate_custom_routes)
+from managers.smartroute_warp import (
+    SRWARP_IFACE_MTU, SmartRouteWarpManager, special_exit_profile_path)
+from smartroute_warp_policy import (
+    PROBE_INTERVAL, merge_candidates, normalize_probe_domains, normalize_warp_prefixes)
 
 logger = logging.getLogger(__name__)
 
@@ -65,8 +73,9 @@ def split_instances(data, server_id):
 
 class SmartRouteService:
     def __init__(self, *, load_data, save_data, data_lock, get_ssh,
-                 awg_manager_factory, protocol_base, awg_protocols,
-                 apply_dns_via_exit=None, time_fn=None):
+                  awg_manager_factory, protocol_base, awg_protocols,
+                  apply_dns_via_exit=None, time_fn=None, warp_job_active=None,
+                  warp_active=None, exit_manager_factory=None):
         self.load_data = load_data
         self.save_data = save_data
         self.data_lock = data_lock
@@ -97,6 +106,12 @@ class SmartRouteService:
         self._repair_backoff = {}
         # uid -> (monotonic_ts, error, v4_count); see _prefix_list_health.
         self._prefix_cache = {}
+        self._warp_job_active = warp_job_active or (lambda uid: False)
+        self._warp_active = warp_active or (lambda server, protocol: False)
+        self.exit_manager_factory = exit_manager_factory
+        self._warp_runtime = {}
+        self._warp_probed_at = {}
+        self._warp_cursor = {}
 
     # ----- helpers -----
 
@@ -397,9 +412,13 @@ class SmartRouteService:
         return {'status': 'success', 'log': '\n'.join(logs)}
 
     async def uninstall(self, server_id):
-        data = self.load_data()
-        server = self._server(data, server_id)
+        server = self._server(self.load_data(), server_id)
         identity = self._identity(server)
+        async with self._server_locks[self._server_key(server, server_id)]:
+            server = self._resolve_identity(self.load_data(), identity)
+            return await self._uninstall_locked(server, identity)
+
+    async def _uninstall_locked(self, server, identity):
         splits = self._split_instances_of(server)
 
         # 1) Per-container rollback FIRST (containers still exist and are
@@ -411,6 +430,8 @@ class SmartRouteService:
                 awg = await self._awg(server)
                 container, config_path, subnet_default = await self._container_ctx(awg, proto)
                 smartr = await self._smartr(server)
+                if (server.get('smartroute') or {}).get('warp'):
+                    await self._clear_warp(SmartRouteWarpManager(awg), proto)
                 await asyncio.to_thread(smartr.disable_instance, container, config_path, subnet_default)
                 await self._apply_dns_for_split(identity, proto, False)
             except Exception as err:
@@ -456,6 +477,7 @@ class SmartRouteService:
             except Exception as err:
                 logger.warning("exit re-sync after smartroute uninstall of %s failed: %s", proto, err)
 
+        self._warp_runtime.pop(str(identity['uid']), None)
         return {'status': 'success', 'log': log, 'rolled_back': [p for p, _ in splits]}
 
     # ----- status / lists -----
@@ -484,7 +506,534 @@ class SmartRouteService:
             'direct_dns': (sm.get('direct_dns') or '77.88.8.8'),
             'exit_dns': (sm.get('exit_dns') or '1.1.1.1'),
             'split_instances': [p for p, _ in split_instances(data, server_id)],
+            'warp': self._warp_status(server, data),
         }
+
+    @staticmethod
+    def _list_exit_nodes(data):
+        """Installed exit nodes usable as a Smart Route special exit."""
+        nodes = []
+        for index, server in enumerate((data or {}).get('servers') or []):
+            rec = ((server.get('protocols') or {}).get('exit') or {})
+            if not rec.get('installed'):
+                continue
+            nodes.append({
+                'uid': str(server.get('uid') or ''),
+                'server_id': index,
+                'name': server.get('name') or server.get('host') or '',
+                'host': server.get('host') or '',
+                'port': rec.get('port'),
+                'subnet': rec.get('subnet'),
+                'obfuscation': bool(rec.get('obfuscation')),
+                'protocol_version': rec.get('protocol_version') or '',
+            })
+        return nodes
+
+    def _exit_node(self, data, exit_uid):
+        uid = str(exit_uid or '').strip()
+        if not uid:
+            return None
+        for server in (data or {}).get('servers') or []:
+            if str(server.get('uid') or '') != uid:
+                continue
+            rec = ((server.get('protocols') or {}).get('exit') or {})
+            if rec.get('installed'):
+                return server
+            return None
+        return None
+
+    def _warp_status(self, server, data=None):
+        data = data if data is not None else self.load_data()
+        policy = (server.get('smartroute') or {}).get('warp') or {}
+        self_uid = str(server.get('uid') or '')
+        exit_nodes = [node for node in self._list_exit_nodes(data)
+                       if node.get('uid') != self_uid]
+        warp_installed = bool((server.get('warp') or {}).get('installed'))
+        return {
+            # The special-networks block is available when either Cloudflare
+            # WARP is installed or there is at least one panel exit node.
+            'available': bool(warp_installed or exit_nodes),
+            'warp_available': warp_installed,
+            'exit_nodes': exit_nodes,
+            'exit_uid': str(policy.get('exit_uid') or ''),
+            'cidrs': policy.get('cidrs', []),
+            'collect': bool(policy.get('collect')),
+            'domains': policy.get('domains', []),
+            'candidates': policy.get('candidates', []),
+            'instances': self._warp_runtime.get(self._server_key(server, None), {}),
+        }
+
+    async def _exit_manager(self, server):
+        ssh = await asyncio.to_thread(self.get_ssh, server)
+        if self.exit_manager_factory is not None:
+            return self.exit_manager_factory(ssh)
+        from managers.exit_manager import ExitManager
+        return ExitManager(ssh)
+
+    @staticmethod
+    def _special_peer_id(entry_uid, protocol):
+        return 'smartroute:%s:%s' % (str(entry_uid), str(protocol))
+
+    @staticmethod
+    def _read_special_profile_meta(awg, protocol, profile_path):
+        """Read the public metadata of the special-exit profile (no keys)."""
+        container = awg._container_name(protocol)
+        script = (
+            "f=" + shlex.quote(profile_path) + "\n"
+            '[ -s "$f" ] || exit 9\n'
+            "awk -F' = ' '"
+            "/^# ExitUid = /{print \"EXITUID=\" $2} "
+            "/^# ExitPublicKey = /{print \"EXITPUB=\" $2} "
+            "/^# EntryPublicKey = /{print \"ENTRYPUB=\" $2} "
+            "/^# PeerId = /{print \"PEERID=\" $2} "
+            "/^Address = /{print \"ADDR=\" $2}' \"$f\"\n"
+        )
+        out, _err, code = awg.ssh.run_sudo_command(
+            "docker exec -i %s sh -c %s" % (
+                shlex.quote(container), shlex.quote(script)), timeout=20)
+        if code != 0:
+            return {}
+        meta = {}
+        for line in (out or '').splitlines():
+            if '=' in line:
+                key, value = line.split('=', 1)
+                meta[key.strip()] = value.strip()
+        return meta
+
+    @staticmethod
+    def _special_exit_profile_text(*, protocol, entry_uid, exit_server, peer,
+                                    private_key, public_key, peer_id):
+        exit_uid = str(exit_server.get('uid') or '')
+        exit_name = exit_server.get('name') or exit_server.get('host') or exit_uid
+        endpoint_host = str(exit_server.get('host') or '')
+        port = peer.get('port') or (
+            ((exit_server.get('protocols') or {}).get('exit') or {}).get('port'))
+        if not endpoint_host or not port:
+            raise RuntimeError('exit node has no endpoint')
+        subnet = str(peer.get('subnet') or '10.9.0.0/24')
+        try:
+            prefix = ipaddress.ip_network(subnet, strict=False).prefixlen
+        except ValueError:
+            prefix = 24
+        if not str(peer.get('public_key') or '') \
+                or not str(peer.get('preshared_key') or peer.get('psk') or ''):
+            raise RuntimeError('exit node did not return peer keys')
+        lines = [
+            '[Interface]',
+            '# Managed by Amnezia Web Panel - Smart Route special exit',
+            f'# ExitUid = {exit_uid}',
+            f'# ExitName = {exit_name}',
+            f"# ExitPublicKey = {peer.get('public_key', '')}",
+            f'# PeerId = {peer_id}',
+            f'# EntryPublicKey = {public_key}',
+            f'PrivateKey = {private_key}',
+            f"Address = {peer.get('transit_ip', '')}/{prefix}",
+            f'MTU = {int(SRWARP_IFACE_MTU)}',
+            'Table = off',
+        ]
+        params = peer.get('awg_params') or {}
+        if params:
+            lines += transit_param_lines(params).splitlines()
+        lines += [
+            '',
+            '[Peer]',
+            f"PublicKey = {peer.get('public_key', '')}",
+            f"PresharedKey = {peer.get('preshared_key') or peer.get('psk') or ''}",
+            'AllowedIPs = 0.0.0.0/0',
+            f'Endpoint = {endpoint_host}:{port}',
+            'PersistentKeepalive = 25',
+        ]
+        return '\n'.join(lines) + '\n'
+
+    @staticmethod
+    def _write_special_profile(awg, protocol, profile_path, text):
+        """Write a secret-bearing peer profile without putting it in argv."""
+        container = awg._container_name(protocol)
+        ssh = awg.ssh
+        directory = os.path.dirname(profile_path)
+        _out, err, code = ssh.run_sudo_command(
+            "docker exec -i %s sh -c %s" % (
+                shlex.quote(container),
+                shlex.quote('umask 077; mkdir -p %s && chmod 700 %s'
+                            % (directory, directory))), timeout=30)
+        if code != 0:
+            raise RuntimeError(err or 'cannot create special-exit directory')
+        make = getattr(ssh, '_make_private_temp_dir', None)
+        upload = getattr(ssh, 'upload_file', None)
+        if callable(make) and callable(upload):
+            tmp_dir = make()
+            try:
+                staged = tmp_dir + '/special-exit.conf'
+                upload(text, staged)
+                ssh.run_sudo_command(
+                    'chmod 600 ' + shlex.quote(staged), timeout=20)
+                out, err, code = ssh.run_sudo_command(
+                    'docker cp %s %s' % (
+                        shlex.quote(staged),
+                        shlex.quote('%s:%s' % (container, profile_path))),
+                    timeout=30)
+                if code != 0:
+                    raise RuntimeError(err or out or 'cannot copy profile')
+                ssh.run_sudo_command(
+                    'docker exec %s chmod 600 %s'
+                    % (shlex.quote(container), shlex.quote(profile_path)),
+                    timeout=20)
+            finally:
+                try:
+                    ssh.run_command('rm -rf -- ' + shlex.quote(tmp_dir))
+                except Exception:
+                    logger.warning("Smart Route special exit staging cleanup failed",
+                                   exc_info=True)
+            return
+        script = (
+            "umask 077\n"
+            "docker exec -i %s sh -c 'cat > %s' <<'__SR_EXIT_PROFILE__'\n"
+            "%s\n__SR_EXIT_PROFILE__\n"
+            "docker exec %s chmod 600 %s\n"
+            % (shlex.quote(container), shlex.quote(profile_path), text,
+               shlex.quote(container), shlex.quote(profile_path)))
+        _out, err, code = ssh.run_sudo_script(script)
+        if code != 0:
+            raise RuntimeError(err or 'cannot write special-exit profile')
+
+    async def _ensure_special_exit_profile(self, server, protocol, exit_server):
+        """Ensure the instance has a private peer profile to ``exit_server``.
+
+        Reuses the profile while the exit node, its public key and the remote
+        peer still match; otherwise registers (or re-registers) a dedicated peer
+        on the exit node and writes a new AWG/WireGuard profile.
+        """
+        awg = await self._awg(server)
+        profile_path = special_exit_profile_path(protocol)
+        peer_id = self._special_peer_id(server.get('uid'), protocol)
+        exit_manager = await self._exit_manager(exit_server)
+        exit_info = await asyncio.to_thread(exit_manager.get_info)
+        exit_public = str(exit_info.get('public_key') or '')
+        meta = await asyncio.to_thread(
+            self._read_special_profile_meta, awg, protocol, profile_path)
+        peers = await asyncio.to_thread(exit_manager.list_peers)
+        remote_peer = next((item for item in peers
+                             if item.get('peer_id') == peer_id), None)
+        if (meta.get('EXITUID') == str(exit_server.get('uid') or '')
+                and meta.get('EXITPUB') == exit_public
+                and remote_peer
+                and remote_peer.get('public_key') == meta.get('ENTRYPUB')):
+            return profile_path
+        private_key, public_key = generate_wg_keypair()
+        name = '%s / %s (Smart Route)' % (
+            server.get('name') or server.get('host') or '', protocol)
+        peer = await asyncio.to_thread(
+            exit_manager.add_peer, peer_id, name, public_key)
+        if not isinstance(peer, dict):
+            raise RuntimeError('exit node returned no peer data')
+        peer.setdefault('public_key', exit_public)
+        peer.setdefault('port', exit_info.get('port'))
+        peer.setdefault('subnet', exit_info.get('subnet'))
+        peer.setdefault('awg_params', exit_info.get('awg_params'))
+        text = self._special_exit_profile_text(
+            protocol=protocol, entry_uid=server.get('uid'), exit_server=exit_server,
+            peer=peer, private_key=private_key, public_key=public_key,
+            peer_id=peer_id)
+        await asyncio.to_thread(
+            self._write_special_profile, awg, protocol, profile_path, text)
+        logger.info("Smart Route special exit profile ready: %s/%s via %s",
+                    server.get('uid'), protocol, exit_server.get('uid'))
+        return profile_path
+
+    async def _cleanup_special_exit(self, server, exit_uid):
+        """Remove the special-exit peer/profile after switching or clearing."""
+        if not exit_uid:
+            return
+        exit_server = self._exit_node(self.load_data(), exit_uid)
+        for proto, _link in self._split_instances_of(server):
+            try:
+                awg = await self._awg(server)
+                container = awg._container_name(proto)
+                path = special_exit_profile_path(proto)
+                await asyncio.to_thread(
+                    awg.ssh.run_sudo_command,
+                    'docker exec %s rm -f %s'
+                    % (shlex.quote(container), shlex.quote(path)),
+                    timeout=20)
+            except Exception:
+                logger.warning(
+                    "Smart Route special exit profile cleanup failed for %s/%s",
+                    server.get('uid'), proto)
+            if exit_server is not None:
+                try:
+                    manager = await self._exit_manager(exit_server)
+                    peer_id = self._special_peer_id(server.get('uid'), proto)
+                    await asyncio.to_thread(manager.remove_peer, None, peer_id)
+                except Exception:
+                    logger.warning(
+                        "Smart Route special exit peer cleanup failed for %s/%s",
+                        server.get('uid'), proto)
+
+    @staticmethod
+    async def _clear_warp(manager, protocol):
+        try:
+            if await asyncio.to_thread(manager.clear, protocol):
+                return
+        except Exception:
+            logger.warning("Smart Route WARP: cleanup call failed for %s", protocol)
+        raise SmartRouteError('smartroute_warp_cleanup_failed',
+                              'Could not verify WARP route cleanup', 409)
+
+    async def set_warp_policy(self, server_id, server_uid, cidrs, domains,
+                               collect, exit_uid=''):
+        server = self._server(self.load_data(), server_id)
+        identity = self._identity(server)
+        if not server_uid or identity['uid'] != server_uid:
+            raise SmartRouteError('server_changed', 'Refresh the server page', 409)
+        try:
+            cidrs = normalize_warp_prefixes(cidrs)
+            domains = normalize_probe_domains(domains)
+        except ValueError as exc:
+            raise SmartRouteError('smartroute_warp_invalid', str(exc)) from exc
+        # Automatic collection without sites is a no-op; clearing the list
+        # must not block saving an emptied policy.
+        collect = bool(collect and domains)
+        exit_uid = str(exit_uid or '').strip()
+
+        async with self._server_locks[self._server_key(server, server_id)]:
+            server = self._resolve_identity(self.load_data(), identity)
+            if not (server.get('smartroute') or {}).get('installed'):
+                raise SmartRouteError('app_not_installed', 'Install Smart Route first', 409)
+            warp_installed = bool((server.get('warp') or {}).get('installed'))
+            if exit_uid:
+                exit_server = self._exit_node(self.load_data(), exit_uid)
+                if exit_server is None:
+                    raise SmartRouteError(
+                        'smartroute_warp_exit_not_found',
+                        'Exit node not found or not installed', 404)
+                if exit_uid == str(server.get('uid') or ''):
+                    raise SmartRouteError(
+                        'smartroute_warp_exit_self',
+                        'A server cannot use its own exit node', 409)
+            elif not warp_installed and (cidrs or collect):
+                # Clearing the policy (no networks, no collection) is allowed
+                # without WARP: it disables the feature and cleans up the exit.
+                raise SmartRouteError('smartroute_warp_required',
+                                       'Install WARP on this server or choose an exit node', 409)
+            current = self._warp_status(server)
+            if cidrs != current['cidrs'] and cidrs:
+                try:
+                    smartr = await self._smartr(server)
+                    direct = await asyncio.to_thread(smartr.direct_ipv4_prefixes)
+                except Exception as exc:
+                    raise SmartRouteError('list_not_ready', 'Cannot read the RU prefix list', 409) from exc
+                if not direct:
+                    raise SmartRouteError('list_not_ready', 'The RU prefix list is empty', 409)
+                added = [ipaddress.IPv4Network(cidr) for cidr in cidrs
+                         if cidr not in current['cidrs']]
+                if any(not any(network.subnet_of(net) for net in direct) for network in added):
+                    raise SmartRouteError('smartroute_warp_not_direct',
+                                          'The network must be covered by RU-direct routes')
+            previous_exit_uid = ''
+            async with self.data_lock:
+                data = self.load_data()
+                server = self._resolve_identity(data, identity)
+                warp_installed = bool((server.get('warp') or {}).get('installed'))
+                if exit_uid:
+                    exit_server = self._exit_node(data, exit_uid)
+                    if exit_server is None:
+                        raise SmartRouteError(
+                            'smartroute_warp_exit_not_found',
+                            'Exit node not found or not installed', 404)
+                    if exit_uid == str(server.get('uid') or ''):
+                        raise SmartRouteError(
+                            'smartroute_warp_exit_self',
+                            'A server cannot use its own exit node', 409)
+                elif not warp_installed and (cidrs or collect):
+                    raise SmartRouteError(
+                        'smartroute_warp_required',
+                        'Install WARP on this server or choose an exit node', 409)
+                approved = [ipaddress.IPv4Network(cidr) for cidr in cidrs]
+                resolver = ipaddress.IPv4Address(self._dns_pair(server))
+                if any(resolver in net for net in approved):
+                    raise SmartRouteError('smartroute_warp_dns_conflict',
+                                          'Direct DNS must not be routed through the special exit')
+                policy = self._settings(server).setdefault('warp', {})
+                previous_exit_uid = str(policy.get('exit_uid') or '')
+                policy.update({'cidrs': cidrs, 'collect': bool(collect),
+                                'domains': domains, 'exit_uid': exit_uid})
+                policy['candidates'] = [
+                    item for item in policy.get('candidates', [])
+                    if not any(ipaddress.IPv4Network(item['cidr']).subnet_of(net)
+                               for net in approved)
+                ]
+                self.save_data(data)
+            if previous_exit_uid and (
+                    previous_exit_uid != exit_uid
+                    or not (cidrs or collect)):
+                await self._cleanup_special_exit(server, previous_exit_uid)
+            self._warp_probed_at.pop(server_uid, None)
+            await self._sync_warp(server)
+            return {'status': 'success',
+                    'warp': self._warp_status(server, self.load_data())}
+
+    async def _sync_warp(self, server, *, scan=False):
+        """Caller holds the server lock. A WARP failure leaves the base split intact."""
+        sm = server.get('smartroute') or {}
+        policy = sm.get('warp')
+        uid = server.get('uid')
+        if not uid or not policy or self._warp_job_active(uid):
+            return
+        splits = {proto for proto, _ in self._split_instances_of(server)
+                  if self.protocol_base(proto) in self.awg_protocols}
+        runtime_key = self._server_key(server, None)
+        instances = self._warp_runtime.get(runtime_key, {})
+        targets = sorted(splits | (set(instances) & set(server.get('protocols') or {})))
+        self._warp_runtime[runtime_key] = results = {
+            proto: {'profile': False, 'healthy': False, 'active': []} for proto in targets
+        }
+        if not targets:
+            return
+        warp_installed = bool((server.get('warp') or {}).get('installed'))
+        special_exit_uid = str(policy.get('exit_uid') or '').strip()
+        special_exit = (self._exit_node(self.load_data(), special_exit_uid)
+                         if special_exit_uid else None)
+        if special_exit_uid and special_exit is None:
+            logger.warning("Smart Route special exit %s is unavailable for %s",
+                           special_exit_uid, uid)
+        exit_ready = bool(special_exit) if special_exit_uid else warp_installed
+        enabled = (sm.get('installed') and sm.get('enabled', True) and exit_ready)
+        cidrs = policy.get('cidrs', []) if enabled else []
+        uncovered = []
+        if cidrs:
+            try:
+                smartr = await self._smartr(server)
+                direct = await asyncio.to_thread(smartr.direct_ipv4_prefixes)
+            except Exception:
+                direct = None  # transient host read error: keep the last policy path
+            if direct is not None:
+                approved = [(cidr, ipaddress.IPv4Network(cidr)) for cidr in cidrs]
+                kept = [cidr for cidr, net in approved
+                        if any(net.subnet_of(parent) for parent in direct)]
+                uncovered = [cidr for cidr, _net in approved if cidr not in kept]
+                cidrs = kept
+        collect = bool(enabled and policy.get('collect') and policy.get('domains'))
+        resolver = self._dns_pair(server)
+        try:
+            manager = SmartRouteWarpManager(await self._awg(server))
+        except Exception:
+            logger.warning("Smart Route WARP: could not connect to server %s", uid)
+            for proto in targets:
+                if proto not in splits or not (cidrs or collect):
+                    results[proto]['cleanup_failed'] = True
+            return
+
+        sample_protocol = None
+        for proto in targets:
+            if self._warp_job_active(uid):
+                break
+            if proto not in splits or not (cidrs or collect):
+                try:
+                    await self._clear_warp(manager, proto)
+                    results.pop(proto, None)
+                except SmartRouteError:
+                    results[proto]['cleanup_failed'] = True
+                    logger.warning("Smart Route WARP: cleanup unverified for %s/%s", uid, proto)
+                continue
+            profile_path = None
+            if special_exit_uid:
+                if special_exit is None:
+                    try:
+                        await self._clear_warp(manager, proto)
+                    except SmartRouteError:
+                        results[proto]['cleanup_failed'] = True
+                    results[proto]['healthy'] = False
+                    continue
+                try:
+                    profile_path = await self._ensure_special_exit_profile(
+                        server, proto, special_exit)
+                except Exception:
+                    logger.warning(
+                        "Smart Route special exit profile failed for %s/%s",
+                        uid, proto, exc_info=True)
+                    try:
+                        await self._clear_warp(manager, proto)
+                    except SmartRouteError:
+                        results[proto]['cleanup_failed'] = True
+                    results[proto].update(profile=False, healthy=False, active=[])
+                    continue
+            try:
+                if profile_path is None:
+                    result = await asyncio.to_thread(
+                        manager.sync, proto, cidrs, resolver, probe=collect)
+                else:
+                    result = await asyncio.to_thread(
+                        manager.sync, proto, cidrs, resolver, probe=collect,
+                        profile_path=profile_path)
+                if uncovered:
+                    result['uncovered'] = uncovered
+                results[proto] = result
+                if result['healthy'] and sample_protocol is None:
+                    sample_protocol = proto
+            except Exception:
+                results[proto] = {'profile': False, 'healthy': False, 'active': [],
+                                  'cleanup_failed': True}
+                logger.warning("Smart Route WARP: could not reconcile %s/%s", uid, proto)
+
+        if scan and collect and sample_protocol is not None and not self._warp_job_active(uid):
+            now = self._time()
+            last_scan = self._warp_probed_at.get(uid)
+            if last_scan is None or now - last_scan >= PROBE_INTERVAL:
+                self._warp_probed_at[uid] = now
+                return manager, sample_protocol, tuple(policy['domains']), now
+        return None
+
+    async def _collect_warp_candidates(self, server, manager, protocol, domains, started):
+        # Site checks may time out. They must not lock the settings or hold up a
+        # pause. Revalidate the target and the scan reservation before publishing.
+        # Rotate the starting site so a slow prefix cannot starve later domains.
+        start = self._warp_cursor.get(server.get('uid'), 0) % len(domains)
+        ordered = list(domains[start:]) + list(domains[:start])
+        samples = await asyncio.to_thread(manager.sample, protocol, ordered)
+        if domains:
+            self._warp_cursor[server.get('uid')] = (start + 1) % len(domains)
+        smartr = await self._smartr(server)
+        direct = await asyncio.to_thread(smartr.direct_ipv4_prefixes)
+        if not direct:
+            return
+        async with self.data_lock:
+            data = self.load_data()
+            fresh = self._resolve_identity(data, self._identity(server))
+            sm = fresh.get('smartroute') or {}
+            policy = sm.get('warp') or {}
+            uid = fresh['uid']
+            special_ready = bool(
+                policy.get('exit_uid')
+                or (fresh.get('warp') or {}).get('installed'))
+            if (self._warp_probed_at.get(uid) != started or not sm.get('installed')
+                    or not sm.get('enabled', True) or not special_ready
+                    or protocol not in dict(self._split_instances_of(fresh))
+                    or not policy.get('collect') or tuple(policy.get('domains', [])) != domains):
+                return
+            previous = policy.get('candidates', [])
+            candidates = merge_candidates(previous, samples, direct, policy.get('cidrs', []),
+                                          self._dns_pair(fresh), started)
+            if candidates != previous:
+                policy['candidates'] = candidates
+                self.save_data(data)
+
+    async def reconcile_warp(self, server_id=None):
+        servers = self.load_data().get('servers', [])
+        for index, server in enumerate(servers):
+            if server_id is not None and index != server_id:
+                continue
+            if not (server.get('smartroute') or {}).get('warp'):
+                continue
+            identity = self._identity(server)
+            try:
+                async with self._server_locks[self._server_key(server, index)]:
+                    current = self._resolve_identity(self.load_data(), identity)
+                    scan = await self._sync_warp(current, scan=True)
+                if scan is not None:
+                    await self._collect_warp_candidates(current, *scan)
+            except Exception:
+                self._warp_probed_at.pop(identity.get('uid'), None)
+                logger.warning("Smart Route WARP: check failed for server %s", identity['uid'])
 
     async def set_enabled(self, server_id, enabled):
         """Global pause/resume. Pausing rolls the split routing out of every
@@ -574,14 +1123,17 @@ class SmartRouteService:
 
             async with self.data_lock:
                 data = self.load_data()
-                self._settings(self._resolve_identity(data, identity))['enabled'] = enabled
+                server = self._resolve_identity(data, identity)
+                self._settings(server)['enabled'] = enabled
                 self.save_data(data)
 
             for proto in applied:
                 self._repair_backoff.pop((server.get('uid') or f'#{server_id}', proto), None)
 
+            await self._sync_warp(server)
             return {'status': 'success', 'enabled': enabled,
-                    'applied': applied, 'failed': failed}
+                    'applied': applied, 'failed': failed,
+                    'warp': self._warp_status(server)}
 
     async def set_dns_servers(self, server_id, direct, exit_):
         """Store the resolver pair and push the direct resolver into every
@@ -610,6 +1162,11 @@ class SmartRouteService:
         async with self.data_lock:
             data = self.load_data()
             sm = self._settings(self._resolve_identity(data, identity))
+            resolver = ipaddress.IPv4Address(direct)
+            if any(resolver in ipaddress.IPv4Network(cidr)
+                   for cidr in (sm.get('warp') or {}).get('cidrs', [])):
+                raise SmartRouteError('smartroute_warp_dns_conflict',
+                                      'Direct DNS must not be routed through WARP')
             sm['direct_dns'] = direct
             sm['exit_dns'] = exit_
             self.save_data(data)
@@ -692,6 +1249,10 @@ class SmartRouteService:
             raise SmartRouteError(
                 'dns_via_exit_conflicts_split',
                 'Disable DNS via the exit node for this instance before enabling Smart Route', 409)
+        if enabled and self._warp_active(server, protocol):
+            raise SmartRouteError(
+                'smartroute_warp_already_linked',
+                'Disable full WARP egress for this instance before enabling Smart Route', 409)
         if bool(link.get('smart_route')) == enabled and not link.get('smart_route_lost'):
             return {'status': 'success', 'smart_route': enabled, 'unchanged': True}
 
@@ -719,6 +1280,11 @@ class SmartRouteService:
                     await self._require_direct_resolver(smartr, self._dns_pair(server))
                     log = await asyncio.to_thread(smartr.enable_instance, container, config_path, subnet_default)
                 else:
+                    if (server.get('smartroute') or {}).get('warp'):
+                        await self._clear_warp(SmartRouteWarpManager(awg), protocol)
+                        runtime = self._warp_runtime.get(self._server_key(server, server_id))
+                        if runtime is not None:
+                            runtime.pop(protocol, None)
                     log = await asyncio.to_thread(smartr.disable_instance, container, config_path, subnet_default)
 
                 def mutate(lk):
@@ -747,6 +1313,8 @@ class SmartRouteService:
                             await self.apply_dns_via_exit(server_id, protocol, dns_via_exit)
                         except Exception as err:
                             logger.warning("dns_via_exit apply after split enable failed: %s", err)
+                if enabled:
+                    await self._sync_warp(self._resolve_identity(self.load_data(), identity))
         return {'status': 'success', 'smart_route': enabled, 'log': log}
 
     # ----- DNS choice for split instances -----

@@ -281,15 +281,13 @@ class WarpRuntimeHarness(unittest.TestCase):
                          '\n'.join(self.ssh.commands))
         self.assertEqual(self.registrations(), [])
 
-    def test_quota_blocks_a_new_registration_before_wgcf(self):
+    def test_seeded_registrations_do_not_block_a_new_registration(self):
         self.seed_registers(3)
-        with self.assertRaises(ws.SrvWarpError) as ctx:
-            run_coro(self.runtime.install(
-                0, 'srv-1', protocol='awg', job_id='job-quota'))
-        self.assertEqual(ctx.exception.code, 'srv_warp_quota_exhausted')
-        self.assertNotIn('wgcf register --accept-tos',
-                         '\n'.join(self.ssh.commands))
-        self.assertEqual(len(self.registrations()), 3)
+        run_coro(self.runtime.install(
+            0, 'srv-1', protocol='awg', job_id='job-quota'))
+        self.assertIn('wgcf register --accept-tos',
+                      '\n'.join(self.ssh.commands))
+        self.assertEqual(len(self.registrations()), 4)
 
     def test_registrations_outside_the_window_are_allowed(self):
         self.seed_registers(3, age=8 * 24 * 3600)
@@ -548,16 +546,27 @@ class WarpRuntimeHarness(unittest.TestCase):
         self.assertEqual(rec['warp']['repair_state']['last_error'],
                          'srv_warp_link_failed')
 
-    def test_link_copies_profile_from_a_live_sibling(self):
-        # host-d's Cloudflare registration API is SNI-filtered, but awg3__2 has
-        # a working profile: linking awg3__3 must copy it instead of calling
-        # wgcf register.
+    def test_link_gives_a_second_warp_exit_its_own_account(self):
+        # The live sibling identity cannot be raised a second time: linking
+        # awg2 while awg already carries WARP must register a new account.
+        new_profile = SAMPLE_PROFILE.replace(
+            'private-key==', 'private-key-second==')
+        sample_hash = hashlib.sha256(
+            (ws.sanitize_warp_profile(SAMPLE_PROFILE).rstrip('\n') + '\n')
+            .encode()).hexdigest()
+        new_hash = hashlib.sha256(
+            (ws.sanitize_warp_profile(new_profile).rstrip('\n') + '\n')
+            .encode()).hexdigest()
+
         def seed_sibling(state):
             rec = ws.proto_record(state, 'srv-1', 'awg')
             rec['warp']['registered'] = True
+            rec['warp']['conf_hash'] = sample_hash
             rec['warp_link'] = {'active': True}
 
         self.state_store.mutate(seed_sibling)
+        self.ssh.profile = new_profile
+        self.ssh.conf_hash = new_hash
         sources = []
 
         def source(self, manager, protocol, reuse=True, uid=None,
@@ -566,32 +575,45 @@ class WarpRuntimeHarness(unittest.TestCase):
             sources.append(protocol)
             return 'account body', SAMPLE_PROFILE
 
+        ssh_obj = self.ssh
+
+        def bundle(self, manager, protocol, uid=''):
+            if protocol == 'awg':
+                return {'account': 'sibling account',
+                        'profile': SAMPLE_PROFILE, 'client_id': '',
+                        'conf_hash': sample_hash, 'source_uid': '',
+                        'source_protocol': 'awg', 'kind': ''}
+            if protocol == 'awg2' and ssh_obj.account_present:
+                return {'account': 'new account', 'profile': new_profile,
+                        'client_id': '', 'conf_hash': new_hash,
+                        'source_uid': '', 'source_protocol': 'awg2',
+                        'kind': ''}
+            return None
+
         async def up(self, manager, protocol, attempts=5, delay=2.0):
             return {'up': True, 'facts': {}, 'detail': ''}
 
         with mock.patch.object(type(self.runtime), '_conf_present',
                                lambda self, manager, proto: proto == 'awg'), \
-             mock.patch.object(type(self.runtime), '_warp_dataplane',
-                               lambda self, manager, protocol, timeout=60, deadline=None:
-                               {'up': True, 'facts': {}, 'detail': ''}), \
              mock.patch.object(type(self.runtime), '_wait_warp_dataplane', up), \
+             mock.patch.object(type(self.runtime), '_read_identity_bundle',
+                               bundle), \
              mock.patch.object(type(self.runtime), '_source_profile', source):
             run_coro(self.runtime.link(0, 'srv-1', 'awg2',
                                        job_id='job-link-copy'))
 
         commands = '\n'.join(self.ssh.commands)
-        self.assertNotIn('wgcf register --accept-tos', commands)
-        self.assertEqual(sources, ['awg'])
+        self.assertIn('wgcf register --accept-tos', commands)
         rec = self.record('awg2')
         self.assertTrue(rec['warp']['registered'])
-        expected = hashlib.sha256(
-            (ws.sanitize_warp_profile(SAMPLE_PROFILE).rstrip('\n') + '\n')
-            .encode()).hexdigest()
-        self.assertEqual(rec['warp']['conf_hash'], expected)
-        self.assertEqual(rec['warp']['profile_origin']['kind'], 'sibling')
-        self.assertEqual(rec['warp']['profile_origin']['source_protocol'],
-                         'awg')
+        self.assertEqual(rec['warp']['conf_hash'], new_hash)
+        self.assertEqual(rec['warp']['profile_origin']['kind'], 'local')
         self.assertIsNotNone(ws.warp_link(rec))
+        sibling = self.record('awg')
+        self.assertIsNotNone(ws.warp_link(sibling))
+        self.assertEqual(sibling['warp']['conf_hash'], sample_hash)
+        self.assertNotEqual(rec['warp']['conf_hash'],
+                            sibling['warp']['conf_hash'])
         self.assertTrue(self.manager.uploads[-1]['warp_ctx']['active'])
 
     def test_link_copies_an_inactive_sibling_after_proving_it(self):
@@ -977,6 +999,38 @@ class WarpRuntimeHarness(unittest.TestCase):
         self.assertIsNone(self.manager.writes[0]['warp_ctx'])
         self.assertEqual(self.manager.uploads, [])
         self.assertFalse(self.data['servers'][0]['warp']['installed'])
+
+    def test_uninstall_takes_smart_route_off_warp_before_removing_the_profile(self):
+        self.seed_state(registered=True)
+        server = self.data['servers'][0]
+        server['warp'] = {'installed': True}
+        server['smartroute'] = {'warp': {'cidrs': ['198.51.100.0/24']}}
+
+        def verify_before_removal(protocol):
+            self.assertEqual(protocol, 'awg')
+            self.assertFalse(any('rm -rf' in command for command in self.ssh.commands))
+            return True
+
+        with mock.patch('managers.smartroute_warp.SmartRouteWarpManager') as factory:
+            factory.return_value.remove_profile.side_effect = verify_before_removal
+            run_coro(self.runtime.uninstall(0, 'srv-1', protocol='awg'))
+            factory.assert_called_once_with(self.manager)
+            factory.return_value.remove_profile.assert_called_once_with('awg')
+        # The profile is removed inside the same locked container transaction.
+        self.assertFalse(any('rm -rf' in command for command in self.ssh.commands))
+        self.assertFalse(self.record()['warp']['registered'])
+
+    def test_uninstall_keeps_the_profile_if_smart_route_cleanup_cannot_be_verified(self):
+        self.seed_state(registered=True)
+        server = self.data['servers'][0]
+        server['warp'] = {'installed': True}
+        server['smartroute'] = {'warp': {'cidrs': ['198.51.100.0/24']}}
+        with mock.patch('managers.smartroute_warp.SmartRouteWarpManager') as factory:
+            factory.return_value.remove_profile.return_value = False
+            run_coro(self.runtime.uninstall(0, 'srv-1', protocol='awg'))
+        self.assertNotIn('rm -rf', '\n'.join(self.ssh.commands))
+        self.assertTrue(self.record()['warp']['registered'])
+        self.assertTrue(self.data['servers'][0]['warp']['installed'])
 
 
 if __name__ == '__main__':

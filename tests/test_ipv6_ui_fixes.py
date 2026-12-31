@@ -542,6 +542,12 @@ SRV_WARP_CASCADE_KEYS = {
     'srv_warp_err_source_in_use', 'srv_warp_err_identity_in_use',
     'srv_warp_err_cascade_exhausted', 'srv_warp_source_status_in_use',
     'srv_warp_source_status_quota_exhausted',
+    'srv_warp_gateway_title', 'srv_warp_gateway_hint',
+    'srv_warp_gateway_auto', 'srv_warp_gateway_confirm',
+    'srv_warp_gateway_checking',
+    'srv_warp_gateway_verifying',
+    'srv_warp_err_gateway_unavailable',
+    'srv_warp_err_gateway_connect_failed',
 }
 
 
@@ -631,6 +637,21 @@ SMARTROUTE_V2_KEYS = {
     'smartroute_dns_conflict', 'smartroute_list_not_ready',
     'smartroute_disable_ru_exit_warning',
     'exit_dns_smartroute_hint', 'exit_dns_smartroute_confirm',
+}
+
+SMARTROUTE_WARP_KEYS = {
+    'smartroute_warp_active', 'smartroute_warp_add', 'smartroute_warp_already_linked',
+    'smartroute_warp_candidates', 'smartroute_warp_choose_exit', 'smartroute_warp_cidrs',
+    'smartroute_warp_cidrs_hint', 'smartroute_warp_cleanup_failed',
+    'smartroute_warp_collect', 'smartroute_warp_default_warp',
+    'smartroute_warp_dns_conflict', 'smartroute_warp_domains',
+    'smartroute_warp_domains_hint', 'smartroute_warp_domains_required',
+    'smartroute_warp_exit', 'smartroute_warp_exit_hint',
+    'smartroute_warp_exit_not_found', 'smartroute_warp_exit_self',
+    'smartroute_warp_invalid', 'smartroute_warp_no_candidates',
+    'smartroute_warp_not_direct', 'smartroute_warp_pending',
+    'smartroute_warp_required', 'smartroute_warp_save_error',
+    'smartroute_warp_saved',
 }
 
 # Per-instance WARP exit (cloud button + popup): a later addition, declared
@@ -949,7 +970,7 @@ class TestC6Translations(unittest.TestCase):
                                     - SUBSCRIPTION_KEYS - CLOSE_KEYS - PEER_QUEUE_KEYS
                                     - EXIT_DNS_KEYS - WORKER_KEYS
                                     - SSH_HELP_KEYS - SMARTROUTE_TIMER_KEYS
-                                    - SMARTROUTE_V2_KEYS
+                                    - SMARTROUTE_V2_KEYS - SMARTROUTE_WARP_KEYS
                                     - IPV4_POLICY_KEYS - SRV_CARD_CONTAINER_KEYS
                                     - SELF_SERVICE_DELETE_KEYS - PROXY_KEYS
                                     - SRV_WARP_INSTANCE_KEYS - LAZY_EDITOR_KEYS
@@ -971,7 +992,8 @@ class TestC6Translations(unittest.TestCase):
                         | LIFECYCLE_FENCE_KEYS | SUBSCRIPTION_KEYS | CLOSE_KEYS
                         | SAVED_KEY | DB_FIRST_KEYS | WORKER_KEYS
                         | PEER_QUEUE_KEYS | EXIT_DNS_KEYS | WORKER_KEYS
-                        | SMARTROUTE_TIMER_KEYS | SMARTROUTE_V2_KEYS | IPV4_POLICY_KEYS
+                         | SMARTROUTE_TIMER_KEYS | SMARTROUTE_V2_KEYS | SMARTROUTE_WARP_KEYS
+                         | IPV4_POLICY_KEYS
                         | SRV_WARP_INSTANCE_KEYS | SRV_WARP_IMPORT_KEYS
                         | LAZY_EDITOR_KEYS | SRV_CARD_CONTAINER_KEYS
                         | SRV_WARP_INSTANCE_KEYS | SRV_CARD_CONTAINER_KEYS

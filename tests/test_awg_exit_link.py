@@ -276,6 +276,9 @@ class ExitLinkMethodsTests(unittest.TestCase):
     def test_unlink_tears_down_and_removes_the_file(self):
         self.manager.exit_unlink('awg2')
         apply_script = self.ssh.uploads['/tmp/_amnz_exit.sh']
+        self.assertIn('flock -x 7 || exit 3', apply_script)
+        self.assertLess(apply_script.index('ip link del dev srwarp0'),
+                        apply_script.rindex('\nx_killswitch_off\n'))
         self.assertTrue(apply_script.endswith('x_link_down\nx_killswitch_off\nrm -f "$EXIT_CONF"\n'))
         self.assertNotIn('x_exit_sync\n', apply_script)
 

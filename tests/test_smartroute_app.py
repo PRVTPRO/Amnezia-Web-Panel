@@ -11,6 +11,8 @@ import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
 
+from httpx import ASGITransport, AsyncClient
+
 from smartroute_service import SmartRouteError
 
 
@@ -71,6 +73,37 @@ class TimerMigrationTests(SmartRouteAppCase):
                 patch.object(self.app.smartroute_svc, 'migrate_timer') as migrate:
             await self.app.smartroute_timer_migration()
         migrate.assert_not_called()
+
+
+class WarpPolicyEndpointTests(SmartRouteAppCase):
+    async def test_only_admins_can_save_warp_policy(self):
+        body = {'server_uid': 'uid-a', 'cidrs': ['198.51.100.0/24'],
+                'domains': ['shop.example.com'], 'collect': True,
+                'exit_uid': 'exit-node-uid'}
+        path = '/api/servers/0/smartroute/warp'
+        async with AsyncClient(transport=ASGITransport(app=self.app.app),
+                               base_url='http://example.com') as client:
+            with patch.object(self.app.smartroute_svc, 'set_warp_policy',
+                              return_value={'status': 'success', 'warp': {}}) as save, \
+                    patch.object(self.app, 'get_current_user', return_value=None) as current_user:
+                self.assertEqual((await client.post(path, json=body)).status_code, 401)
+                current_user.return_value = {'id': 'test', 'role': 'user', 'enabled': True}
+                self.assertEqual((await client.post(path, json=body)).status_code, 403)
+                save.assert_not_called()
+                current_user.return_value = {'id': 'test', 'role': 'admin', 'enabled': True}
+                response = await client.post(path, json=body)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {'status': 'success', 'warp': {}})
+                save.assert_awaited_once_with(
+                    0, 'uid-a', ['198.51.100.0/24'],
+                    ['shop.example.com'], True, exit_uid='exit-node-uid')
+
+
+class FullWarpGuardWiringTests(SmartRouteAppCase):
+    async def test_service_reads_full_warp_state_for_protocol(self):
+        with patch.object(self.app, 'srv_warp_ctx', return_value={'active': True}) as ctx:
+            self.assertTrue(self.app.smartroute_svc._warp_active({'uid': 'uid-a'}, 'awg2'))
+            ctx.assert_called_once_with({'uid': 'uid-a'}, 'awg2')
 
 
 class ReconcilePassTests(SmartRouteAppCase):

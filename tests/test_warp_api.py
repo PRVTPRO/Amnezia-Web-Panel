@@ -223,7 +223,7 @@ class WarpApiTests(unittest.TestCase):
         self.assertIsInstance(body['instances'], list)
         self.assertEqual(body['instances'][0]['protocol'], 'awg')
         self.assertIn('state', body['instances'][0])
-        self.assertEqual(body['quota']['limit'], 3)
+        self.assertEqual(body['quota']['limit'], panel.WARP_REGISTER_LIMIT)
         self.assertEqual(body['orphans'], [])
         self.assertEqual(body['jobs'], [])
 
@@ -348,7 +348,7 @@ class WarpApiTests(unittest.TestCase):
         seen = []
 
         async def fake_install(server_id, uid, protocol=None, job_id=None,
-                               progress=None):
+                               progress=None, gateway_uid=''):
             seen.append(protocol)
 
         with mock.patch.object(panel.warp_runtime, 'install', fake_install):
@@ -367,7 +367,7 @@ class WarpApiTests(unittest.TestCase):
         seen = []
 
         async def fake_install(server_id, uid, protocol=None, job_id=None,
-                               progress=None):
+                               progress=None, gateway_uid=''):
             seen.append(protocol)
 
         with mock.patch.object(panel.warp_runtime, 'install', fake_install):
@@ -461,7 +461,7 @@ class WarpApiTests(unittest.TestCase):
         seen = []
 
         async def fake_install(server_id, uid, protocol=None, job_id=None,
-                               progress=None):
+                               progress=None, gateway_uid=''):
             seen.append((server_id, uid, protocol, job_id))
             for stage in ('start', 'download', 'register', 'profile',
                           'startsh', 'done'):
@@ -520,7 +520,7 @@ class WarpApiTests(unittest.TestCase):
                                           'ts': 1}})
 
         async def failing_install(server_id, uid, protocol=None, job_id=None,
-                                  progress=None):
+                                  progress=None, gateway_uid=''):
             raise panel.SrvWarpError('srv_warp_arch_unsupported', 409)
 
         with mock.patch.object(panel.warp_runtime, 'install',
@@ -543,6 +543,85 @@ class WarpApiTests(unittest.TestCase):
         response = self.post('link', {'server_uid': 'srv-uid', 'protocol': 'awg'})
         self.assertEqual(response.status_code, 409, response.text)
         self.assertEqual(response.json()['code'], 'srv_warp_xor_conflict')
+
+    def test_link_allowed_when_another_instance_uses_smart_route(self):
+        self.write_data(protocols={
+            'awg': {'installed': True, 'base_protocol': 'awg', 'port': '55424'},
+            'awg3': {'installed': True, 'base_protocol': 'awg3', 'port': '55425',
+                     'exit_link': {'exit_uid': 'exit-uid', 'smart_route': True}},
+        })
+        data = panel.load_data()
+        panel._warp_link_preflight(data, 0, data['servers'][0], 'srv-uid', 'awg')
+
+    def test_link_rejected_when_selected_instance_uses_smart_route(self):
+        self.write_data(protocols={
+            'awg': {'installed': True, 'base_protocol': 'awg', 'port': '55424',
+                    'exit_link': {'exit_uid': 'exit-uid', 'smart_route': True}},
+        })
+        data = panel.load_data()
+        with self.assertRaises(panel.SrvWarpError) as ctx:
+            panel._warp_link_preflight(data, 0, data['servers'][0], 'srv-uid', 'awg')
+        self.assertEqual(ctx.exception.code, 'srv_warp_xor_conflict')
+
+    def test_gateway_sources_lists_only_can_register_servers(self):
+        rows = [
+            {'uid': 'srv-b', 'name': 'B', 'protocol': 'awg3',
+             'status': 'can_register'},
+            {'uid': 'srv-c', 'name': 'C', 'protocol': 'awg3', 'status': 'ready'},
+        ]
+        with mock.patch.object(panel.warp_runtime,
+                               'probe_registration_gateways',
+                               new=mock.AsyncMock(return_value=rows)), \
+             mock.patch.object(panel.warp_runtime,
+                               'target_registration_reachable',
+                               new=mock.AsyncMock(return_value=False)):
+            response = self.client.post(
+                '/api/servers/0/warp/gateway/sources',
+                json={'server_uid': 'srv-uid'})
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertIs(body['target_reachable'], False)
+        self.assertEqual(body['sources'], [
+            {'uid': 'srv-b', 'name': 'B', 'protocol': 'awg3'}])
+
+    def test_gateway_test_registers_through_selected_server(self):
+        self.write_data(warp={'tos_ack': {'version': panel.WARP_TOS_VERSION,
+                                          'ts': 1}})
+        with mock.patch.object(panel.warp_runtime, 'verify_gateway',
+                               new=mock.AsyncMock(return_value={
+                                   'status': 'success', 'protocol': 'awg',
+                                   'gateway_uid': 'srv-b'})) as verify:
+            response = self.client.post(
+                '/api/servers/0/warp/gateway/test',
+                json={'server_uid': 'srv-uid', 'gateway_uid': 'srv-b'})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['gateway_uid'], 'srv-b')
+        verify.assert_awaited_once_with(0, 'srv-uid', 'srv-b', protocol=None)
+
+    def test_gateway_test_requires_tos_before_registering(self):
+        with mock.patch.object(panel.warp_runtime, 'verify_gateway',
+                               new=mock.AsyncMock()) as verify:
+            response = self.client.post(
+                '/api/servers/0/warp/gateway/test',
+                json={'server_uid': 'srv-uid', 'gateway_uid': 'srv-b'})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()['code'], 'srv_warp_tos_required')
+        verify.assert_not_awaited()
+
+    def test_gateway_sources_skip_other_servers_when_target_is_reachable(self):
+        with mock.patch.object(panel.warp_runtime,
+                               'target_registration_reachable',
+                               new=mock.AsyncMock(return_value=True)), \
+             mock.patch.object(panel.warp_runtime,
+                               'probe_registration_gateways',
+                               new=mock.AsyncMock()) as probe:
+            response = self.client.post(
+                '/api/servers/0/warp/gateway/sources',
+                json={'server_uid': 'srv-uid'})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(),
+                         {'target_reachable': True, 'sources': []})
+        probe.assert_not_awaited()
 
     def test_awg_settings_save_locked_while_warp_active(self):
         self.seed_link()
