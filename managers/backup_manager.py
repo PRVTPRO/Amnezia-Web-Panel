@@ -302,13 +302,11 @@ for f in "$work_dir"/host/opt/amnezia/xray*/server.json "$work_dir"/host/opt/amn
       echo "WARP: the private key survived the backup scrub" >&2
       exit 1
     fi
-  else
-    # No identity to take the key from, yet the configuration egresses through
-    # the tunnel. Only the outbound that carries it, found by its tag, loses
-    # its key: a WireGuard outbound of the operator's own keeps theirs. That
-    # takes a real parse of the file; without one there is no backup, rather
-    # than a scrub of every key in it.
-    if ! command -v python3 >/dev/null 2>&1; then
+  fi
+  # Always parse the archived configuration too: it may carry a key different
+  # from the current identity file, and only the panel WARP outbound (found
+  # by its tag) loses its key; an operator's own WireGuard outbound keeps it.
+  if ! command -v python3 >/dev/null 2>&1; then
       echo "WARP: python3 is needed to take the WARP key out of the backup and is not installed" >&2
       exit 1
     fi
@@ -348,8 +346,7 @@ with open(sibling, 'rb') as fresh, open(source, 'r+b') as original:
     original.truncate()
 os.remove(sibling)
 PYEOF
-    done
-  fi
+  done
 done
 for c in {containers_words}; do
   if [ -n "$c" ] && docker inspect "$c" >/dev/null 2>&1; then
@@ -569,6 +566,15 @@ printf '%s\n' "$archive"
         backup_dir_q = shlex.quote(backup_dir)
         container_q = shlex.quote(str(container_name or ''))
 
+        previous_ingress = None
+        if self.proto_base(protocol) == 'naive':
+            try:
+                from managers.naive_manager import NaiveManager
+                previous_ingress = NaiveManager(self.ssh, 'naive')._current_ingress_ip()
+            except Exception:
+                logger.warning('Could not read the previous NaiveProxy ingress binding',
+                               exc_info=True)
+
         host_restore_cmds = ''
         for dest in paths['host']:
             dest_q = shlex.quote(dest)
@@ -630,7 +636,7 @@ fi
         elif self.proto_base(protocol) == 'naive':
             # The core restart alone does not reload a restored Caddyfile.
             extra_restart_cmds = """if docker inspect amnezia-naive-caddy >/dev/null 2>&1; then
-  docker restart amnezia-naive-caddy >/dev/null 2>&1 || true
+  docker restart amnezia-naive-caddy >/dev/null 2>&1
 fi
 """
 
@@ -716,12 +722,51 @@ echo "restore_success"
         out, err, code = self.ssh.run_sudo_script(script, timeout=180)
         if code != 0:
             return {'status': 'error', 'message': err or out or 'Failed to restore backup'}
+        if self.proto_base(protocol) == 'naive':
+            error = self._reconcile_naive_restore(previous_ingress)
+            if error:
+                return {'status': 'error', 'message': error}
         result = {'status': 'success', 'protocol': protocol, 'filename': filename}
         if warp_outbound:
             # The archive carries the WARP outbound without the identity it
             # belongs to: the caller has to show the instance as cut off.
             result['warp_outbound'] = True
         return result
+
+    def _reconcile_naive_restore(self, previous_ingress):
+        """Make sure restored NaiveProxy containers publish the archived port.
+
+        The shell restore only restarts containers that already exist. A
+        missing pair, a stopped container or a port that differs from the
+        restored state.json is recreated with the previous ingress binding.
+        """
+        try:
+            from managers.naive_manager import NaiveManager
+            manager = NaiveManager(self.ssh, 'naive')
+            state = manager._read_state(required=True)
+            port = int(state.get('port') or manager.DEFAULT_PORT)
+        except Exception as exc:
+            return f'NaiveProxy state is unavailable after restore: {exc}'
+        running = []
+        for name in (manager.container_name, manager.caddy_container_name):
+            out, _, code = self.ssh.run_sudo_command(
+                f"docker inspect -f '{{{{.State.Running}}}}' {name}")
+            running.append(code == 0 and (out or '').strip().lower() == 'true')
+        published = set()
+        out, _, code = self.ssh.run_sudo_command(
+            f'docker port {manager.container_name} 443/tcp')
+        if code == 0:
+            for line in (out or '').splitlines():
+                line = line.strip()
+                if ':' in line:
+                    published.add(line.rpartition(':')[2].strip())
+        if all(running) and str(port) in published:
+            return None
+        try:
+            manager.recreate_container(ingress_ip=previous_ingress)
+        except Exception as exc:
+            return f'NaiveProxy containers were not restored: {exc}'
+        return None
 
     @staticmethod
     def _archive_warp_bound(path):

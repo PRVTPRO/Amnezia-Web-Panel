@@ -82,6 +82,8 @@ class NaiveManager:
     BOOTSTRAP_USER = 'panel-bootstrap'
 
     def __init__(self, ssh, protocol='naive'):
+        if protocol not in (None, '', self.PROTOCOL):
+            raise ValueError('NaiveProxy supports only the canonical naive protocol key')
         self.ssh = ssh
         self.protocol = self.PROTOCOL
         self.container_name = self.CONTAINER_NAME
@@ -108,6 +110,9 @@ class NaiveManager:
         if code != 0:
             raise RuntimeError(f'Could not create {parent}: {err}')
         self.ssh.upload_file_sudo(content, path, mode=mode)
+
+    def _remove_file(self, path):
+        self.ssh.run_sudo_command(f'rm -f {_q(path)}')
 
     def _default_state(self, domain='', email='', port=DEFAULT_PORT):
         return {
@@ -249,6 +254,14 @@ class NaiveManager:
             if client.get('enabled', True)
         ]
 
+    PRIVATE_ROUTE_RULES = (
+        {'action': 'resolve'},
+        {'ip_is_private': True, 'action': 'reject'},
+        {'domain': ['localhost'], 'action': 'reject'},
+        {'domain_suffix': ['.localhost', '.local', '.internal', '.home.arpa'],
+         'action': 'reject'},
+    )
+
     def _build_singbox_config(self, state):
         users = self._active_users(state)
         stats_users = [user['username'] for user in users]
@@ -259,6 +272,7 @@ class NaiveManager:
             }]
         return {
             'log': {'level': 'warn', 'timestamp': True},
+            'dns': {'servers': [{'type': 'local', 'tag': 'panel-dns'}]},
             'inbounds': [{
                 'type': 'naive',
                 'tag': 'naive-in',
@@ -268,6 +282,10 @@ class NaiveManager:
                 'users': users,
             }],
             'outbounds': [{'type': 'direct', 'tag': 'direct'}],
+            'route': {
+                'default_domain_resolver': {'server': 'panel-dns'},
+                'rules': copy.deepcopy(list(self.PRIVATE_ROUTE_RULES)),
+            },
             'experimental': {
                 'v2ray_api': {
                     'listen': '127.0.0.1:8081',
@@ -280,6 +298,92 @@ class NaiveManager:
                 },
             },
         }
+
+    @classmethod
+    def _ensure_private_rules(cls, config):
+        """Keep the private-address reject rules ahead of operator rules."""
+        route = config.get('route')
+        if not isinstance(route, dict):
+            route = {}
+        rules = route.get('rules')
+        if not isinstance(rules, list):
+            rules = []
+        managed = list(cls.PRIVATE_ROUTE_RULES)
+        kept = [rule for rule in rules if rule not in managed]
+        route['rules'] = copy.deepcopy(managed) + kept
+        dns = config.get('dns')
+        if not isinstance(dns, dict) or not dns.get('servers'):
+            config['dns'] = {'servers': [{'type': 'local', 'tag': 'panel-dns'}]}
+            route.setdefault('default_domain_resolver',
+                             {'server': 'panel-dns'})
+        config['route'] = route
+
+    def _merge_live_config(self, live, state):
+        """Update only panel-managed fields, keeping operator edits."""
+        config = copy.deepcopy(live)
+        managed = self._build_singbox_config(state)
+        if not isinstance(config.get('log'), dict):
+            config['log'] = copy.deepcopy(managed['log'])
+        inbounds = config.get('inbounds')
+        if not isinstance(inbounds, list):
+            inbounds = []
+        managed_inbound = copy.deepcopy(managed['inbounds'][0])
+        replaced = False
+        merged_inbounds = []
+        for item in inbounds:
+            if isinstance(item, dict) and item.get('type') == 'naive':
+                if replaced:
+                    continue
+                merged = copy.deepcopy(item)
+                merged.update(managed_inbound)
+                merged_inbounds.append(merged)
+                replaced = True
+            else:
+                merged_inbounds.append(item)
+        if not replaced:
+            merged_inbounds.insert(0, managed_inbound)
+        config['inbounds'] = merged_inbounds
+
+        experimental = config.get('experimental')
+        if not isinstance(experimental, dict):
+            experimental = {}
+        v2ray_api = experimental.get('v2ray_api')
+        managed_v2 = copy.deepcopy(managed['experimental']['v2ray_api'])
+        if isinstance(v2ray_api, dict):
+            merged_v2 = copy.deepcopy(v2ray_api)
+            merged_v2.update(managed_v2)
+            experimental['v2ray_api'] = merged_v2
+        else:
+            experimental['v2ray_api'] = managed_v2
+        config['experimental'] = experimental
+
+        if not isinstance(config.get('outbounds'), list) or not config['outbounds']:
+            config['outbounds'] = copy.deepcopy(managed['outbounds'])
+        dns = config.get('dns')
+        if not isinstance(dns, dict) or not dns.get('servers'):
+            config['dns'] = copy.deepcopy(managed['dns'])
+        self._ensure_private_rules(config)
+
+        if ws.config_warp_managed(live):
+            panel_outbound = next(
+                (item for key in ('endpoints', 'outbounds')
+                 for item in live.get(key) or []
+                 if ws.is_warp_outbound(item)), None)
+            if panel_outbound is not None:
+                singbox_warp.apply_warp_binding(
+                    config, copy.deepcopy(panel_outbound))
+        return config
+
+    def _config_for_apply(self, state, old_text):
+        if not old_text or not old_text.strip():
+            return self._build_singbox_config(state)
+        try:
+            live = json.loads(old_text)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError('NaiveProxy config is not valid JSON') from exc
+        if not isinstance(live, dict):
+            raise RuntimeError('NaiveProxy config must be a JSON object')
+        return self._merge_live_config(live, state)
 
     def _build_caddyfile(self, domain, email, port):
         domain = self._validate_domain(domain)
@@ -352,6 +456,7 @@ http://{domain} {{
 </html>
 """
 
+    @_serialized
     def _get_server_config(self, protocol_type='naive'):
         return self._read_file(self.CONFIG_PATH)
 
@@ -376,6 +481,7 @@ http://{domain} {{
             raise RuntimeError('NaiveProxy live config is unavailable')
         return config
 
+    @_serialized
     def _write_server_json(self, config, restart=True):
         old = self._get_server_config()
         self._write_file(self.CONFIG_PATH, json.dumps(config, indent=2) + '\n')
@@ -408,6 +514,13 @@ http://{domain} {{
         if code != 0:
             raise ValueError(f'Invalid Caddy configuration: {err or "validation failed"}')
 
+    def _restart_containers_best_effort(self):
+        self.ssh.run_sudo_command(
+            f'docker restart {self.container_name} || true')
+        self.ssh.run_sudo_command(
+            f'docker restart {self.caddy_container_name} || true')
+
+    @_serialized
     def _restart_core(self):
         # Caddy may be down while the core is still forwarding traffic. Always
         # try the final read: a stopped core simply makes the stats query fail.
@@ -424,36 +537,40 @@ http://{domain} {{
         self._invalidate_snapshot()
         if code != 0:
             raise RuntimeError(f'Could not restart Caddy: {err}')
+        self._reset_raw_baselines()
 
+    @_serialized
     def _apply_state(self, state, restart=True):
-        old = self._get_server_config()
-        config = self._build_singbox_config(state)
-        try:
-            live = json.loads(old) if old else None
-        except (TypeError, ValueError):
-            live = None
-        if isinstance(live, dict) and ws.config_warp_managed(live):
-            panel_outbound = next(
-                (item for key in ('endpoints', 'outbounds')
-                 for item in live.get(key) or []
-                 if ws.is_warp_outbound(item)), None)
-            if panel_outbound is not None:
-                # User/quota edits regenerate only the managed core fields.
-                # Carry the live binding over instead of silently restoring
-                # direct egress (or requiring the identity to be readable).
-                singbox_warp.apply_warp_binding(
-                    config, copy.deepcopy(panel_outbound))
+        old_config = self._get_server_config()
+        old_state = self._read_file(self.STATE_PATH)
+        config = self._config_for_apply(state, old_config)
         self._write_file(self.CONFIG_PATH, json.dumps(config, indent=2) + '\n')
         try:
             self._validate_core_config()
         except Exception:
-            if old:
-                self._write_file(self.CONFIG_PATH, old)
+            if old_config:
+                self._write_file(self.CONFIG_PATH, old_config)
+            else:
+                self._remove_file(self.CONFIG_PATH)
             raise
-        self._write_state(state)
-        if restart and self.check_protocol_installed():
-            self._restart_core()
+        try:
+            self._write_state(state)
+            if restart and self.check_protocol_installed():
+                self._restart_core()
+        except Exception:
+            if old_config:
+                self._write_file(self.CONFIG_PATH, old_config)
+            else:
+                self._remove_file(self.CONFIG_PATH)
+            if old_state:
+                self._write_file(self.STATE_PATH, old_state)
+            else:
+                self._remove_file(self.STATE_PATH)
+            if restart and self.check_protocol_installed():
+                self._restart_containers_best_effort()
+            raise
 
+    @_serialized
     def save_server_config(self, protocol_type='naive', config_text=''):
         """Apply advanced JSON edits while retaining managed users and stats."""
         state = self._read_state(required=True)
@@ -472,6 +589,7 @@ http://{domain} {{
             if isinstance(inbound, dict) and inbound.get('type') == 'naive':
                 inbounds[index] = managed['inbounds'][0]
         candidate['experimental'] = managed['experimental']
+        self._ensure_private_rules(candidate)
         live = self._get_server_json()
         if live and ws.config_warp_managed(live):
             self.warp_keep_bound(candidate)
@@ -480,9 +598,46 @@ http://{domain} {{
 
     # ---------- installation and fallback site ----------
 
+    def _container_exists(self, name):
+        _, _, code = self.ssh.run_sudo_command(
+            f'docker inspect {name} >/dev/null 2>&1')
+        return code == 0
+
+    def _container_running(self, name):
+        out, _, code = self.ssh.run_sudo_command(
+            f"docker inspect -f '{{{{.State.Running}}}}' {name}")
+        return code == 0 and (out or '').strip().lower() == 'true'
+
+    def _restore_previous_containers(self, previous):
+        for name, backup, _running in reversed(previous):
+            _, err, code = self.ssh.run_sudo_command(
+                f'docker rename {backup} {name}')
+            if code != 0:
+                logger.error('Could not restore previous container %s: %s',
+                             name, err)
+        flags = {name: running for name, _backup, running in previous}
+        for name in (self.container_name, self.caddy_container_name):
+            if flags.get(name):
+                self.ssh.run_sudo_command(
+                    f'docker start {name} >/dev/null 2>&1 || true')
+
     def _start_containers(self, port, ingress_ip=None):
-        self.ssh.run_sudo_command(f'docker rm -fv {self.caddy_container_name} || true')
-        self.ssh.run_sudo_command(f'docker rm -fv {self.container_name} || true')
+        nonce = secrets.token_hex(4)
+        previous = []
+        for name in (self.caddy_container_name, self.container_name):
+            if not self._container_exists(name):
+                continue
+            running = self._container_running(name)
+            backup = f'{name}-prev-{nonce}'
+            self.ssh.run_sudo_command(
+                f'docker stop {name} >/dev/null 2>&1 || true')
+            _, err, code = self.ssh.run_sudo_command(
+                f'docker rename {name} {backup}')
+            if code != 0:
+                self._restore_previous_containers(previous)
+                raise RuntimeError(
+                    f'Failed to prepare {name} for replacement: {err}')
+            previous.append((name, backup, running))
         bind = f'{ingress_ip}:' if ingress_ip else ''
         http_mapping = shlex.quote(f'{bind}80:80/tcp')
         https_mapping = shlex.quote(f'{bind}{int(port)}:443/tcp')
@@ -494,21 +649,31 @@ http://{domain} {{
             # Keep it identical inside the core container, as for Xray.
             f'-v {self.BASE_DIR}:{self.BASE_DIR} '
             f'{self.IMAGE_NAME} run -c /etc/sing-box/config.json')
-        _, err, code = self.ssh.run_sudo_command(core_cmd, timeout=60)
-        if code != 0:
-            raise RuntimeError(f'Failed to start sing-box: {err}')
-        caddy_cmd = (
-            f'docker run -d --restart always --name {self.caddy_container_name} '
-            f'--network container:{self.container_name} '
-            f'-v {self.BASE_DIR}/caddy/data:/data '
-            f'-v {self.BASE_DIR}/caddy/config:/config '
-            f'-v {self.CADDYFILE_PATH}:/etc/caddy/Caddyfile:ro '
-            f'-v {self.BASE_DIR}/html:/srv:ro '
-            f'{self.CADDY_IMAGE_NAME} caddy run --config /etc/caddy/Caddyfile --adapter caddyfile')
-        _, err, code = self.ssh.run_sudo_command(caddy_cmd, timeout=60)
-        if code != 0:
-            self.ssh.run_sudo_command(f'docker rm -fv {self.container_name} || true')
-            raise RuntimeError(f'Failed to start Caddy: {err}')
+        try:
+            _, err, code = self.ssh.run_sudo_command(core_cmd, timeout=60)
+            if code != 0:
+                raise RuntimeError(f'Failed to start sing-box: {err}')
+            caddy_cmd = (
+                f'docker run -d --restart always --name {self.caddy_container_name} '
+                f'--network container:{self.container_name} '
+                f'-v {self.BASE_DIR}/caddy/data:/data '
+                f'-v {self.BASE_DIR}/caddy/config:/config '
+                f'-v {self.CADDYFILE_PATH}:/etc/caddy/Caddyfile:ro '
+                f'-v {self.BASE_DIR}/html:/srv:ro '
+                f'{self.CADDY_IMAGE_NAME} caddy run --config /etc/caddy/Caddyfile --adapter caddyfile')
+            _, err, code = self.ssh.run_sudo_command(caddy_cmd, timeout=60)
+            if code != 0:
+                raise RuntimeError(f'Failed to start Caddy: {err}')
+        except Exception:
+            self.ssh.run_sudo_command(
+                f'docker rm -fv {self.caddy_container_name} || true')
+            self.ssh.run_sudo_command(
+                f'docker rm -fv {self.container_name} || true')
+            self._restore_previous_containers(previous)
+            raise
+        for _name, backup, _running in previous:
+            self.ssh.run_sudo_command(f'docker rm -fv {backup} || true')
+        self._reset_raw_baselines()
 
     def _build_core_image(self):
         """Build the official core with its optional V2Ray Stats API enabled."""
@@ -534,8 +699,12 @@ http://{domain} {{
             raise RuntimeError(
                 f'{message}\nFull build log: {self.BUILD_LOG_PATH}')
 
+    @_serialized
     def install_protocol(self, protocol_type='naive', port=None, domain=None, email=None,
                          ingress_ip=None):
+        old_state = self._read_file(self.STATE_PATH)
+        old_config = self._get_server_config()
+        old_caddyfile = self._read_file(self.CADDYFILE_PATH)
         try:
             previous = self._read_state() or self._default_state()
             domain = self._validate_domain(domain or previous.get('domain'))
@@ -586,19 +755,48 @@ http://{domain} {{
                     'HTTP/3/QUIC is disabled in this MVP',
                 ],
             }
+        except Exception:
+            # Restore the previous configuration and state; containers that
+            # existed before this attempt were restored by _start_containers.
+            if old_config:
+                self._write_file(self.CONFIG_PATH, old_config)
+            else:
+                self._remove_file(self.CONFIG_PATH)
+            if old_state:
+                self._write_file(self.STATE_PATH, old_state)
+            else:
+                self._remove_file(self.STATE_PATH)
+            if old_caddyfile:
+                self._write_file(self.CADDYFILE_PATH, old_caddyfile)
+            if old_state and self.check_protocol_installed():
+                self._restart_containers_best_effort()
+            raise
         finally:
             self._invalidate_snapshot()
 
+    def _current_ingress_ip(self):
+        out, _, code = self.ssh.run_sudo_command(
+            f'docker port {self.container_name} 443/tcp')
+        if code != 0 or not (out or '').strip():
+            return None
+        for line in out.splitlines():
+            host = line.strip().rpartition(':')[0].strip('[]')
+            if host and host not in ('0.0.0.0', '::', '*'):
+                return host
+        return None
+
+    @_serialized
     def recreate_container(self, ingress_ip=None):
         """Recreate both containers with the saved configuration and port binding.
 
         Caddy shares the core network namespace, so it must be recreated after
         the core rather than merely restarted. If publishing on the requested
-        address fails, restore both containers without the binding instead of
-        leaving a previously working endpoint down.
+        address fails, restore both containers to their previous binding
+        instead of leaving a previously working endpoint down or widening it.
         """
         state = self._read_state(required=True)
         port = validate_port(state.get('port') or self.DEFAULT_PORT)
+        previous_ingress = self._current_ingress_ip()
         self._collect_stats(state)
         try:
             try:
@@ -607,18 +805,26 @@ http://{domain} {{
                 if not ingress_ip:
                     raise
                 try:
-                    self._start_containers(port)
+                    if previous_ingress:
+                        self._start_containers(port, ingress_ip=previous_ingress)
+                    else:
+                        self._start_containers(port)
                 except Exception as restore_exc:
+                    where = (f'the previous-binding restore on {previous_ingress}'
+                             if previous_ingress else 'the unbound restore')
                     raise RuntimeError(
                         f'Failed to publish NaiveProxy on {ingress_ip} ({exc}); '
-                        f'the unbound restore also failed ({restore_exc})') from exc
+                        f'{where} also failed ({restore_exc})') from exc
+                where = (f'with the previous binding {previous_ingress}'
+                         if previous_ingress else 'without the binding')
                 raise RuntimeError(
                     f'Failed to publish NaiveProxy on {ingress_ip} ({exc}) - '
-                    'both containers were restored without the binding') from exc
+                    f'both containers were restored {where}') from exc
             return {'port': port}
         finally:
             self._invalidate_snapshot()
 
+    @_serialized
     def remove_container(self, protocol_type='naive'):
         try:
             self.ssh.run_sudo_command(f'docker rm -fv {self.caddy_container_name} || true')
@@ -628,6 +834,7 @@ http://{domain} {{
         finally:
             self._invalidate_snapshot()
 
+    @_serialized
     def start_containers(self):
         _, err, code = self.ssh.run_sudo_command(f'docker start {self.container_name}')
         if code == 0:
@@ -635,7 +842,9 @@ http://{domain} {{
         self._invalidate_snapshot()
         if code != 0:
             raise RuntimeError(err or 'Failed to start NaiveProxy')
+        self._reset_raw_baselines()
 
+    @_serialized
     def stop_containers(self):
         self._collect_stats(self._read_state(required=True))
         self.ssh.run_sudo_command(f'docker stop {self.caddy_container_name}')
@@ -644,6 +853,7 @@ http://{domain} {{
         if code != 0:
             raise RuntimeError(err or 'Failed to stop NaiveProxy')
 
+    @_serialized
     def restart_containers(self):
         self._collect_stats(self._read_state(required=True))
         _, err, code = self.ssh.run_sudo_command(f'docker restart {self.container_name}')
@@ -652,6 +862,7 @@ http://{domain} {{
         self._invalidate_snapshot()
         if code != 0:
             raise RuntimeError(err or 'Failed to restart NaiveProxy')
+        self._reset_raw_baselines()
 
     def get_site_index(self, protocol_type='naive'):
         return self._read_file(self.INDEX_PATH)
@@ -703,6 +914,7 @@ http://{domain} {{
         return all(self._identity_file(name)
                    for name in ('account.toml', 'warp0.conf'))
 
+    @_serialized
     def warp_forget_identity(self):
         target = shlex.quote(self.warp_dir())
         _, err, host = self.ssh.run_sudo_command(f'rm -rf {target}')
@@ -779,11 +991,13 @@ http://{domain} {{
         except ws.SrvWarpError:
             return True, True
 
+    @_serialized
     def warp_bind(self):
         config = self._live_config()
         singbox_warp.apply_warp_binding(config, self.warp_outbound())
         self._write_server_json(config, restart=True)
 
+    @_serialized
     def warp_unbind(self):
         config = self._live_config()
         if not singbox_warp.remove_warp_binding(config):
@@ -815,6 +1029,7 @@ http://{domain} {{
     def live_config(self):
         return copy.deepcopy(self._live_config())
 
+    @_serialized
     def warp_restore(self, config):
         if self._live_config() == config:
             return False
@@ -974,7 +1189,29 @@ __WARP_PROBE_CONFIG__
             logger.warning('NaiveProxy statistics response is malformed')
             return None
 
-    def _collect_stats(self, state, stats=_STATS_UNSET):
+    def _core_started_at(self):
+        out, _, code = self.ssh.run_sudo_command(
+            f'docker inspect -f {_q("{{.State.StartedAt}}")} {self.container_name}',
+            timeout=30)
+        return (out or '').strip() if code == 0 else ''
+
+    @_serialized
+    def _reset_raw_baselines(self):
+        """Forget raw core counters after a known core process restart."""
+        state = self._read_state()
+        if not state:
+            return False
+        for client in (state.get('clients') or {}).values():
+            client['rawReceivedBytes'] = 0
+            client['rawSentBytes'] = 0
+        epoch = self._core_started_at()
+        if epoch:
+            state['core_started_at'] = epoch
+        self._write_state(state)
+        return True
+
+    @_serialized
+    def _collect_stats(self, state, stats=_STATS_UNSET, persist=True):
         """Fold raw core counters into persistent totals; never zero on error."""
         if not state:
             return False
@@ -995,6 +1232,15 @@ __WARP_PROBE_CONFIG__
                         client.get(sent_key), client.get(received_key))
             state['stats_direction_version'] = 2
             changed = True
+        epoch = self._core_started_at()
+        epoch_changed = False
+        if epoch:
+            previous_epoch = state.get('core_started_at')
+            if previous_epoch and previous_epoch != epoch:
+                epoch_changed = True
+            if previous_epoch != epoch:
+                state['core_started_at'] = epoch
+                changed = True
         now = datetime.now(timezone.utc).isoformat()
         for client_id, client in (state.get('clients') or {}).items():
             # Disabled users are still present in the old core until the
@@ -1004,7 +1250,7 @@ __WARP_PROBE_CONFIG__
             for total_key, raw_key, current_key in (
                     ('dataReceivedBytes', 'rawReceivedBytes', 'rx'),
                     ('dataSentBytes', 'rawSentBytes', 'tx')):
-                previous_raw = int(client.get(raw_key) or 0)
+                previous_raw = 0 if epoch_changed else int(client.get(raw_key) or 0)
                 raw = current[current_key]
                 delta = raw - previous_raw if raw >= previous_raw else raw
                 if delta:
@@ -1016,7 +1262,8 @@ __WARP_PROBE_CONFIG__
                     changed = True
             client['traffic_valid'] = True
             client['statsUpdatedAt'] = now
-        self._write_state(state)
+        if persist:
+            self._write_state(state)
         return changed
 
     @staticmethod
@@ -1041,12 +1288,12 @@ __WARP_PROBE_CONFIG__
         return _nonnegative_int(params.get('naive_quota'), 'naive_quota')
 
     @_serialized
-    def get_clients(self, protocol_type='naive'):
+    def get_clients(self, protocol_type='naive', enforce_quota=True):
         state = self._read_state(required=True)
         stats = self._query_stats()
         stats_valid = stats is not None
         if stats_valid:
-            self._collect_stats(state, stats=stats)
+            self._collect_stats(state, stats=stats, persist=enforce_quota)
         disabled = []
         clients = []
         for client_id, client in state['clients'].items():
@@ -1054,7 +1301,8 @@ __WARP_PROBE_CONFIG__
             received = int(client.get('dataReceivedBytes') or 0)
             sent = int(client.get('dataSentBytes') or 0)
             enabled = bool(client.get('enabled', True))
-            if enabled and quota is not None and received + sent >= quota:
+            if (enforce_quota and enabled and quota is not None
+                    and received + sent >= quota):
                 client['enabled'] = enabled = False
                 disabled.append(client_id)
             user_data = {

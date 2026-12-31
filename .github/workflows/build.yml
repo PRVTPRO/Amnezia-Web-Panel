@@ -65,6 +65,7 @@ jobs:
           --add-data "templates:templates" \
           --add-data "translations:translations" \
           --add-data "scripts/rknblock:scripts/rknblock" \
+          --add-data "protocol_naive:protocol_naive" \
           --hidden-import uvicorn \
           --hidden-import fastapi \
           --exclude-module botocore \
@@ -80,6 +81,7 @@ jobs:
           --add-data "templates;templates" `
           --add-data "translations;translations" `
           --add-data "scripts/rknblock;scripts/rknblock" `
+          --add-data "protocol_naive;protocol_naive" `
           --hidden-import uvicorn `
           --hidden-import fastapi `
           --exclude-module botocore `
@@ -95,6 +97,7 @@ jobs:
           --add-data "templates:templates" \
           --add-data "translations:translations" \
           --add-data "scripts/rknblock:scripts/rknblock" \
+          --add-data "protocol_naive:protocol_naive" \
           --hidden-import uvicorn \
           --hidden-import fastapi \
           --exclude-module botocore \

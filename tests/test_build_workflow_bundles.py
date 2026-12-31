@@ -48,6 +48,20 @@ class BuildWorkflowBundleTests(unittest.TestCase):
                      for line in self.steps[name].get('run', '').splitlines()]
             self.assertIn(flag, lines)
 
+    def test_protocol_naive_is_bundled_for_every_platform(self):
+        expected = {
+            'Build Linux': '--add-data "protocol_naive:protocol_naive" \\',
+            'Build Windows': '--add-data "protocol_naive;protocol_naive" `',
+            'Build macOS': '--add-data "protocol_naive:protocol_naive" \\',
+        }
+        for name, flag in expected.items():
+            self.assertIn(name, self.steps)
+            lines = [line.strip()
+                     for line in self.steps[name].get('run', '').splitlines()]
+            self.assertIn(flag, lines)
+        for filename in ('Dockerfile', 'stats.proto'):
+            self.assertTrue((ROOT / 'protocol_naive' / filename).is_file())
+
     def test_every_added_data_source_exists(self):
         for name, step in self.steps.items():
             if not name.startswith('Build '):
