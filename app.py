@@ -4299,6 +4299,7 @@ def tpl(request, template, **kwargs):
         'default_protocol_labels': {p: protocol_display_name(p) for p in BASE_PROTOCOLS},
         'protocol_short_name': protocol_short_name,
         'site_settings': data.get('settings', {}).get('appearance', {}),
+        'current_version': CURRENT_VERSION,
         'holiday_settings': data.get('settings', {}).get('christmas', {'enabled': True}),
         'captcha_settings': data.get('settings', {}).get('captcha', {}),
         'telegram_settings': data.get('settings', {}).get('telegram', {}),
