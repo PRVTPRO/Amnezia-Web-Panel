@@ -1,6 +1,6 @@
 # Amnezia Web Panel
 
-Manage VPN servers, users and connections on remote Ubuntu hosts from one dashboard. Run the panel locally, connect over SSH and issue client configurations without giving users access to the admin panel.
+Manage servers, users and connections on remote Ubuntu hosts from one dashboard. Run the panel locally, connect over SSH and issue client configurations without giving users access to the admin panel.
 
 [Quickstart](#quickstart) · [Documentation](#documentation) · [Screenshots](#screenshots) · [Releases](https://github.com/PRVTPRO/Amnezia-Web-Panel/releases) · [Legal notice](#legal-notice)
 
