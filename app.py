@@ -2136,7 +2136,11 @@ def protocol_container_name(protocol: str) -> Optional[str]:
 
 
 def is_valid_protocol(protocol: str) -> bool:
-    return protocol_base(protocol) in BASE_PROTOCOLS
+    base = protocol_base(protocol)
+    if base == 'naive':
+        # NaiveProxy has a single host-level instance and fixed container names.
+        return protocol == 'naive'
+    return base in BASE_PROTOCOLS
 
 
 def get_protocol_manager(ssh, protocol: str):
@@ -5600,7 +5604,14 @@ async def sync_user_traffic_and_state():
         updates = []
         for sid, server in enumerate(data.get('servers', [])):
             conns = [c for c in data.get('user_connections', []) if c['server_id'] == sid]
-            if conns:
+            has_naive = any(
+                protocol_base(proto) == 'naive'
+                and isinstance(record, dict)
+                and record.get('installed', True)
+                for proto, record in (server.get('protocols') or {}).items())
+            if conns or has_naive:
+                # NaiveProxy keeps its own client list and quotas in the manager
+                # state, so quotas must be polled even without linked panel conns.
                 updates.extend(await asyncio.to_thread(_scrape_server_traffic, server, sid, conns))
         async with DATA_LOCK:
             current = load_data()
@@ -16422,6 +16433,10 @@ def api_get_connections(request: Request, server_id: int, protocol: str = Query(
         if isinstance(manager, AWGManager):
             clients, conn_monitor = manager.get_clients_with_conn_monitor(
                 protocol, allow_refresh=(actor.get('role') == 'admin'))
+        elif protocol_base(protocol) == 'naive':
+            clients = _manager_call(
+                manager, 'get_clients', protocol,
+                enforce_quota=(actor.get('role') == 'admin'))
         else:
             clients = _manager_call(manager, 'get_clients', protocol)
         ssh.disconnect()
@@ -18057,7 +18072,12 @@ def api_get_user_connections(request: Request, user_id: str, live: str = '1'):
                                 c['latest_handshake'] = ''
                     else:
                         manager = get_protocol_manager(ssh, proto)
-                        clients = _manager_call(manager, 'get_clients', proto)
+                        if protocol_base(proto) == 'naive':
+                            clients = _manager_call(
+                                manager, 'get_clients', proto,
+                                enforce_quota=(user.get('role') == 'admin'))
+                        else:
+                            clients = _manager_call(manager, 'get_clients', proto)
                         by_id = {cl.get('clientId'): cl for cl in clients}
                         for c in items:
                             cl = by_id.get(c.get('client_id'))
@@ -20160,7 +20180,8 @@ async def api_sync_delete(request: Request):
 
 @app.get('/api/servers/{server_id}/{protocol}/clients', tags=["Connections"])
 def api_get_server_clients(request: Request, server_id: int, protocol: str):
-    if not _check_admin(request):
+    actor = _check_admin(request)
+    if not actor:
         return JSONResponse({'error': 'Forbidden'}, status_code=403)
     try:
         data = load_data()
@@ -20170,7 +20191,12 @@ def api_get_server_clients(request: Request, server_id: int, protocol: str):
         ssh = get_ssh(server)
         ssh.connect()
         manager = get_protocol_manager(ssh, protocol)
-        clients = _manager_call(manager, 'get_clients', protocol)
+        if protocol_base(protocol) == 'naive':
+            clients = _manager_call(
+                manager, 'get_clients', protocol,
+                enforce_quota=(actor.get('role') == 'admin'))
+        else:
+            clients = _manager_call(manager, 'get_clients', protocol)
         ssh.disconnect()
         
         # Filter: only show clients that are not assigned to anyone in the panel

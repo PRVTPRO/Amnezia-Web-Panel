@@ -174,6 +174,16 @@ class GeneratedConfigTests(unittest.TestCase):
         self.assertNotIn('alice', json.dumps(config['inbounds'][0]['users']))
         self.assertEqual(state['clients']['alice']['password'], 'p:a/ss@word')
 
+    def test_default_config_rejects_private_destinations_and_local_names(self):
+        config = NaiveManager(FakeSSH())._build_singbox_config(state_with_client())
+        rules = config['route']['rules']
+        self.assertIn({'action': 'resolve'}, rules)
+        self.assertIn({'ip_is_private': True, 'action': 'reject'}, rules)
+        self.assertIn({'domain': ['localhost'], 'action': 'reject'}, rules)
+        self.assertEqual(config['dns']['servers'][0]['type'], 'local')
+        self.assertEqual(config['route']['default_domain_resolver'],
+                         {'server': 'panel-dns'})
+
     def test_stats_proto_has_no_reflection_dependency(self):
         manager = NaiveManager(FakeSSH())
         manager._query_stats()
@@ -238,6 +248,32 @@ class ContainerLifecycleTests(unittest.TestCase):
                     and '--name amnezia-naive ' in command)
         self.assertIn('-p 80:80/tcp -p 443:443/tcp', core)
 
+    def test_failed_start_restores_previous_containers(self):
+        ssh = FakeSSH()
+        original_run = ssh.run_sudo_command
+
+        def run(command, timeout=None):
+            if 'docker run -d' in command and '--name amnezia-naive ' in command:
+                ssh.commands.append(command)
+                return '', 'boom', 1
+            if command.startswith('docker inspect -f'):
+                ssh.commands.append(command)
+                return 'true', '', 0
+            return original_run(command, timeout=timeout)
+
+        ssh.run_sudo_command = run
+        manager = NaiveManager(ssh)
+        with self.assertRaisesRegex(RuntimeError, 'Failed to start sing-box'):
+            manager._start_containers(443)
+        self.assertTrue(any(
+            command.startswith('docker rename amnezia-naive-prev-')
+            and command.endswith(' amnezia-naive')
+            for command in ssh.commands))
+        self.assertIn('docker start amnezia-naive >/dev/null 2>&1 || true',
+                      ssh.commands)
+        self.assertIn('docker start amnezia-naive-caddy >/dev/null 2>&1 || true',
+                      ssh.commands)
+
     def test_install_forwards_the_ingress_ip(self):
         manager = NaiveManager(FakeSSH())
         with patch.object(manager, '_validate_caddyfile'), \
@@ -284,6 +320,20 @@ class ContainerLifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'unbound restore also failed'):
                 manager.recreate_container(ingress_ip='192.0.2.10')
 
+    def test_failed_rebind_restores_the_previous_ingress_binding(self):
+        manager = NaiveManager(FakeSSH(files={
+            NaiveManager.STATE_PATH: json.dumps(state_with_client())}))
+        with patch.object(manager, '_collect_stats'), \
+                patch.object(manager, '_current_ingress_ip', return_value='192.0.2.11'), \
+                patch.object(manager, '_start_containers',
+                             side_effect=[RuntimeError('bind failed'), None]) as start:
+            with self.assertRaisesRegex(RuntimeError, 'previous binding 192.0.2.11'):
+                manager.recreate_container(ingress_ip='192.0.2.10')
+        self.assertEqual(start.call_args_list, [
+            call(443, ingress_ip='192.0.2.10'),
+            call(443, ingress_ip='192.0.2.11'),
+        ])
+
 
 class ServerConfigTests(unittest.TestCase):
     def test_failed_save_restores_config_and_restarts_both_containers(self):
@@ -299,6 +349,71 @@ class ServerConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'restart failed'):
                 manager.save_server_config(config_text=json.dumps(candidate))
         self.assertEqual(ssh.files[NaiveManager.CONFIG_PATH], old_config)
+        self.assertEqual(ssh.commands[-2:], [
+            'docker restart amnezia-naive || true',
+            'docker restart amnezia-naive-caddy || true',
+        ])
+
+
+class ServerConfigTestsExtra(unittest.TestCase):
+    def test_apply_state_keeps_manual_config_and_rejects_corrupt_json(self):
+        old_state = state_with_client()
+        manual = NaiveManager(FakeSSH())._build_singbox_config(old_state)
+        manual['log']['level'] = 'debug'
+        manual['route']['rules'].append({
+            'domain_suffix': ['.example'], 'action': 'reject'})
+        manual['inbounds'].append({
+            'type': 'socks', 'tag': 'operator-in', 'listen': '127.0.0.1',
+            'listen_port': 1080})
+        ssh = FakeSSH(files={
+            NaiveManager.STATE_PATH: json.dumps(old_state),
+            NaiveManager.CONFIG_PATH: json.dumps(manual),
+        })
+        manager = NaiveManager(ssh)
+        new_state = state_with_client()
+        new_state['clients']['bob'] = dict(new_state['clients']['alice'], name='Bob')
+        with patch.object(manager, '_validate_core_config'), \
+                patch.object(manager, '_restart_core'):
+            manager._apply_state(new_state, restart=True)
+        saved = json.loads(ssh.files[NaiveManager.CONFIG_PATH])
+        self.assertEqual(saved['log']['level'], 'debug')
+        self.assertIn({'domain_suffix': ['.example'], 'action': 'reject'},
+                      saved['route']['rules'])
+        self.assertTrue(any(item.get('tag') == 'operator-in'
+                            for item in saved['inbounds']))
+        naive = next(item for item in saved['inbounds']
+                     if item.get('type') == 'naive')
+        self.assertEqual({user['username'] for user in naive['users']},
+                         {'alice', 'bob'})
+
+        corrupt = FakeSSH(files={
+            NaiveManager.STATE_PATH: json.dumps(old_state),
+            NaiveManager.CONFIG_PATH: '{not json',
+        })
+        bad_manager = NaiveManager(corrupt)
+        with patch.object(bad_manager, '_validate_core_config'), \
+                patch.object(bad_manager, '_restart_core'):
+            with self.assertRaisesRegex(RuntimeError, 'not valid JSON'):
+                bad_manager._apply_state(old_state)
+        self.assertEqual(corrupt.files[NaiveManager.CONFIG_PATH], '{not json')
+
+    def test_apply_state_rolls_back_config_and_state_when_restart_fails(self):
+        old_state = state_with_client()
+        old_config = json.dumps(NaiveManager(FakeSSH())._build_singbox_config(old_state))
+        ssh = FakeSSH(files={
+            NaiveManager.STATE_PATH: json.dumps(old_state, indent=2) + '\n',
+            NaiveManager.CONFIG_PATH: old_config,
+        })
+        manager = NaiveManager(ssh)
+        new_state = state_with_client()
+        new_state['clients']['alice']['enabled'] = False
+        with patch.object(manager, '_validate_core_config'), \
+                patch.object(manager, '_restart_core', side_effect=RuntimeError('restart failed')):
+            with self.assertRaisesRegex(RuntimeError, 'restart failed'):
+                manager._apply_state(new_state, restart=True)
+        self.assertEqual(ssh.files[NaiveManager.CONFIG_PATH], old_config)
+        restored = json.loads(ssh.files[NaiveManager.STATE_PATH])
+        self.assertTrue(restored['clients']['alice']['enabled'])
         self.assertEqual(ssh.commands[-2:], [
             'docker restart amnezia-naive || true',
             'docker restart amnezia-naive-caddy || true',
@@ -425,6 +540,37 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(data['dataReceivedBytes'], 205)
         self.assertEqual(data['dataSentBytes'], 520)
 
+    def _seeded_manager(self, stats, raw=100, total=120):
+        manager, _ = self.manager(stats=stats)
+        state = json.loads(manager.ssh.files[NaiveManager.STATE_PATH])
+        state['stats_direction_version'] = 2
+        state['clients']['alice']['dataReceivedBytes'] = total
+        state['clients']['alice']['rawReceivedBytes'] = raw
+        manager.ssh.files[NaiveManager.STATE_PATH] = json.dumps(state)
+        return manager
+
+    def test_core_restart_resets_raw_baseline_even_when_counter_grows(self):
+        manager = self._seeded_manager(stats=[])
+        with patch.object(manager, '_query_stats', return_value={}):
+            manager._restart_core()
+        saved = json.loads(manager.ssh.files[NaiveManager.STATE_PATH])
+        self.assertEqual(saved['clients']['alice']['rawReceivedBytes'], 0)
+        manager.ssh.stats = [stat('alice', 'downlink', 0),
+                             stat('alice', 'uplink', 130)]
+        data = manager.get_clients()[0]['userData']
+        self.assertEqual(data['dataReceivedBytes'], 250)
+
+    def test_core_epoch_change_resets_raw_baseline(self):
+        manager = self._seeded_manager(stats=[
+            stat('alice', 'downlink', 0), stat('alice', 'uplink', 130)])
+        state = json.loads(manager.ssh.files[NaiveManager.STATE_PATH])
+        state['core_started_at'] = '2026-01-01T00:00:00Z'
+        manager.ssh.files[NaiveManager.STATE_PATH] = json.dumps(state)
+        with patch.object(manager, '_core_started_at',
+                          return_value='2026-01-01T01:00:00Z'):
+            data = manager.get_clients()[0]['userData']
+        self.assertEqual(data['dataReceivedBytes'], 250)
+
     def test_stats_failure_retains_totals_and_marks_sample_invalid(self):
         manager, _ = self.manager(client_overrides={
             'dataReceivedBytes': 500, 'dataSentBytes': 200}, stats=None)
@@ -454,6 +600,16 @@ class UsageTests(unittest.TestCase):
         self.assertLess(stats_index, restart_index)
         self.assertLess(restart_index, caddy_restart_index)
 
+    def test_quota_enforcement_can_be_disabled_for_read_only_views(self):
+        manager, _ = self.manager(client_overrides={'quota': 125}, stats=[
+            stat('alice', 'downlink', 100), stat('alice', 'uplink', 25)])
+        with patch.object(manager, '_apply_state') as apply:
+            clients = manager.get_clients(enforce_quota=False)
+        self.assertTrue(clients[0]['enabled'])
+        apply.assert_not_called()
+        saved = json.loads(manager.ssh.files[NaiveManager.STATE_PATH])
+        self.assertTrue(saved['clients']['alice']['enabled'])
+
     def test_quota_auto_disables_and_persists_final_usage(self):
         manager, _ = self.manager(client_overrides={'quota': 125}, stats=[
             stat('alice', 'downlink', 100), stat('alice', 'uplink', 25)])
@@ -468,7 +624,8 @@ class UsageTests(unittest.TestCase):
 
 class BackupTests(unittest.TestCase):
     def test_restore_restarts_caddy_and_uses_host_configuration(self):
-        ssh = FakeSSH()
+        ssh = FakeSSH(files={
+            NaiveManager.STATE_PATH: json.dumps(state_with_client())})
         manager = BackupManager(ssh)
         self.assertEqual(manager._paths_for('naive', 'amnezia-naive'), {
             'host': ['/opt/amnezia/naive'], 'container': []})
@@ -482,6 +639,32 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(result['status'], 'success')
         self.assertIn('/opt/amnezia/naive', ssh.scripts[-1])
         self.assertIn('docker restart amnezia-naive-caddy', ssh.scripts[-1])
+        # Missing/not-running containers must be recreated instead of stale success.
+        self.assertTrue(any('docker run -d' in command for command in ssh.commands))
+
+    def test_running_containers_with_matching_port_are_not_recreated(self):
+        class RunningSSH(FakeSSH):
+            def run_sudo_command(self, command, timeout=None):
+                self.commands.append(command)
+                if command.startswith('docker inspect'):
+                    return 'true', '', 0
+                if command.startswith('docker port'):
+                    return '0.0.0.0:443', '', 0
+                return super().run_sudo_command(command, timeout=timeout)
+
+        ssh = RunningSSH(files={
+            NaiveManager.STATE_PATH: json.dumps(state_with_client())})
+        manager = BackupManager(ssh)
+        with patch.object(manager, '_fetch_remote_archive',
+                          return_value=('/tmp/fake.tgz', None)), \
+                patch.object(manager, 'inspect_archive', return_value={
+                    'status': 'success', 'info': {'protocol': 'naive'}}), \
+                patch.object(manager, '_archive_warp_bound', return_value=False), \
+                patch('os.remove'):
+            result = manager.restore_backup(
+                'naive', 'amnezia-naive', 'naive-20261226T000000Z.tar.gz')
+        self.assertEqual(result['status'], 'success')
+        self.assertFalse(any('docker run -d' in command for command in ssh.commands))
 
 
 class SiteTests(unittest.TestCase):
