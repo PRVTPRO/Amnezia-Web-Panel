@@ -70,6 +70,21 @@ class ServerLoadPageTests(unittest.TestCase):
         self.assertIn("@app.get('/monitor', response_class=HTMLResponse", source)
         self.assertIn("return tpl(request, 'server_load.html'", source)
 
+    def test_monitor_grid_does_not_swallow_page_wheel_scroll(self):
+        css = (ROOT / 'static' / 'css' / 'server-load.css').read_text(encoding='utf-8')
+        start = css.index('.server-load-grid {')
+        end = css.index('}', start) + 1
+        grid_rule = css[start:end]
+        # A scroll container with overscroll-behavior: contain and no
+        # internal overflow swallows the wheel and freezes the page scroll.
+        self.assertNotIn('overflow-y: auto', grid_rule)
+        self.assertNotIn('overscroll-behavior: contain', grid_rule)
+        modal_start = css.index('.modal.server-load-modal .server-load-grid {')
+        modal_end = css.index('}', modal_start) + 1
+        modal_rule = css[modal_start:modal_end]
+        self.assertIn('overflow-y: auto', modal_rule)
+        self.assertIn('overscroll-behavior: contain', modal_rule)
+
     def test_servers_page_mounts_live_load_inside_each_server_card(self):
         self.assertIn('server-load-inline', INDEX)
         self.assertIn('id="server-load-inline-{{ loop.index0 }}"', INDEX)

@@ -81,16 +81,24 @@
 }
 
 /* ===== Grid ===== */
+/* The monitor page grows with the document and scrolls via the page
+   itself. Do not make the grid a scroll container here: with
+   overflow-y: auto + overscroll-behavior: contain an element that has
+   no internal overflow swallows the mouse wheel and the page stops
+   scrolling. Only the legacy modal scrolls its grid internally. */
 .server-load-grid {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     align-content: start;
     gap: var(--space-md);
+    padding-inline-end: 2px;
+}
+
+.modal.server-load-modal .server-load-grid {
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding-inline-end: 2px;
 }
 
 @media (min-width: 760px) {
