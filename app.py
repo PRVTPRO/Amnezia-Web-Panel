@@ -3558,6 +3558,8 @@ smartroute_svc = SmartRouteService(
     protocol_base=protocol_base,
     awg_protocols=AWG_PROTOCOLS,
     apply_dns_via_exit=lambda sid, proto, en: exit_link_svc.set_dns_via_exit(sid, proto, en),
+    warp_job_active=lambda uid: _warp_job_active(uid),
+    warp_active=lambda server, protocol: bool(srv_warp_ctx(server, protocol).get('active')),
 )
 
 def _warp_core_manager(ssh, protocol):
@@ -4558,6 +4560,7 @@ class SrvWarpRequest(BaseModel):
     backup_uids: Optional[List[str]] = None
     dns_on: Optional[bool] = None
     enable: Optional[bool] = None
+    gateway_uid: Optional[str] = None
 
 
 class SrvWarpImportRequest(BaseModel):
@@ -4578,6 +4581,16 @@ class SmartRouteOwnSubnetsRequest(BaseModel):
     cidrs: list = []
     # None = старый клиент меняет только direct-список, forced-exit сохраняется.
     exit_cidrs: Optional[list] = None
+
+
+class SmartRouteWarpRequest(BaseModel):
+    server_uid: str
+    cidrs: list[str]
+    domains: list[str]
+    collect: bool = False
+    # Empty means Cloudflare WARP; otherwise the uid of the panel exit node
+    # that carries the special networks as an alternate exit.
+    exit_uid: str = ''
 
 
 class SmartRouteSplitRequest(BaseModel):
@@ -9068,17 +9081,14 @@ def _warp_link_preflight(data, server_id, server, uid, protocol):
     record = (server.get('protocols') or {}).get(protocol) or {}
     if record.get('exit_link'):
         raise SrvWarpError('srv_warp_xor_conflict', 409)
-    if split_instances(data, server_id):
-        raise SrvWarpError('srv_warp_xor_conflict', 409)
     state = warp_state_store.load()
     if warp_link(proto_record(state, uid, protocol)):
         raise SrvWarpError('srv_warp_xor_conflict', 409)
-    digest = (proto_record(state, uid, protocol).get('warp') or {}).get(
-        'conf_hash') or ''
-    if find_active_identity_conflict(state, digest, uid):
-        # The same device cannot serve two live tunnels; the runtime repeats
-        # this atomically, this early answer is for a clear 409 in the UI.
-        raise SrvWarpError('srv_warp_identity_in_use', 409)
+    # A profile already carrying another active WARP tunnel is not rejected
+    # here: the runtime detects the conflict and registers a fresh Cloudflare
+    # account for this instance, so each simultaneous WARP EXIT has its own
+    # identity. The atomic check remains inside the runtime before the link
+    # is written.
 
 
 async def _warp_post(actor, request, server_id, req, kind, runner, *, tos=False,
@@ -9183,14 +9193,15 @@ async def api_srv_warp_install(request: Request, server_id: int, req: SrvWarpReq
                 {'error': 'Cloudflare WARP installation is already running',
                  'code': 'install_in_progress'},
                 status_code=409)
-        asyncio.create_task(_run_warp_install(op['id'], idx, uid, protocol))
+        asyncio.create_task(_run_warp_install(
+            op['id'], idx, uid, protocol, gateway_uid=(req.gateway_uid or '')))
         return {'operation_id': op['id']}
     except SrvWarpError as exc:
         return JSONResponse({'error': exc.code, 'code': exc.code},
                             status_code=exc.http_status)
 
 
-async def _run_warp_install(op_id, server_id, uid, protocol):
+async def _run_warp_install(op_id, server_id, uid, protocol, gateway_uid=''):
     """Background worker: one WARP install with store-style staged lines."""
     op = _INSTALL_OPS.get(op_id)
     if not op:
@@ -9200,7 +9211,8 @@ async def _run_warp_install(op_id, server_id, uid, protocol):
         op_log(op, 'start', 'Cloudflare WARP installation started')
         summary = await warp_runtime.install(
             server_id, uid, protocol=protocol, job_id=job_id,
-            progress=lambda stage, msg: op_log(op, stage, msg))
+            progress=lambda stage, msg: op_log(op, stage, msg),
+            gateway_uid=gateway_uid)
         op_log(op, 'done', 'Cloudflare WARP installed')
         result = {'status': 'success', 'installed': True}
         if isinstance(summary, dict):
@@ -9271,6 +9283,44 @@ async def api_srv_warp_import(request: Request, server_id: int,
                             status_code=exc.http_status)
 
 
+@app.post('/api/servers/{server_id}/warp/gateway/test', tags=["Servers"])
+async def api_srv_warp_gateway_test(request: Request, server_id: int,
+                                    req: SrvWarpRequest):
+    """Register through the chosen gateway and prove the temporary tunnel.
+
+    Runs before the install operation starts so a dead gateway connection is
+    shown in the picker while the operator can still choose another server.
+    """
+    actor = _request_user(request)
+    if not actor or actor.get('role') not in ('admin', 'support'):
+        return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    try:
+        data = load_data()
+        idx = _rkn_server_index(data, server_id, req.server_uid)
+        if idx is None:
+            raise SrvWarpError('srv_warp_identity_mismatch', 409)
+        server = data['servers'][idx]
+        uid = server.get('uid') or ''
+        if not uid:
+            raise SrvWarpError('srv_warp_identity_mismatch', 409)
+        if _warp_job_active(uid):
+            raise SrvWarpError('srv_warp_job_busy', 409)
+        gateway_uid = (req.gateway_uid or '').strip()
+        if not gateway_uid:
+            raise SrvWarpError('srv_warp_source_required', 409)
+        await _warp_require_tos(server, bool(req.accept_tos))
+        job_id = _warp_job_begin(uid, 'gateway')
+        try:
+            return await warp_runtime.verify_gateway(
+                server_id, uid, gateway_uid,
+                protocol=(req.protocol or None))
+        finally:
+            _warp_job_end(uid, job_id)
+    except SrvWarpError as exc:
+        return JSONResponse({'error': exc.code, 'code': exc.code},
+                            status_code=exc.http_status)
+
+
 @app.post('/api/servers/{server_id}/warp/import/sources', tags=["Servers"])
 async def api_srv_warp_import_sources(request: Request, server_id: int,
                                       req: SrvWarpImportSourcesRequest):
@@ -9293,6 +9343,42 @@ async def api_srv_warp_import_sources(request: Request, server_id: int,
         if not uid:
             raise SrvWarpError('srv_warp_identity_mismatch', 409)
         return {'sources': await warp_runtime.probe_sources(idx, uid)}
+    except SrvWarpError as exc:
+        return JSONResponse({'error': exc.code, 'code': exc.code},
+                            status_code=exc.http_status)
+
+
+@app.post('/api/servers/{server_id}/warp/gateway/sources', tags=["Servers"])
+async def api_srv_warp_gateway_sources(request: Request, server_id: int,
+                                       req: SrvWarpImportSourcesRequest):
+    """Servers that can register a new WARP account for this target.
+
+    A gateway only lends its connection to the registration API; the new
+    account is created for the target server. The UI asks before an
+    install/link when the target itself cannot reach Cloudflare.
+    """
+    actor = _request_user(request)
+    if not actor or actor.get('role') not in ('admin', 'support'):
+        return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    try:
+        data = load_data()
+        idx = _rkn_server_index(data, server_id, req.server_uid)
+        if idx is None:
+            raise SrvWarpError('srv_warp_identity_mismatch', 409)
+        server = data['servers'][idx]
+        uid = server.get('uid') or ''
+        if not uid:
+            raise SrvWarpError('srv_warp_identity_mismatch', 409)
+        reachable = await warp_runtime.target_registration_reachable(server)
+        if reachable is True:
+            # The target can register by itself: skip the SSH probe of all
+            # other servers, which used to delay every install by 10+ seconds.
+            return {'target_reachable': True, 'sources': []}
+        rows = await warp_runtime.probe_registration_gateways(idx, uid)
+        sources = [{'uid': row.get('uid'), 'name': row.get('name'),
+                    'protocol': row.get('protocol')}
+                   for row in rows if row.get('status') == 'can_register']
+        return {'target_reachable': reachable, 'sources': sources}
     except SrvWarpError as exc:
         return JSONResponse({'error': exc.code, 'code': exc.code},
                             status_code=exc.http_status)
@@ -9339,7 +9425,8 @@ async def api_srv_warp_repair(request: Request, server_id: int, req: SrvWarpRequ
     return await _warp_post(
         _request_user(request), request, server_id, req, 'repair',
         lambda sid, uid, protocol, job_id: warp_runtime.repair(
-            sid, uid, protocol=protocol, job_id=job_id))
+            sid, uid, protocol=protocol, job_id=job_id,
+            gateway_uid=(req.gateway_uid or '')))
 
 
 @app.post('/api/servers/{server_id}/warp/link', tags=["Servers"])
@@ -9347,7 +9434,8 @@ async def api_srv_warp_link(request: Request, server_id: int, req: SrvWarpReques
     return await _warp_post(
         _request_user(request), request, server_id, req, 'link',
         lambda sid, uid, protocol, job_id: warp_runtime.link(
-            sid, uid, protocol, dns_via_warp=bool(req.dns_on), job_id=job_id),
+            sid, uid, protocol, dns_via_warp=bool(req.dns_on), job_id=job_id,
+            gateway_uid=(req.gateway_uid or '')),
         tos=True, link_preflight=True)
 
 
@@ -10975,11 +11063,10 @@ RKNBLOCK_INSTALL_STAGES = {'start': 1, 'preflight': 2, 'packages': 3,
                            'blocking': 7, 'verify': 8, 'done': 9}
 RKNBLOCK_INSTALL_TOTAL = 9
 
-WARP_INSTALL_STAGES = {'start': 1, 'reuse': 2, 'sibling': 3, 'remote': 4,
-                       'arch': 5, 'download': 6, 'register': 7,
-                       'gateway': 8, 'profile': 9, 'handshake': 10,
-                       'startsh': 11, 'done': 12}
-WARP_INSTALL_TOTAL = 12
+WARP_INSTALL_STAGES = {'start': 1, 'reuse': 2, 'sibling': 3, 'arch': 4,
+                       'download': 5, 'register': 6, 'gateway': 7,
+                       'profile': 8, 'handshake': 9, 'startsh': 10, 'done': 11}
+WARP_INSTALL_TOTAL = 11
 
 # A profile borrowed from another panel server: no download/register (and no
 # arch probe), so it gets its own increasing sequence instead of being wedged
@@ -12932,6 +13019,23 @@ async def api_smartroute_own_subnets(request: Request, server_id: int,
         return JSONResponse({'error': str(e)}, status_code=500)
 
 
+@app.post('/api/servers/{server_id}/smartroute/warp', tags=["Protocols"])
+async def api_smartroute_warp(request: Request, server_id: int,
+                              req: SmartRouteWarpRequest):
+    """Save WARP exceptions. Probe results never change the approved prefix list."""
+    if not _check_admin(request):
+        return JSONResponse({'error': 'Forbidden'}, status_code=403)
+    try:
+        return await smartroute_svc.set_warp_policy(
+            server_id, req.server_uid, req.cidrs, req.domains, req.collect,
+            exit_uid=req.exit_uid)
+    except SmartRouteError as exc:
+        return _smartroute_error(exc)
+    except Exception:
+        logger.exception("Could not save Smart Route WARP policy")
+        return JSONResponse({'error': 'smartroute_warp_save_error'}, status_code=500)
+
+
 @app.post('/api/servers/{server_id}/smartroute/split', tags=["Protocols"])
 async def api_smartroute_split(request: Request, server_id: int,
                                req: SmartRouteSplitRequest):
@@ -13286,6 +13390,7 @@ async def _run_awg_plugin_update(op_id, server_id, component, target, allow_inte
 async def _smartroute_reconcile_after(server_id):
     try:
         await smartroute_svc.reconcile(server_id)
+        await smartroute_svc.reconcile_warp(server_id)
     except Exception as e:
         logger.warning("Smart Route reconcile after plugin update failed: %s", e)
 
@@ -15826,7 +15931,11 @@ async def smartroute_reconcile_pass():
         report = await smartroute_svc.reconcile()
     except Exception as e:
         logger.warning(f"Smart Route reconcile pass failed: {e}")
-        return []
+        report = []
+    try:
+        await smartroute_svc.reconcile_warp()
+    except Exception:
+        logger.exception("Smart Route WARP reconcile pass failed")
     repaired = [r for r in report if r.get('repaired')]
     for item in report:
         if item.get('error'):

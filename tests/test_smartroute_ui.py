@@ -561,7 +561,7 @@ const _ = key => key;
 const escapeHtml = String;
 const formatSmartRouteTime = String;
 const getProtoTitle = String;
-''' + js_function('renderSmartRouteModal') + '''
+''' + js_function('renderSmartRouteWarp') + '\n' + js_function('renderSmartRouteModal') + '''
 const snapshot = () => ({
   disabled: elements.smartRouteDnsViaExit.disabled,
   title: elements.smartRouteDnsViaExit.title,
@@ -599,7 +599,7 @@ const _ = key => key;
 const escapeHtml = String;
 const formatSmartRouteTime = String;
 const getProtoTitle = String;
-''' + js_function('renderSmartRouteModal') + '''
+''' + js_function('renderSmartRouteWarp') + '\n' + js_function('renderSmartRouteModal') + '''
 renderSmartRouteModal({installed: true, host: {
   prefixes_v4: 100, prefixes_v6: 0, merged_v4: 0, asn_prefixes_v4: 12,
   forced_exit_v4: 3, error: 'list broken',

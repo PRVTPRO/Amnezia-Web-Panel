@@ -1,9 +1,9 @@
-"""Каскадное получение WARP-профиля: existing -> sibling -> remote ->
-локальная регистрация -> регистрация через шлюз.
+"""Cascade acquisition of a WARP profile: existing -> sibling -> local
+registration -> registration through a gateway.
 
-Каждый сценарий работает на фейковом SSH и фейковом менеджере: реальные
-Cloudflare, Docker и SSH не вызываются. Проверяется порядок путей, квоты,
-запрет одной identity на двух серверах и транзакционность записи профиля.
+Each scenario runs on a fake SSH and a fake manager: real
+Cloudflare, Docker and SSH are not called. It verifies path order, quotas,
+one-identity-per-link guards and transactional profile writes.
 """
 
 import asyncio
@@ -60,6 +60,15 @@ class World:
         self.proof_failures = {}
         self.proof_calls = {}
         self.session = {}
+        self.temp_files = {}
+        self.profile_seq = 0
+
+    def next_profile(self):
+        """A distinct WARP profile per new registration, like Cloudflare."""
+        self.profile_seq += 1
+        return PROFILE.replace(
+            'PrivateKey = PRIVATE-KEY',
+            'PrivateKey = PRIVATE-KEY-%d' % self.profile_seq)
 
     def add_server(self, uid, protocols, name=None):
         self.data['servers'].append({
@@ -97,6 +106,26 @@ class FakeSSH:
         key = (self.uid, proto)
         if 'command -v wgcf' in command:
             return '/usr/local/bin/wgcf\n', '', 0
+        if 'mktemp -d /tmp/warp-gateway.' in command:
+            return '/tmp/warp-gateway.test\n', '', 0
+        if 'warp-gateway' in command and 'wgcf register' in command:
+            if self.world.api.get(self.uid, True) is False:
+                return '', 'TLS handshake timeout', 1
+            if key in self.world.register_fail:
+                return '', 'unexpected wgcf failure', 1
+            self.world.temp_files[(self.uid, 'account.toml')] = ACCOUNT
+            self.world.registers.append(key)
+            return '', '', 0
+        if 'warp-gateway' in command and 'wgcf generate' in command:
+            if not self.world.temp_files.get((self.uid, 'account.toml')):
+                return '', 'no account', 1
+            self.world.temp_files[(self.uid, 'warp0.conf')] = self.world.next_profile()
+            return '', '', 0
+        if 'warp-gateway' in command and 'rm -rf' in command:
+            for temp_key in [k for k in self.world.temp_files
+                             if k[0] == self.uid]:
+                self.world.temp_files.pop(temp_key, None)
+            return '', '', 0
         if 'uname -m' in command:
             return 'x86_64\n', '', 0
         if 'curl -fsSL' in command:
@@ -133,13 +162,19 @@ class FakeSSH:
         if 'wgcf generate' in command:
             if not self.world.files.get((self.uid, proto, 'account.toml')):
                 return '', 'no account', 1
-            self.world.files[(self.uid, proto, 'warp0.conf')] = PROFILE
+            self.world.files[(self.uid, proto, 'warp0.conf')] = self.world.next_profile()
             return '', '', 0
         if 'cat ' in command and 'account.toml' in command:
-            text = self.world.files.get((self.uid, proto, 'account.toml'), '')
+            if 'warp-gateway' in command:
+                text = self.world.temp_files.get((self.uid, 'account.toml'), '')
+            else:
+                text = self.world.files.get((self.uid, proto, 'account.toml'), '')
             return text, '', 0 if text else 1
         if 'cat ' in command and 'warp0.conf' in command:
-            text = self.world.files.get((self.uid, proto, 'warp0.conf'), '')
+            if 'warp-gateway' in command:
+                text = self.world.temp_files.get((self.uid, 'warp0.conf'), '')
+            else:
+                text = self.world.files.get((self.uid, proto, 'warp0.conf'), '')
             return text, '', 0 if text else 1
         if 'cat ' in command and 'client_id' in command:
             text = self.world.files.get((self.uid, proto, 'client_id'), '')
@@ -333,16 +368,18 @@ class CascadeTests(unittest.TestCase):
         self.install('awg3')
         self.assertEqual(len(self.world.registers), 1)
 
-    # -- remote ----------------------------------------------------------------
-    def test_remote_inactive_profile_is_copied(self):
+    # -- a stored profile on another server is never borrowed ------------------
+    def test_a_stored_remote_profile_is_never_copied(self):
         self.world.add_server('srv-a', ['awg3'])
         self.world.add_server('srv-b', ['awg3'])
         self.world.put_identity('srv-b', 'awg3')
         self.install('awg3')
-        self.assertEqual(self.world.registers, [])
+        # The target registers its own account instead of taking the other
+        # server's ready profile.
+        self.assertEqual(self.world.registers, [('srv-a', 'awg3')])
         origin = self.record()['warp']['profile_origin']
-        self.assertEqual(origin['kind'], 'remote')
-        self.assertEqual(origin['source_uid'], 'srv-b')
+        self.assertEqual(origin['kind'], 'local')
+        self.assertTrue(self.record()['warp']['registered'])
 
     def test_an_active_remote_source_is_skipped(self):
         self.world.add_server('srv-a', ['awg3'])
@@ -371,18 +408,18 @@ class CascadeTests(unittest.TestCase):
         self.install('awg3')
         self.assertEqual(len(self.world.registers), 1)
 
-    def test_a_remote_profile_with_a_failed_proof_rolls_the_target_back(self):
+    def test_a_failed_local_proof_does_not_borrow_a_remote_profile(self):
         self.world.add_server('srv-a', ['awg3'])
         self.world.add_server('srv-b', ['awg3'])
         self.world.put_identity('srv-b', 'awg3')
         self.world.proof_failures[('srv-a', 'awg3')] = 1
-        self.install('awg3')
-        # The remote copy failed its proof, the target then registered itself
-        # and the second proof succeeded: exactly one account, on the target.
+        with self.assertRaises(ws.SrvWarpError) as ctx:
+            self.install('awg3')
+        # The freshly registered account is kept for a retry on the target;
+        # the other server's stored profile is not borrowed as a fallback.
+        self.assertEqual(ctx.exception.code, 'srv_warp_handshake_failed')
         self.assertEqual(self.world.registers, [('srv-a', 'awg3')])
-        self.assertTrue(self.record()['warp']['registered'])
-        self.assertEqual(self.record()['warp']['profile_origin']['kind'],
-                         'local')
+        self.assertFalse(self.record()['warp']['registered'])
 
     # -- local and gateway -----------------------------------------------------
     def test_local_registration_charges_the_target(self):
@@ -393,15 +430,16 @@ class CascadeTests(unittest.TestCase):
         self.assertEqual(registers[0]['source'], 'install')
         self.assertEqual(registers[0]['status'], 'registered')
 
-    def test_a_quota_exhausted_target_still_copies_a_remote_profile(self):
+    def test_a_seeded_target_registers_itself_without_borrowing(self):
         self.world.add_server('srv-a', ['awg3'])
         self.world.add_server('srv-b', ['awg3'])
         self.world.put_identity('srv-b', 'awg3')
         self.seed_quota('srv-a')
         self.install('awg3')
-        self.assertEqual(self.world.registers, [])
+        self.assertEqual(self.world.registers, [('srv-a', 'awg3')])
+        self.assertTrue(self.record()['warp']['registered'])
         self.assertEqual(self.record()['warp']['profile_origin']['kind'],
-                         'remote')
+                         'local')
 
     def test_a_blocked_target_registers_through_a_gateway(self):
         self.world.add_server('srv-a', ['awg3'])
@@ -417,16 +455,56 @@ class CascadeTests(unittest.TestCase):
         self.assertEqual(registers[0]['target_uid'], 'srv-a')
         self.assertEqual(self.registrations('srv-a'), [])
 
-    def test_a_gateway_with_an_exhausted_quota_is_skipped(self):
+    def test_a_gateway_with_seeded_registrations_is_used_first(self):
         self.world.add_server('srv-a', ['awg3'])
         self.world.add_server('srv-b', ['awg3'])
         self.world.add_server('srv-c', ['awg3'])
         self.world.api['srv-a'] = False
         self.seed_quota('srv-b')
         self.install('awg3')
-        self.assertEqual(self.world.registers, [('srv-c', 'awg3')])
+        self.assertEqual(self.world.registers, [('srv-b', 'awg3')])
 
-    def test_all_registration_paths_exhausted_by_quota(self):
+    def test_a_chosen_gateway_is_used_for_a_new_registration(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.add_server('srv-c', ['awg3'])
+        self.world.api['srv-a'] = False
+        run_coro(self.runtime.install(0, 'srv-a', protocol='awg3', job_id='job',
+                                      gateway_uid='srv-c'))
+        self.assertEqual(self.world.registers, [('srv-c', 'awg3')])
+        origin = self.record('awg3', 'srv-a')['warp']['profile_origin']
+        self.assertEqual(origin['kind'], 'gateway')
+        self.assertEqual(origin['source_uid'], 'srv-c')
+
+    def test_a_chosen_gateway_that_cannot_register_fails_clearly(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.api['srv-a'] = False
+        self.world.api['srv-b'] = False
+        with self.assertRaises(ws.SrvWarpError) as ctx:
+            run_coro(self.runtime.install(0, 'srv-a', protocol='awg3',
+                                          job_id='job', gateway_uid='srv-b'))
+        self.assertEqual(ctx.exception.code, 'srv_warp_gateway_unavailable')
+        self.assertEqual(self.world.registers, [])
+
+    def test_gateway_registration_uses_temp_dir_and_keeps_donor_identity(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        donor_account = "private_key = 'DONOR-SECRET'\ndevice_id = 'donor'\n"
+        self.world.put_identity('srv-b', 'awg3', account=donor_account)
+        self.world.api['srv-a'] = False
+        run_coro(self.runtime.install(0, 'srv-a', protocol='awg3',
+                                      job_id='job', gateway_uid='srv-b'))
+        self.assertEqual(self.world.registers, [('srv-b', 'awg3')])
+        origin = self.record('awg3', 'srv-a')['warp']['profile_origin']
+        self.assertEqual(origin['kind'], 'gateway')
+        # The donor instance identity is untouched and the temp files are gone.
+        self.assertEqual(self.world.files[('srv-b', 'awg3', 'account.toml')],
+                         donor_account)
+        self.assertEqual(self.world.temp_files, {})
+        self.assertTrue(self.record('awg3', 'srv-a')['warp']['registered'])
+
+    def test_seeded_registrations_do_not_block_local_registration(self):
         self.world.add_server('srv-a', ['awg3'])
         self.world.add_server('srv-b', ['awg3'])
 
@@ -438,9 +516,50 @@ class CascadeTests(unittest.TestCase):
                      'protocol': 'awg3', 'attempt_id': 'q-%s-%d' % (uid, index)}
                     for index in range(3)]
         self.store.mutate(seed)
+        self.install('awg3')
+        self.assertEqual(self.world.registers, [('srv-a', 'awg3')])
+        self.assertTrue(self.record()['warp']['registered'])
+
+    def test_verify_gateway_registers_and_proves_temporary_tunnel_on_target(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.api['srv-a'] = False
+        result = run_coro(self.runtime.verify_gateway(
+            0, 'srv-a', 'srv-b', protocol='awg3'))
+        self.assertEqual(result['status'], 'success')
+        self.assertEqual(result['protocol'], 'awg3')
+        self.assertEqual(result['gateway_uid'], 'srv-b')
+        self.assertEqual(self.world.registers, [('srv-b', 'awg3')])
+        record = self.record('awg3', 'srv-a')
+        self.assertTrue(record['warp']['registered'])
+        self.assertEqual(record['warp']['profile_origin']['kind'], 'gateway')
+        # The following install reuses the proved profile: no second account.
+        self.install('awg3')
+        self.assertEqual(self.world.registers, [('srv-b', 'awg3')])
+        self.assertTrue(self.record('awg3', 'srv-a')['warp']['registered'])
+
+    def test_verify_gateway_reports_connection_error_when_gateway_is_blocked(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.api['srv-a'] = False
+        self.world.api['srv-b'] = False
         with self.assertRaises(ws.SrvWarpError) as ctx:
-            self.install('awg3')
-        self.assertEqual(ctx.exception.code, 'srv_warp_quota_exhausted')
+            run_coro(self.runtime.verify_gateway(
+                0, 'srv-a', 'srv-b', protocol='awg3'))
+        self.assertEqual(ctx.exception.code, 'srv_warp_gateway_connect_failed')
+        self.assertEqual(self.world.registers, [])
+        self.assertFalse(self.record('awg3', 'srv-a')['warp']['registered'])
+
+    def test_verify_gateway_reports_connection_error_when_proof_fails(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.api['srv-a'] = False
+        self.world.proof_failures[('srv-a', 'awg3')] = 2
+        with self.assertRaises(ws.SrvWarpError) as ctx:
+            run_coro(self.runtime.verify_gateway(
+                0, 'srv-a', 'srv-b', protocol='awg3'))
+        self.assertEqual(ctx.exception.code, 'srv_warp_gateway_connect_failed')
+        self.assertFalse(self.record('awg3', 'srv-a')['warp']['registered'])
 
     def test_a_created_account_without_a_handshake_stops_the_cascade(self):
         self.world.add_server('srv-a', ['awg3'])
@@ -502,22 +621,90 @@ class CascadeTests(unittest.TestCase):
         with self.assertRaises(ws.WarpIdentityInUse):
             self.store.mutate(activate)
 
-    def test_two_instances_of_one_server_may_share_the_identity(self):
+    def test_two_instances_of_one_server_cannot_share_one_active_identity(self):
         self.world.add_server('srv-a', ['awg3', 'awg2'])
         self.world.put_identity('srv-a', 'awg3')
-        self.install('awg3')
 
-        def link(state):
+        def first(state):
+            record = ws.proto_record(state, 'srv-a', 'awg3')
+            record['warp']['conf_hash'] = SANITIZED_HASH
+            record['warp_link'] = {'active': True}
+        self.store.mutate(first)
+        self.assertIsNotNone(ws.find_active_identity_conflict(
+            self.load(), SANITIZED_HASH, 'srv-a', 'awg2'))
+
+        def second(state):
+            record = ws.proto_record(state, 'srv-a', 'awg2')
+            record['warp']['conf_hash'] = SANITIZED_HASH
+            record['warp_link'] = {'active': True}
+        with self.assertRaises(ws.WarpIdentityInUse):
+            self.store.mutate(second)
+        self.assertIsNone(ws.warp_link(self.record('awg2', 'srv-a')))
+
+    def test_second_warp_exit_on_one_server_registers_its_own_account(self):
+        self.world.add_server('srv-a', ['awg3', 'awg2'])
+        self.world.put_identity('srv-a', 'awg3')
+        self.world.put_identity('srv-a', 'awg2')
+
+        def seed(state):
             for proto in ('awg3', 'awg2'):
                 record = ws.proto_record(state, 'srv-a', proto)
-                record['warp']['conf_hash'] = PROFILE_HASH
-                record['warp_link'] = {'active': True}
-        self.store.mutate(link)
-        self.assertTrue(all(ws.warp_link(ws.proto_record(
-            self.load(), 'srv-a', proto)) for proto in ('awg3', 'awg2')))
+                record['warp']['registered'] = True
+                record['warp']['conf_hash'] = SANITIZED_HASH
+            ws.proto_record(state, 'srv-a', 'awg3')['warp_link'] = {'active': True}
+        self.store.mutate(seed)
+
+        async def up(self, manager, protocol, attempts=5, delay=2.0):
+            return {'up': True, 'facts': {}, 'detail': ''}
+
+        with mock.patch.object(type(self.runtime), '_wait_warp_dataplane', up):
+            run_coro(self.runtime.link(0, 'srv-a', 'awg2', job_id='job'))
+
+        self.assertEqual(self.world.registers, [('srv-a', 'awg2')])
+        first = self.record('awg3', 'srv-a')
+        second = self.record('awg2', 'srv-a')
+        self.assertIsNotNone(ws.warp_link(first))
+        self.assertIsNotNone(ws.warp_link(second))
+        self.assertNotEqual(first['warp']['conf_hash'],
+                            second['warp']['conf_hash'])
+        self.assertEqual(second['warp']['profile_origin']['kind'], 'local')
+        self.assertEqual(self.world.files[('srv-a', 'awg3', 'warp0.conf')],
+                         PROFILE)
+
+    def test_second_warp_exit_registers_through_a_gateway_when_local_is_blocked(self):
+        self.world.add_server('srv-a', ['awg3', 'awg2'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.put_identity('srv-a', 'awg3')
+        self.world.put_identity('srv-a', 'awg2')
+        self.world.api['srv-a'] = False
+
+        def seed(state):
+            for proto in ('awg3', 'awg2'):
+                record = ws.proto_record(state, 'srv-a', proto)
+                record['warp']['registered'] = True
+                record['warp']['conf_hash'] = SANITIZED_HASH
+            ws.proto_record(state, 'srv-a', 'awg3')['warp_link'] = {'active': True}
+        self.store.mutate(seed)
+
+        async def up(self, manager, protocol, attempts=5, delay=2.0):
+            return {'up': True, 'facts': {}, 'detail': ''}
+
+        with mock.patch.object(type(self.runtime), '_wait_warp_dataplane', up):
+            run_coro(self.runtime.link(0, 'srv-a', 'awg2', job_id='job'))
+
+        self.assertEqual(self.world.registers, [('srv-b', 'awg3')])
+        first = self.record('awg3', 'srv-a')
+        second = self.record('awg2', 'srv-a')
+        self.assertIsNotNone(ws.warp_link(first))
+        self.assertIsNotNone(ws.warp_link(second))
+        self.assertNotEqual(first['warp']['conf_hash'],
+                            second['warp']['conf_hash'])
+        self.assertEqual(second['warp']['profile_origin']['kind'], 'gateway')
+        self.assertEqual(second['warp']['profile_origin']['source_uid'],
+                         'srv-b')
 
     # -- quota reservation -----------------------------------------------------
-    def test_a_pending_reservation_counts_against_the_limit(self):
+    def test_pending_reservations_do_not_exhaust_the_quota(self):
         self.world.add_server('srv-a', ['awg3'])
         now = ws.now_ts()
 
@@ -529,7 +716,7 @@ class CascadeTests(unittest.TestCase):
                  'attempt_id': 'x%d' % index}
                 for index in range(3)]
         self.store.mutate(seed)
-        self.assertTrue(ws.quota_exhausted(
+        self.assertFalse(ws.quota_exhausted(
             ws.merged_registers(self.world.data['servers'][0],
                                 self.load(), 'srv-a')))
 
@@ -581,12 +768,41 @@ class CascadeTests(unittest.TestCase):
         rows = run_coro(self.runtime.probe_sources(0, 'srv-a'))
         self.assertEqual(rows[0]['status'], 'in_use')
 
-    def test_probe_marks_an_exhausted_gateway(self):
+    def test_probe_ignores_seeded_registrations_for_a_gateway(self):
         self.world.add_server('srv-a', ['awg3'])
         self.world.add_server('srv-b', ['awg3'])
         self.seed_quota('srv-b')
         rows = run_coro(self.runtime.probe_sources(0, 'srv-a'))
-        self.assertEqual(rows[0]['status'], 'quota_exhausted')
+        self.assertEqual(rows[0]['status'], 'can_register')
+
+    def test_gateway_probe_finds_empty_instance_beside_an_active_warp(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3', 'awg2'])
+        self.world.put_identity('srv-b', 'awg3')
+
+        def link(state):
+            ws.proto_record(state, 'srv-b', 'awg3')['warp_link'] = {'active': True}
+        self.store.mutate(link)
+        rows = run_coro(self.runtime.probe_registration_gateways(0, 'srv-a'))
+        self.assertEqual(rows[0]['status'], 'can_register')
+        self.assertEqual(rows[0]['protocol'], 'awg2')
+
+    def test_gateway_probe_offers_a_server_despite_its_stored_profile(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.put_identity('srv-b', 'awg3')
+        rows = run_coro(self.runtime.probe_registration_gateways(0, 'srv-a'))
+        # The donor's own profile does not disqualify it: registration for
+        # the target happens in a temporary directory, not in that instance.
+        self.assertEqual(rows[0]['status'], 'can_register')
+        self.assertEqual(rows[0]['protocol'], 'awg3')
+
+    def test_gateway_probe_marks_blocked_empty_instance(self):
+        self.world.add_server('srv-a', ['awg3'])
+        self.world.add_server('srv-b', ['awg3'])
+        self.world.api['srv-b'] = False
+        rows = run_coro(self.runtime.probe_registration_gateways(0, 'srv-a'))
+        self.assertEqual(rows[0]['status'], 'blocked')
 
     def test_an_unreadable_donor_state_is_not_treated_as_inactive(self):
         self.world.add_server('srv-a', ['awg3'])
@@ -690,20 +906,17 @@ class CascadeTests(unittest.TestCase):
         self.assertEqual(self.record('awg3')['warp']['conf_hash'],
                          SANITIZED_HASH)
 
-    def test_local_quota_with_a_non_quota_gateway_reason_is_not_a_quota_code(self):
+    def test_seeded_quota_does_not_force_the_gateway_path(self):
         self.world.add_server('srv-a', ['awg3'])
         self.world.add_server('srv-b', ['awg3'])
         self.seed_quota('srv-a')
-
-        async def gateway(row, uid, protocol, report):
-            return {'bundle': None, 'error': None, 'reason': 'not_running',
-                    'created': 'no'}
-        self.runtime._register_on_gateway = gateway
-        with self.assertRaises(ws.SrvWarpError) as ctx:
-            self.install('awg3')
-        # Only the local path is closed by the limit; the gateway closed for
-        # another reason, so the generic cascade code is the honest answer.
-        self.assertEqual(ctx.exception.code, 'srv_warp_cascade_exhausted')
+        self.install('awg3')
+        # Seeded registration history is audit data only now: the local
+        # registration proceeds and spends exactly one new registration.
+        self.assertEqual(self.world.registers, [('srv-a', 'awg3')])
+        self.assertTrue(self.record()['warp']['registered'])
+        self.assertEqual(self.record()['warp']['profile_origin']['kind'],
+                         'local')
 
     def test_probe_budget_reaches_every_ssh_call(self):
         self.world.add_server('srv-a', ['awg3'])
@@ -789,7 +1002,7 @@ class CascadeTests(unittest.TestCase):
         self.assertEqual(rows[0]['status'], 'in_use')
         self.assertEqual(rows[0]['reason'], 'in_use')
 
-    def test_a_registered_gateway_is_skipped_and_its_state_stays_intact(self):
+    def test_a_registered_gateway_lends_only_its_connection(self):
         self.world.add_server('srv-a', ['awg3'])
         self.world.add_server('srv-b', ['awg3'])
         self.world.add_server('srv-c', ['awg3'])
@@ -801,13 +1014,15 @@ class CascadeTests(unittest.TestCase):
             record['warp']['conf_hash'] = 'old-hash'
         self.store.mutate(seed)
         self.install('awg3')
-        self.assertEqual(self.world.registers, [('srv-c', 'awg3')])
+        # Registration happens in a temp directory on srv-b for the target;
+        # srv-b's own registered identity record is left intact.
+        self.assertEqual(self.world.registers, [('srv-b', 'awg3')])
         untouched = self.record('awg3', 'srv-b')
         self.assertTrue(untouched['warp']['registered'])
         self.assertEqual(untouched['warp']['conf_hash'], 'old-hash')
         self.assertIsNone(ws.warp_link(untouched))
 
-    def test_a_gateway_with_an_orphan_account_only_is_not_a_candidate(self):
+    def test_a_gateway_with_an_orphan_account_registers_in_temp_dir(self):
         self.world.add_server('srv-a', ['awg3'])
         self.world.add_server('srv-b', ['awg3'])
         self.world.add_server('srv-c', ['awg3'])
@@ -817,7 +1032,7 @@ class CascadeTests(unittest.TestCase):
         self.assertEqual(rows[0]['status'], 'in_use')
         self.assertEqual(rows[0]['reason'], 'not_empty')
         self.install('awg3')
-        self.assertEqual(self.world.registers, [('srv-c', 'awg3')])
+        self.assertEqual(self.world.registers, [('srv-b', 'awg3')])
         self.assertEqual(self.world.files[('srv-b', 'awg3', 'account.toml')],
                          ACCOUNT)
 
@@ -959,7 +1174,7 @@ class CascadeTests(unittest.TestCase):
                          sorted(steps.values()))
         self.assertEqual(len(steps), len(set(steps.values())))
         self.assertEqual(panel.WARP_INSTALL_TOTAL, max(steps.values()))
-        for stage in ('reuse', 'sibling', 'remote', 'gateway', 'handshake'):
+        for stage in ('reuse', 'sibling', 'gateway', 'handshake'):
             self.assertIn(stage, steps)
         self.assertEqual(panel.WARP_IMPORT_STAGES,
                          {'start': 1, 'source': 2, 'profile': 3,

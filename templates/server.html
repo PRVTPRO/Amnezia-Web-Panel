@@ -337,6 +337,34 @@
     .awg-progress-fill { height: 100%; width: 0; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--success)); transition: width .5s ease; position: relative; overflow: hidden; }
     .awg-progress-fill::after { content: ''; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .35), transparent); transform: translateX(-100%); animation: awgProgressShimmer 1.6s infinite; }
     @keyframes awgProgressShimmer { 0% { transform: translateX(-100%); } 100% { transform: translateX(100%); } }
+    /* WARP reachability probe: a visible animated two-colour ring while the
+       panel asks the target and candidate gateway servers over SSH. */
+    .warp-gateway-spinner {
+        display: inline-block;
+        /* vertical-align:middle puts the ring centre on the baseline plus
+           half the font's x-height — the visual middle of the lowercase
+           text — in any font, instead of a pixel offset tuned to one. */
+        vertical-align: middle;
+        margin-right: 12px;
+        width: 24px;
+        height: 24px;
+        box-sizing: border-box;
+        border-radius: 50%;
+        background: conic-gradient(from 0deg, var(--accent), var(--success), var(--accent));
+        -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));
+        mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 3px));
+        animation: warpGatewaySpin .55s linear infinite;
+    }
+    @keyframes warpGatewaySpin { to { transform: rotate(360deg); } }
+    /* The WARP ToS prompt is opened from the gateway picker; keep it above. */
+    #warpTosModal { z-index: 1100; }
+    @media (prefers-reduced-motion: reduce) {
+        /* style.css clamps every animation with `* { animation-duration:
+           0.01ms !important; animation-iteration-count: 1 !important; }`.
+           A loading ring is progress feedback, not decoration: keep it
+           spinning like .spinner/.spinner-inline, only a little calmer. */
+        .warp-gateway-spinner { animation: warpGatewaySpin .9s linear infinite !important; }
+    }
     @media (prefers-reduced-motion: reduce) {
         .awg-progress-fill { transition: none; }
         .awg-progress-fill::after { animation: none; }
@@ -3095,6 +3123,32 @@
         </div>
     </div>
 
+    <!-- ===== WARP registration gateway modal ===== -->
+    <div class="modal-backdrop" id="warpGatewayModal">
+        <div class="modal">
+            <div class="modal-header">
+                <h2 class="modal-title" id="warpGatewayTitle">Cloudflare WARP</h2>
+                <button class="modal-close" onclick="warpGatewayCancel()">×</button>
+            </div>
+            <div id="warp-gateway-checking" role="status" aria-live="polite" style="padding:8px 0;">
+                <span class="warp-gateway-spinner" aria-hidden="true"></span>
+                <span id="warpGatewayCheckingText">{{ _('srv_warp_gateway_checking') }}</span>
+            </div>
+            <div id="warp-gateway-picker" style="display:none;">
+                <div class="form-hint" style="white-space:pre-line;">{{ _('srv_warp_gateway_hint') }}</div>
+                <div id="warp-gateway-error" class="form-hint is-error" role="alert"
+                     style="display:none; color:var(--danger); margin-top:8px;"></div>
+                <select class="form-input" id="warp-gateway-select" style="width:100%; margin-top:10px;"></select>
+                <div class="modal-footer">
+                    <button class="btn btn-secondary" onclick="warpGatewayCancel()">{{ _('cancel') }}</button>
+                    <button class="btn btn-primary" onclick="warpGatewayConfirm()">
+                        {{ _('srv_warp_gateway_confirm') }}
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- ===== WARP profile import modal ===== -->
     <div class="modal-backdrop" id="warpImportModal">
         <div class="modal">
@@ -4405,10 +4459,10 @@
 
 
 <div class="modal-backdrop" id="smartRouteModal">
-    <div class="modal" style="max-width:560px;">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="smartRouteTitle" style="max-width:560px;">
         <div class="modal-header">
-            <h2 class="modal-title">{{ _('smartroute_title') }}</h2>
-            <button class="modal-close" onclick="closeModal('smartRouteModal')">×</button>
+            <h2 class="modal-title" id="smartRouteTitle">{{ _('smartroute_title') }}</h2>
+            <button class="modal-close" type="button" aria-label="{{ _('close') }}" onclick="closeModal('smartRouteModal')">×</button>
         </div>
         <div class="form-hint" style="margin-bottom:var(--space-md);">{{ _('smartroute_desc') }}</div>
         <div id="smartRouteState" style="margin-bottom:var(--space-md);"></div>
@@ -4432,6 +4486,37 @@
                       placeholder="1.1.1.1/32"></textarea>
             <div class="form-hint">{{ _('smartroute_exit_subnets_hint') }}</div>
         </div>
+        <section class="form-group hidden" id="smartRouteWarpGroup" aria-labelledby="smartRouteWarpTitle">
+            <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:flex-start;">
+                <div style="flex:2 1 260px; min-width:0;">
+                    <label class="form-label" id="smartRouteWarpTitle" for="smartRouteWarpCidrs">{{ _('smartroute_warp_cidrs') }}</label>
+                    <textarea class="form-input" id="smartRouteWarpCidrs" rows="3"
+                              aria-describedby="smartRouteWarpHint"></textarea>
+                </div>
+                <div style="flex:1 1 210px; min-width:0;">
+                    <label class="form-label" for="smartRouteWarpExit">{{ _('smartroute_warp_exit') }}</label>
+                    <select class="form-input" id="smartRouteWarpExit"
+                            aria-describedby="smartRouteWarpExitHint"></select>
+                </div>
+            </div>
+            <div class="form-hint" id="smartRouteWarpHint">{{ _('smartroute_warp_cidrs_hint') }}</div>
+            <div class="form-hint" id="smartRouteWarpExitHint">{{ _('smartroute_warp_exit_hint') }}</div>
+            <div class="form-hint" id="smartRouteWarpStatus" role="status"></div>
+            <div class="form-group">
+                <label for="smartRouteWarpCollect">
+                    <input type="checkbox" id="smartRouteWarpCollect"> {{ _('smartroute_warp_collect') }}
+                </label>
+                <label class="form-label" for="smartRouteWarpDomains">{{ _('smartroute_warp_domains') }}</label>
+                <textarea class="form-input" id="smartRouteWarpDomains" rows="2"
+                          aria-describedby="smartRouteWarpDomainsHint"></textarea>
+                <div class="form-hint" id="smartRouteWarpDomainsHint">{{ _('smartroute_warp_domains_hint') }}</div>
+            </div>
+            <div class="form-label">{{ _('smartroute_warp_candidates') }}</div>
+            <div class="form-hint" id="smartRouteWarpEmpty">{{ _('smartroute_warp_no_candidates') }}</div>
+            <ul id="smartRouteWarpCandidates"></ul>
+            <button class="btn btn-secondary btn-sm" type="button" id="smartRouteWarpSave"
+                    onclick="saveSmartRouteWarp()">{{ _('save') }}</button>
+        </section>
         <div class="form-group hidden" id="smartRouteDnsGroup">
             <label class="form-label" style="display:flex; align-items:center; gap:var(--space-sm);">
                 <input type="checkbox" id="smartRouteDnsViaExit" onchange="saveSmartRouteDns(this.checked)"> {{ _('smartroute_dns_via_exit') }}
@@ -9101,7 +9186,7 @@
     let currentExitLinkState = null;
     const EXIT_LINK_ERROR_KEYS = ['exit_no_handshake', 'exit_mtu_too_big', 'exit_self', 'exit_legacy_obfuscation',
         'exit_not_found', 'exit_apply_failed', 'exit_in_use', 'exit_egress_failed', 'exit_dns_needs_dns',
-        'not_linked', 'failover_no_backups', 'exit_link_ipv6'];
+        'not_linked', 'failover_no_backups', 'exit_link_ipv6', 'smartroute_warp_cleanup_failed'];
     let currentExitFailoverBackups = [];
     let currentExitNodes = [];
 
@@ -9569,6 +9654,7 @@
         if (code === 'route_conflict' || code === 'invalid_cidr') {
             return (err.payload && err.payload.message) || err.message;
         }
+        if (typeof code === 'string' && code.startsWith('smartroute_warp_')) return _(code);
         if (code === 'list_not_ready') return _('smartroute_list_not_ready');
         if (code === 'dns_via_exit_conflicts_split') return _('smartroute_dns_conflict');
         return SMARTR_ERROR_KEYS.includes(code) ? _(code) : err.message;
@@ -9829,6 +9915,7 @@
         document.getElementById('smartRouteDnsServersGroup').classList.toggle('hidden', !installed);
         document.getElementById('smartRouteSplitsGroup').classList.toggle('hidden', !installed);
         document.getElementById('smartRouteLists').classList.toggle('hidden', !installed);
+        renderSmartRouteWarp(installed ? status.warp : null);
         if (!installed) {
             state.innerHTML = `<span class="badge badge-warn"><span class="badge-dot"></span> ${_('not_installed')}</span>`;
             return;
@@ -9885,6 +9972,7 @@
         closeModal('marketplaceModal');
         const state = document.getElementById('smartRouteState');
         state.innerHTML = `<div class="form-hint">${_('loading')}</div>`;
+        renderSmartRouteWarp(null);
         openModal('smartRouteModal');
         try {
             renderSmartRouteModal(await loadSmartRouteStatus());
@@ -9968,6 +10056,103 @@
             showToast(_('error') + ': ' + smartrouteErrorText(err), 'error');
         } finally {
             btn.disabled = false;
+        }
+    }
+
+    function renderSmartRouteWarp(warp) {
+        const group = document.getElementById('smartRouteWarpGroup');
+        group.classList.toggle('hidden', !warp?.available);
+        if (!warp?.available) return;
+
+        const cidrs = document.getElementById('smartRouteWarpCidrs');
+        cidrs.value = (warp.cidrs || []).join('\n');
+        const exitSelect = document.getElementById('smartRouteWarpExit');
+        if (exitSelect) {
+            exitSelect.replaceChildren();
+            const automatic = document.createElement('option');
+            automatic.value = '';
+            automatic.textContent = warp.warp_available
+                ? _('smartroute_warp_default_warp')
+                : _('smartroute_warp_choose_exit');
+            exitSelect.append(automatic);
+            for (const node of (warp.exit_nodes || [])) {
+                if (!node || !node.uid) continue;
+                const option = document.createElement('option');
+                option.value = node.uid;
+                let suffix = '';
+                if (node.protocol_version === '3.1') suffix = ' (AWG 3.1)';
+                else if (node.obfuscation) suffix = ' (AWG 2.0)';
+                else suffix = ' (WireGuard)';
+                option.textContent = `${node.name || node.host || node.uid}${suffix}`;
+                exitSelect.append(option);
+            }
+            const wanted = warp.exit_uid || '';
+            exitSelect.value = Array.from(exitSelect.options)
+                .some(option => option.value === wanted) ? wanted : '';
+        }
+        document.getElementById('smartRouteWarpDomains').value = (warp.domains || []).join('\n');
+        document.getElementById('smartRouteWarpCollect').checked = !!warp.collect;
+        const instances = Object.values(warp.instances || {});
+        const active = instances.filter(instance => instance.active?.length).length;
+        const status = document.getElementById('smartRouteWarpStatus');
+        status.textContent = '';
+        if (instances.some(instance => instance.cleanup_failed)) {
+            status.textContent = _('smartroute_warp_cleanup_failed');
+        } else if (active) {
+            status.textContent = _('smartroute_warp_active').replace('{n}', String(active));
+        } else if (cidrs.value || (warp.collect && !instances.some(instance => instance.healthy))) {
+            status.textContent = _('smartroute_warp_pending');
+        }
+
+        const list = document.getElementById('smartRouteWarpCandidates');
+        list.replaceChildren();
+        for (const candidate of warp.candidates || []) {
+            const row = document.createElement('li');
+            const description = document.createElement('span');
+            const examples = Object.entries(candidate.sites || {})
+                .map(([site, address]) => `${site} (${address})`).join(', ');
+            description.textContent = `${candidate.cidr} — ${examples} · ${formatSmartRouteTime(candidate.last_seen)}`;
+            const add = document.createElement('button');
+            add.type = 'button';
+            add.className = 'btn btn-secondary btn-sm';
+            add.textContent = _('smartroute_warp_add');
+            add.addEventListener('click', () => {
+                const entries = cidrs.value.split(/\s+/).filter(Boolean);
+                if (!entries.includes(candidate.cidr)) entries.push(candidate.cidr);
+                cidrs.value = entries.join('\n');
+                cidrs.focus();
+            });
+            row.append(description, ' ', add);
+            list.append(row);
+        }
+        document.getElementById('smartRouteWarpEmpty').classList.toggle('hidden', list.childElementCount > 0);
+    }
+
+    async function saveSmartRouteWarp() {
+        const button = document.getElementById('smartRouteWarpSave');
+        button.disabled = true;
+        const entries = id => document.getElementById(id).value.trim().split(/\s+/).filter(Boolean);
+        try {
+            const exitSelect = document.getElementById('smartRouteWarpExit');
+            const result = await apiCall(`/api/servers/${SERVER_ID}/smartroute/warp`, 'POST', {
+                server_uid: document.body.dataset.serverUid,
+                cidrs: entries('smartRouteWarpCidrs'),
+                domains: entries('smartRouteWarpDomains'),
+                collect: document.getElementById('smartRouteWarpCollect').checked,
+                exit_uid: exitSelect ? (exitSelect.value || '') : '',
+            });
+            if (smartRouteStatus) smartRouteStatus.warp = result.warp;
+            renderSmartRouteWarp(result.warp);
+            const instances = Object.values((result.warp && result.warp.instances) || {});
+            if (instances.some(instance => instance && instance.cleanup_failed)) {
+                showToast(_('smartroute_warp_cleanup_failed'), 'error');
+            } else {
+                showToast(_('smartroute_warp_saved'), 'success');
+            }
+        } catch (err) {
+            showToast(_('error') + ': ' + smartrouteErrorText(err), 'error');
+        } finally {
+            button.disabled = false;
         }
     }
 
@@ -12944,6 +13129,8 @@
     };
     const WARP_ERROR_KEYS = {
         srv_warp_xor_conflict: 'srv_warp_err_xor',
+        srv_warp_gateway_unavailable: 'srv_warp_err_gateway_unavailable',
+        srv_warp_gateway_connect_failed: 'srv_warp_err_gateway_connect_failed',
         srv_warp_tos_required: 'srv_warp_err_tos',
         srv_warp_job_busy: 'srv_warp_err_job_busy',
         srv_warp_no_targets: 'srv_warp_err_no_awg',
@@ -13166,9 +13353,20 @@
         input.disabled = true;
         renderWarpInstanceModal();
         try {
-            const res = want
-                ? await warpPostWithTos('link', {protocol: proto})
-                : await warpPost('unlink', {protocol: proto});
+            let res;
+            if (want) {
+                const inst = warpInstanceFor(proto);
+                let gatewayUid = '';
+                if (!inst || !inst.registered) {
+                    gatewayUid = await warpPickGatewayIfNeeded(proto);
+                    if (gatewayUid === null) return;
+                }
+                const body = gatewayUid ? {protocol: proto, gateway_uid: gatewayUid}
+                                        : {protocol: proto};
+                res = await warpPostWithTos('link', body);
+            } else {
+                res = await warpPost('unlink', {protocol: proto});
+            }
             if (!res) return;  // ToS declined: keep the factual state.
             if (res.job_id) await pollWarpJob(res.job_id);
             await loadWarpStatus(true);
@@ -13338,6 +13536,135 @@
             if (!accepted) return null;
             return warpPost(path, {...(body || {}), accept_tos: true});
         }
+    }
+
+    // When this server cannot reach the Cloudflare registration API, offer
+    // the operator a choice of panel servers that can. The chosen server
+    // only lends its connection: a new account is registered through it for
+    // this server. Returns '' (automatic), a gateway uid, or null (cancel).
+    let warpGatewayResolve = null;
+    let warpGatewaySeq = 0;
+    let warpGatewayVerifying = false;
+    let warpGatewayProtocol = null;
+    function warpGatewayDone(value) {
+        const resolve = warpGatewayResolve;
+        warpGatewayResolve = null;
+        warpGatewayVerifying = false;
+        closeModal('warpGatewayModal');
+        if (resolve) resolve(value);
+    }
+    async function warpGatewayConfirm() {
+        if (warpGatewayVerifying) return;
+        const sel = document.getElementById('warp-gateway-select');
+        const uid = sel ? sel.value : '';
+        if (!uid) {
+            warpGatewayDone('');
+            return;
+        }
+        const seq = ++warpGatewaySeq;
+        warpGatewayVerifying = true;
+        const title = document.getElementById('warpGatewayTitle');
+        const checking = document.getElementById('warp-gateway-checking');
+        const checkingText = document.getElementById('warpGatewayCheckingText');
+        const picker = document.getElementById('warp-gateway-picker');
+        const errorEl = document.getElementById('warp-gateway-error');
+        if (errorEl) errorEl.style.display = 'none';
+        if (title) title.textContent = 'Cloudflare WARP';
+        if (checkingText) checkingText.textContent = _('srv_warp_gateway_verifying');
+        if (checking) checking.style.display = '';
+        if (picker) picker.style.display = 'none';
+        const body = {gateway_uid: uid};
+        if (warpGatewayProtocol) body.protocol = warpGatewayProtocol;
+        try {
+            const res = await warpPostWithTos('gateway/test', body);
+            if (seq !== warpGatewaySeq) return;  // Cancelled while checking.
+            warpGatewayVerifying = false;
+            if (res === null) {
+                // ToS declined: return to the picker so another choice or
+                // cancellation is possible without leaving the dialog stuck.
+                if (checkingText) checkingText.textContent = _('srv_warp_gateway_checking');
+                if (checking) checking.style.display = 'none';
+                if (picker) picker.style.display = '';
+                if (title) title.textContent = _('srv_warp_gateway_title');
+                return;
+            }
+            warpGatewayDone(uid);
+        } catch (err) {
+            if (seq !== warpGatewaySeq) return;  // Cancelled while checking.
+            warpGatewayVerifying = false;
+            if (checkingText) checkingText.textContent = _('srv_warp_gateway_checking');
+            if (checking) checking.style.display = 'none';
+            if (picker) picker.style.display = '';
+            if (title) title.textContent = _('srv_warp_gateway_title');
+            if (errorEl) {
+                errorEl.textContent = warpErrorMessage(err);
+                errorEl.style.display = '';
+            }
+            if (sel) {
+                const failed = Array.from(sel.options).find(o => o.value === uid);
+                if (failed) failed.disabled = true;
+                const next = Array.from(sel.options).find(o => !o.disabled && o.value !== '');
+                sel.value = next ? next.value : '';
+            }
+        }
+    }
+    function warpGatewayCancel() {
+        // Invalidate an in-flight probe/test so its late answer does not
+        // reopen or alter the modal after the operator has cancelled.
+        warpGatewaySeq++;
+        warpGatewayVerifying = false;
+        warpGatewayDone(null);
+    }
+    async function warpPickGatewayIfNeeded(protocol) {
+        const seq = ++warpGatewaySeq;
+        warpGatewayProtocol = protocol || null;
+        warpGatewayVerifying = false;
+        const title = document.getElementById('warpGatewayTitle');
+        const checking = document.getElementById('warp-gateway-checking');
+        const checkingText = document.getElementById('warpGatewayCheckingText');
+        const picker = document.getElementById('warp-gateway-picker');
+        const errorEl = document.getElementById('warp-gateway-error');
+        if (title) title.textContent = 'Cloudflare WARP';
+        if (checking) checking.style.display = '';
+        if (checkingText) checkingText.textContent = _('srv_warp_gateway_checking');
+        if (picker) picker.style.display = 'none';
+        if (errorEl) errorEl.style.display = 'none';
+        // Show the dialog immediately: probing the target and candidate
+        // servers is an SSH round trip and used to leave the click silent.
+        openModal('warpGatewayModal');
+        let data;
+        try {
+            data = await apiCall(`/api/servers/${SERVER_ID}/warp/gateway/sources`, 'POST',
+                                 {server_uid: document.body.dataset.serverUid || ''});
+        } catch (err) {
+            if (seq === warpGatewaySeq) closeModal('warpGatewayModal');
+            return '';  // Probe unavailable: keep the automatic behaviour.
+        }
+        if (seq !== warpGatewaySeq) return null;  // Cancelled while checking.
+        if (!data || data.target_reachable === true) {
+            closeModal('warpGatewayModal');
+            return '';
+        }
+        const sources = Array.isArray(data.sources) ? data.sources : [];
+        if (!sources.length) {
+            closeModal('warpGatewayModal');
+            showToast(_('srv_warp_err_gateway_unavailable'), 'error');
+            return null;
+        }
+        const sel = document.getElementById('warp-gateway-select');
+        if (!sel) {
+            closeModal('warpGatewayModal');
+            return '';
+        }
+        sel.innerHTML = `<option value="">${escapeHtml(_('srv_warp_gateway_auto'))}</option>`
+            + sources.map(source =>
+                `<option value="${escapeHtml(source.uid)}">${escapeHtml(source.name)} (${escapeHtml(source.protocol)})</option>`).join('');
+        if (title) title.textContent = _('srv_warp_gateway_title');
+        if (checking) checking.style.display = 'none';
+        if (picker) picker.style.display = '';
+        return new Promise(resolve => {
+            warpGatewayResolve = resolve;
+        });
     }
 
     async function pollWarpJob(jobId, timeoutMs = 300000) {
@@ -13572,6 +13899,9 @@
             // Host-level install: no protocol means every registered
             // instance; Update passes one explicitly.
             const body = protocol ? {protocol} : {};
+            const gatewayUid = await warpPickGatewayIfNeeded(protocol);
+            if (gatewayUid === null) return;
+            if (gatewayUid) body.gateway_uid = gatewayUid;
             const res = await warpPostWithTos('install', body);
             if (!res) {
                 warpBusy = false;
@@ -13657,7 +13987,11 @@
         warpBusy = true;
         renderWarpCard();
         try {
-            const res = await warpPostWithTos('link', {protocol: proto});
+            const gatewayUid = await warpPickGatewayIfNeeded(proto);
+            if (gatewayUid === null) return;
+            const body = gatewayUid ? {protocol: proto, gateway_uid: gatewayUid}
+                                    : {protocol: proto};
+            const res = await warpPostWithTos('link', body);
             if (!res) return;
             await pollWarpJob(res.job_id);
             await loadWarpStatus(true);

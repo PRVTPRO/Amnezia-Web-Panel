@@ -69,7 +69,34 @@ class EntryStartScriptTests(unittest.TestCase):
         self.assertIn('strip "$WARP_CONF"', script)
         self.assertIn('setconf $WARP_IF', script)
         self.assertIn('amneziawg-go $WARP_IF', script)
+        self.assertIn('if [ -z "$WG_FORCE_USERSPACE" ] && ip link add dev $WARP_IF type amneziawg 2>/dev/null; then', script)
         self.assertIn('MASQUERADE', script)
+        # MTU is pinned again after setconf, which may reset it.
+        self.assertEqual(script.count('ip link set dev $WARP_IF mtu '), 2)
+
+    def test_marker_requires_a_successful_egress_probe(self):
+        script = AWGManager(None)._render_start_script('awg', warp_ctx=ENTRY_CTX)
+
+        fatal = script.index('! FATAL: WARP policy routing is not in place')
+        egress = script.index('WARP_EGRESS=$(x_warp_egress || true)')
+        failed = script.index('! WARP egress probe failed')
+        touch = script.index('touch $WARP_MARKER')
+        self.assertLess(fatal, egress)
+        self.assertLess(egress, failed)
+        self.assertLess(failed, touch)
+        # A failed probe returns before the marker, so the panel never sees a
+        # tunnel that cannot pass traffic as ready.
+        self.assertIn('if [ -z "$WARP_EGRESS" ]; then\n'
+                      '    echo "! WARP egress probe failed"\n'
+                      '    return 3\n'
+                      '  fi\n'
+                      '  touch $WARP_MARKER', script)
+        # The probe is bounded so a blocked tunnel fails within the panel's
+        # wait window, and probes from the WARP address with a temporary rule.
+        self.assertIn('--max-time 3', script)
+        self.assertIn('pref 1190 from "$WARP_ADDR_IP" lookup $WARP_TABLE', script)
+        self.assertIn('--interface "$WARP_ADDR_IP"', script)
+        self.assertNotIn('--interface ${WARP_SUBNET%%/*}', script)
 
     def test_dns_via_warp_has_no_dns_exception_rules(self):
         ctx = dict(ENTRY_CTX, dns_via_warp=True)

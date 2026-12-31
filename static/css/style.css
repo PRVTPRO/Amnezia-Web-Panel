@@ -1394,6 +1394,10 @@ a:hover {
 }
 
 /* ===== Modal ===== */
+#smartRouteWarpCandidates {
+    overflow-wrap: anywhere;
+}
+
 .modal-backdrop {
     position: fixed;
     inset: 0;

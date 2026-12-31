@@ -4304,18 +4304,35 @@ __WARP_DNS_RULES__  x_rule -4 __WARP_PREF_CATCH_ALL__ from $WARP_SUBNET lookup $
   fi
 }
 x_warp_egress() {
+  # Probe through the WARP interface from its own address. Binding the
+  # probe to the client-subnet address (awg0) is a locally generated flow
+  # whose MASQUERADE path can time out even while forwarded client traffic
+  # works, so it produced false negatives and delayed the marker by 16 s.
+  WARP_ADDR_IP=${WARP_ADDR%%/*}
+  [ -n "$WARP_ADDR_IP" ] || return 1
+  ip -4 rule add pref 1190 from "$WARP_ADDR_IP" lookup $WARP_TABLE 2>/dev/null || true
+  WARP_EGRESS_IP=""
   for u in __WARP_URLS__; do
-    r=$(curl -fsS -4 --max-time __WARP_TIMEOUT__ --interface ${WARP_SUBNET%%/*} "$u" 2>/dev/null | tr -d '[:space:]')
-    case "$r" in ""|*[!0-9.]*) ;; *) echo "$r"; return 0;; esac
+    r=$(curl -fsS -4 --max-time __WARP_TIMEOUT__ --interface "$WARP_ADDR_IP" "$u" 2>/dev/null | tr -d '[:space:]')
+    case "$r" in ""|*[!0-9.]*) ;; *) WARP_EGRESS_IP="$r"; break;; esac
   done
-  return 1
+  ip -4 rule del pref 1190 from "$WARP_ADDR_IP" lookup $WARP_TABLE 2>/dev/null || true
+  [ -n "$WARP_EGRESS_IP" ] || return 1
+  echo "$WARP_EGRESS_IP"
 }
 x_warp_up() {
   [ -f "$WARP_CONF" ] || { echo "! $WARP_CONF missing; clients stay on the kill-switch"; return 3; }
   x_warp_killswitch_on
   ip link del $WARP_IF 2>/dev/null
   if [ "$WARP_USERSPACE" = "1" ]; then
-    amneziawg-go $WARP_IF || return 3
+    # The image ships userspace amneziawg-go, but the host kernel module is
+    # preferred when present and compatible: userspace warp0 stopped renewing
+    # the Cloudflare handshake after its first session on some hosts.
+    if [ -z "$WG_FORCE_USERSPACE" ] && ip link add dev $WARP_IF type amneziawg 2>/dev/null; then
+      :
+    else
+      amneziawg-go $WARP_IF || return 3
+    fi
   else
     ip link add dev $WARP_IF type amneziawg || return 3
   fi
@@ -4323,6 +4340,8 @@ x_warp_up() {
   WARP_ADDR=$(grep '^Address' "$WARP_CONF" | head -1 | cut -d'=' -f2 | cut -d',' -f1 | tr -d ' ')
   [ -n "$WARP_ADDR" ] && ip -4 addr add "$WARP_ADDR" dev $WARP_IF 2>/dev/null
   $WARP_QUICK strip "$WARP_CONF" | $WARP_WG setconf $WARP_IF /dev/stdin || return 3
+  # setconf can reset MTU to the interface default; pin the WARP MTU again.
+  ip link set dev $WARP_IF mtu __WARP_IFACE_MTU__ up
   sysctl -w net.ipv4.conf.$WARP_IFACE.rp_filter=2 >/dev/null 2>&1 || true
   sysctl -w net.ipv4.conf.$WARP_IF.rp_filter=2 >/dev/null 2>&1 || true
   ip -4 route replace default dev $WARP_IF metric 100 table $WARP_TABLE
@@ -4334,9 +4353,6 @@ x_warp_up() {
   # eth0 and would leave warp0 with the wrong source. Drop them so they reopen.
   if command -v conntrack >/dev/null 2>&1; then conntrack -D -s $WARP_SUBNET >/dev/null 2>&1
   else echo "! conntrack-tools missing: client flows opened before the link keep leaving via eth0 until they end"; fi
-  WARP_EGRESS=$(x_warp_egress || true)
-  if [ -n "$WARP_EGRESS" ]; then echo "warp link up: egress $WARP_EGRESS"
-  else echo "! WARP egress probe failed"; fi
   # Never report success while clients could still leave via eth0
   if ! ip -4 rule show | grep -q "^$WARP_TABLE:" \\
      || ! ip -4 route show table $WARP_TABLE | grep -q "^default dev $WARP_IF" \\
@@ -4345,8 +4361,16 @@ x_warp_up() {
     echo "! FATAL: WARP policy routing is not in place"
     return 3
   fi
+  # The marker is the panel's readiness signal: only set it after the
+  # egress probe through warp0 proves the tunnel actually carries traffic.
+  WARP_EGRESS=$(x_warp_egress || true)
+  if [ -z "$WARP_EGRESS" ]; then
+    echo "! WARP egress probe failed"
+    return 3
+  fi
   touch $WARP_MARKER
   echo "warp link up: $WARP_IF -> table $WARP_TABLE"
+  echo "warp link up: egress $WARP_EGRESS"
 }
 """
 
@@ -4378,7 +4402,9 @@ x_warp_up() {
                 .replace('__WARP_SUBNET6__', subnet6_var)
                 .replace('__WARP_DNS_RULES__', dns_rules)
                 .replace('__WARP_URLS__', ' '.join(EGRESS_CHECK_URLS))
-                .replace('__WARP_TIMEOUT__', str(EGRESS_CHECK_TIMEOUT))
+                # Keep the startup probe bounded: the panel waits ~8 s for
+                # the readiness marker, so a blocked tunnel must fail before.
+                .replace('__WARP_TIMEOUT__', str(min(EGRESS_CHECK_TIMEOUT, 3)))
                 .replace('__WARP_IFACE_MTU__', str(warp_logic.WARP_IFACE_MTU)))
 
     @staticmethod
@@ -4454,8 +4480,23 @@ x_warp_up() {
         functions = self._exit_shell_functions(
             config_path, self._quick_binary(protocol_type),
             f"{AWG_DEFAULTS['subnet_ip']}/{AWG_DEFAULTS['subnet_cidr']}")
-        action = ('x_link_down\nx_killswitch_off\nrm -f "$EXIT_CONF"\n' if teardown
-                  else 'x_exit_sync\n')
+        action = 'x_exit_sync\n'
+        if teardown:
+            from managers.smartroute_warp import SRWARP_ALIAS, SRWARP_IF, SRWARP_LOCK
+
+            # The selective WARP rule follows the exit table. Remove its
+            # interface (and with it the routes) before removing that table,
+            # with the same lock that protects WARP's live configuration.
+            action = (
+                'if command -v flock >/dev/null 2>&1; then\n'
+                f'  exec 7>{shlex.quote(SRWARP_LOCK)}\n'
+                '  flock -x 7 || exit 3\n'
+                'fi\n'
+                f'if ip -d -o link show dev {shlex.quote(SRWARP_IF)} 2>/dev/null'
+                f' | grep -Eq {shlex.quote(f"alias {SRWARP_ALIAS}([[:space:]]|$)")}; then\n'
+                f'  ip link del dev {shlex.quote(SRWARP_IF)} || exit 3\n'
+                'fi\n'
+                'x_link_down\nx_killswitch_off\nrm -f "$EXIT_CONF"\n')
         # One docker step per sudo call: the sudo prefix covers only the first
         # command of a `&&` chain, the rest would run unprivileged.
         self.ssh.upload_file(functions + action, "/tmp/_amnz_exit.sh")
