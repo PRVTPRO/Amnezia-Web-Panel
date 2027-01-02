@@ -49,8 +49,9 @@ SMARTR_MIN_PREFIXES = 1000
 # compares this exact marker, so a new ASNS list only reaches installed hosts
 # after the version moves (v9: the updater now renders all 155 curated ASNs;
 # v10: status.json always ends with a newline and a successful --apply-only
-# refreshes counts and clears a stale apply error).
-SMARTR_SCRIPT_VERSION = 10
+# refreshes counts and clears a stale apply error; v11: two optional
+# IPv4/IPv6-mixed sources and plugin parameters exposed to the panel).
+SMARTR_SCRIPT_VERSION = 11
 # Автоматический список не должен незаметно потерять заметную часть адресов.
 SMARTR_MIN_COVERAGE = 0.95
 
@@ -208,6 +209,24 @@ REGISTRY_SOURCES = (
                  'ipv4-all-merged.txt',),
     },
     {
+        # Mixed IPv4/IPv6 source (RU + BY); IPv6 lines are skipped.
+        'name': 'mihomo-ru-direct',
+        'role': 'prefixes',
+        'kind': 'cidr-lines-mixed',
+        'required': False,
+        'urls': ('https://raw.githubusercontent.com/Davoyan/mihomo-rule-sets/main/'
+                 'ip-for-ru/lists/ips-for-ru.lst',),
+    },
+    {
+        # Mixed IPv4/IPv6 source (RU + BY); IPv6 lines are skipped.
+        'name': 'roscomvpn-geoip-direct',
+        'role': 'prefixes',
+        'kind': 'cidr-lines-mixed',
+        'required': False,
+        'urls': ('https://raw.githubusercontent.com/hydraponique/roscomvpn-geoip/'
+                 'release/text/direct.txt',),
+    },
+    {
         # Независимый BGP-источник: все announced-префиксы курируемых ASN.
         # Стримится построчно (таблица ~77 МБ), поэтому это единственный
         # bulk-источник с увеличенным timeout.
@@ -261,7 +280,68 @@ REGISTRY_SOURCES = (
 # Ночная сборка: 02:00 MSK == 23:00 UTC. Без RandomizedDelaySec, чтобы
 # владелец получал ровно 02:00, а не «около двух».
 SMARTR_NIGHTLY_CALENDAR = '*-*-* 23:00:00 UTC'
-SMARTR_AGG_VERSION = 4
+SMARTR_AGG_VERSION = 5
+
+# Plugin parameters shown in the panel: data-source projects and version
+# history. Note/changelog strings are translation keys resolved by the UI.
+SMARTR_PLUGIN_SOURCES = (
+    {'id': 'ripe', 'name': 'RIPE NCC', 'url': 'https://www.ripe.net/',
+     'note_key': 'smartroute_source_ripe'},
+    {'id': 'ipdeny', 'name': 'ipdeny.com', 'url': 'https://www.ipdeny.com/',
+     'note_key': 'smartroute_source_ipdeny'},
+    {'id': 'ipverse', 'name': 'ipverse/country-ip-blocks',
+     'url': 'https://github.com/ipverse/country-ip-blocks',
+     'note_key': 'smartroute_source_ipverse'},
+    {'id': 'herrbischoff', 'name': 'herrbischoff/country-ip-blocks',
+     'url': 'https://github.com/herrbischoff/country-ip-blocks',
+     'note_key': 'smartroute_source_herrbischoff'},
+    {'id': 'sapics', 'name': 'sapics/ip-location-db',
+     'url': 'https://github.com/sapics/ip-location-db',
+     'note_key': 'smartroute_source_sapics'},
+    {'id': 'countrydb', 'name': 'hydraponique/countrydb',
+     'url': 'https://github.com/hydraponique/countrydb',
+     'note_key': 'smartroute_source_countrydb'},
+    {'id': 'kyoresuas', 'name': 'kyoresuas/ru-direct',
+     'url': 'https://github.com/kyoresuas/ru-direct',
+     'note_key': 'smartroute_source_kyoresuas'},
+    {'id': 'tolkonepiu', 'name': 'tolkonepiu/ru-ipranges',
+     'url': 'https://github.com/tolkonepiu/ru-ipranges',
+     'note_key': 'smartroute_source_tolkonepiu'},
+    {'id': 'davoyan', 'name': 'Davoyan/mihomo-rule-sets',
+     'url': 'https://github.com/Davoyan/mihomo-rule-sets',
+     'note_key': 'smartroute_source_davoyan'},
+    {'id': 'roscomvpn', 'name': 'hydraponique/roscomvpn-geoip',
+     'url': 'https://github.com/hydraponique/roscomvpn-geoip',
+     'note_key': 'smartroute_source_roscomvpn'},
+    {'id': 'bgp-tools', 'name': 'bgp.tools', 'url': 'https://bgp.tools/',
+     'note_key': 'smartroute_source_bgp_tools'},
+)
+
+SMARTR_PLUGIN_CHANGELOG = (
+    {'version': 11, 'aggregator_version': 5, 'date': '2027-01-02',
+     'changes': ('smartroute_changelog_11_1', 'smartroute_changelog_11_2',
+                 'smartroute_changelog_11_3')},
+    {'version': 10, 'aggregator_version': 4, 'date': '2026-12-26',
+     'changes': ('smartroute_changelog_10_1', 'smartroute_changelog_10_2')},
+    {'version': 9, 'aggregator_version': 3, 'date': '2026-11-30',
+     'changes': ('smartroute_changelog_9_1',)},
+)
+
+
+def plugin_params():
+    """Plugin parameters for the panel: versions, data sources, changelog."""
+    return {
+        'name': 'Smart Route',
+        'version': SMARTR_SCRIPT_VERSION,
+        'aggregator_version': SMARTR_AGG_VERSION,
+        'sources': [dict(row) for row in SMARTR_PLUGIN_SOURCES],
+        'changelog': [
+            {'version': row['version'],
+             'aggregator_version': row['aggregator_version'],
+             'date': row['date'], 'changes': list(row['changes'])}
+            for row in SMARTR_PLUGIN_CHANGELOG
+        ],
+    }
 
 _ASN_REGISTRY_PATH = (Path(__file__).resolve().parent.parent
                       / 'reports' / 'ru-hosting-150' / 'asns.json')
@@ -479,6 +559,28 @@ def parse_cidr_text(text):
     return nets
 
 
+def parse_mixed_cidr_text(text):
+    """Plain CIDR list that may mix IPv4 and IPv6; IPv4 entries are kept.
+
+    IPv6 lines are skipped (the Smart Route base is IPv4-only). Any other
+    non-CIDR line rejects the source, so an HTML error page is never mistaken
+    for a partial success.
+    """
+    nets = []
+    for lineno, raw in enumerate((text or '').splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith('#') or line.startswith(';'):
+            continue
+        token = line.split()[0].rstrip(',')
+        try:
+            net = ipaddress.ip_network(token, strict=False)
+        except ValueError as exc:
+            raise ValueError(f'line {lineno}: invalid CIDR {token!r}') from exc
+        if net.version == 4:
+            nets.append(net)
+    return nets
+
+
 def parse_country_resource_list(text):
     """RIPEstat country-resource-list -> IPv4 networks of the country."""
     doc = json.loads(text)
@@ -648,6 +750,8 @@ def source_parse(kind, text):
         return parse_geoip_country(text, 'RU')
     if kind == 'cidr-lines':
         return parse_cidr_text(text)
+    if kind == 'cidr-lines-mixed':
+        return parse_mixed_cidr_text(text)
     if kind == 'bgp-tools':
         return parse_bgp_tools(text, {row['asn'] for row in load_asn_registry()})
     if kind == 'rdap-inetnum':
@@ -1309,6 +1413,22 @@ def parse_cidr_text(text):
     return nets
 
 
+def parse_mixed_cidr_text(text):
+    nets = []
+    for lineno, raw in enumerate((text or "").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        token = line.split()[0].rstrip(",")
+        try:
+            net = ipaddress.ip_network(token, strict=False)
+        except Exception as exc:
+            raise ValueError("line %d: invalid CIDR %r" % (lineno, token)) from exc
+        if net.version == 4:
+            nets.append(net)
+    return nets
+
+
 def parse_ripe_delegated(text):
     nets = set()
     for line in (text or "").splitlines():
@@ -1466,6 +1586,8 @@ def source_parse(kind, text):
         return parse_geoip_country(text, "RU")
     if kind == "cidr-lines":
         return parse_cidr_text(text)
+    if kind == "cidr-lines-mixed":
+        return parse_mixed_cidr_text(text)
     if kind == "bgp-tools":
         return parse_bgp_tools(text, CURATED_ASNS)
     if kind == "rdap-inetnum":

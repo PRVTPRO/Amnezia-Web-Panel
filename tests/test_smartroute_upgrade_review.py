@@ -282,7 +282,7 @@ class SmartRouteAggregatorUpgradeReviewTests(unittest.TestCase):
             )
             new_wrapper = wrapper.read_text(encoding="utf-8")
             new_aggregate = aggregate.read_text(encoding="utf-8")
-            self.assertIn("SMARTR_AGG_VERSION=4", new_wrapper)
+            self.assertIn(f"SMARTR_AGG_VERSION={SMARTR_AGG_VERSION}", new_wrapper)
             self.assertNotIn("SMARTR_AGG_VERSION=3", new_wrapper)
             self.assertNotEqual(new_aggregate, old_aggregate)
             self.assertIn(MARKER, new_aggregate)

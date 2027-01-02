@@ -54,3 +54,40 @@ worker, stop its timers first and point the panel at its approved policy
 directory. A panel-only rollback stops new publications; to withdraw the
 supplement before rollback, publish an empty policy and allow a successful
 host rebuild and application. Expiration is evaluated at build time.
+
+## Data sources and credits
+
+Smart Route combines these address-database projects and registries. The
+same list is exposed in the panel under Smart Route plugin parameters:
+
+| Project | Data used |
+| --- | --- |
+| [RIPE NCC](https://www.ripe.net/) | delegated stats, RIPEstat country list, RDAP |
+| [ipdeny.com](https://www.ipdeny.com/) | aggregated RU IPv4 zones |
+| [ipverse/country-ip-blocks](https://github.com/ipverse/country-ip-blocks) | RU IPv4 list |
+| [herrbischoff/country-ip-blocks](https://github.com/herrbischoff/country-ip-blocks) | legacy fallback RU IPv4/IPv6 lists |
+| [sapics/ip-location-db](https://github.com/sapics/ip-location-db) | DB-IP and GeoLite2 country CSV lists |
+| [hydraponique/countrydb](https://github.com/hydraponique/countrydb) | RU IPv4 lists |
+| [kyoresuas/ru-direct](https://github.com/kyoresuas/ru-direct) | full, standard and lite IPv4 lists |
+| [tolkonepiu/ru-ipranges](https://github.com/tolkonepiu/ru-ipranges) | merged IPv4 list |
+| [Davoyan/mihomo-rule-sets](https://github.com/Davoyan/mihomo-rule-sets) | RU and BY IPv4 list |
+| [hydraponique/roscomvpn-geoip](https://github.com/hydraponique/roscomvpn-geoip) | direct RU and BY list |
+| [bgp.tools](https://bgp.tools/) | BGP announcements of curated RU ASNs |
+
+The Davoyan and RosComVPN lists are optional sources (`required: false`):
+a fetch or parse failure falls back to the source's last known good snapshot
+or skips it, and the nightly build still finishes from the remaining sources.
+Both files mix IPv4 and IPv6; IPv6 lines are skipped by the
+`cidr-lines-mixed` parser while malformed non-CIDR lines reject only that
+source.
+
+## Plugin history
+
+- **v11 / aggregator 5 (2027-01-02):** added Davoyan/mihomo-rule-sets and
+  hydraponique/roscomvpn-geoip direct lists (RU and BY, optional), mixed
+  IPv4/IPv6 parser, plugin parameters in the panel (versions, data sources,
+  change history).
+- **v10 / aggregator 4 (2026-12-26):** shared verified `/24` list, host
+  version probe, resilient `status.json` and card version display.
+- **v9 / aggregator 3 (2026-11-30):** nightly aggregator with curated ASNs,
+  per-source LKG snapshots and the 95% coverage guard.

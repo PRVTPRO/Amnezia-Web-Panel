@@ -436,6 +436,16 @@ class SmartRouteServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out['split_instances'], ['awg2'])
         self.assertFalse(out['dns_via_exit'])
 
+    async def test_status_exposes_plugin_params(self):
+        out = await self.svc.status(0)
+        plugin = out['plugin']
+        self.assertEqual(plugin['version'], 11)
+        self.assertEqual(plugin['aggregator_version'], 5)
+        names = [row['name'] for row in plugin['sources']]
+        self.assertIn('Davoyan/mihomo-rule-sets', names)
+        self.assertIn('hydraponique/roscomvpn-geoip', names)
+        self.assertEqual(plugin['changelog'][0]['version'], 11)
+
     async def test_status_not_installed_when_flag_off(self):
         self.store['data']['servers'][0]['smartroute']['installed'] = False
         out = await self.svc.status(0)

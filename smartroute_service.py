@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from managers.awg_manager import AWG_DEFAULTS
 from managers.smartroute_manager import (
     SMARTR_MIN_PREFIXES,
-    SmartRouteManager, normalize_cidrs, validate_custom_routes)
+    SmartRouteManager, normalize_cidrs, plugin_params, validate_custom_routes)
 
 logger = logging.getLogger(__name__)
 
@@ -477,6 +477,7 @@ class SmartRouteService:
             'status': 'success',
             'installed': bool(sm.get('installed')) and host['installed'],
             'enabled': bool(sm.get('enabled', True)),
+            'plugin': plugin_params(),
             'host': host,
             'own_subnets': sm.get('own_subnets', []),
             'exit_subnets': sm.get('exit_subnets', []),
