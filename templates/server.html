@@ -4412,6 +4412,14 @@
         </div>
         <div class="form-hint" style="margin-bottom:var(--space-md);">{{ _('smartroute_desc') }}</div>
         <div id="smartRouteState" style="margin-bottom:var(--space-md);"></div>
+        <div class="form-group" id="smartRoutePluginParams">
+            <label class="form-label">{{ _('smartroute_plugin_params_title') }}</label>
+            <div class="form-hint" id="smartRoutePluginVersions"></div>
+            <div class="form-hint" style="margin-top:var(--space-sm); font-weight:600;">{{ _('smartroute_plugin_sources_title') }}</div>
+            <ul class="form-hint" id="smartRoutePluginSources" style="margin:0; padding-left:18px;"></ul>
+            <div class="form-hint" style="margin-top:var(--space-sm); font-weight:600;">{{ _('smartroute_plugin_changelog_title') }}</div>
+            <div class="form-hint" id="smartRoutePluginChangelog"></div>
+        </div>
         <div class="form-group hidden" id="smartRouteLists">
             <div class="form-hint" id="smartRouteListsInfo"></div>
             <div class="form-hint" id="smartRouteListsError" style="color:var(--danger, #f87171);"></div>
@@ -9815,7 +9823,34 @@
         return smartRouteStatus;
     }
 
+    function renderSmartRoutePluginParams(plugin) {
+        const versionsEl = document.getElementById('smartRoutePluginVersions');
+        const sourcesEl = document.getElementById('smartRoutePluginSources');
+        const changelogEl = document.getElementById('smartRoutePluginChangelog');
+        if (!versionsEl || !sourcesEl || !changelogEl) return;
+        const data = plugin && typeof plugin === 'object' ? plugin : {};
+        const version = value => (Number.isInteger(value) && value > 0 ? String(value) : '—');
+        versionsEl.textContent = `${_('smartroute_card_version')}: ${_('smartroute_card_version_updater')} ${version(data.version)} · ${_('smartroute_card_version_aggregator')} ${version(data.aggregator_version)}`;
+        const sources = Array.isArray(data.sources) ? data.sources : [];
+        sourcesEl.innerHTML = sources.map(src => {
+            const item = src && typeof src === 'object' ? src : {};
+            const name = escapeHtml(item.name || '');
+            const url = typeof item.url === 'string' && /^https:\/\//.test(item.url) ? item.url : '';
+            const note = item.note_key ? escapeHtml(_(item.note_key)) : '';
+            const label = url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${name}</a>` : name;
+            return `<li>${label}${note ? ' — ' + note : ''}</li>`;
+        }).join('');
+        const entries = Array.isArray(data.changelog) ? data.changelog : [];
+        changelogEl.innerHTML = entries.map(entry => {
+            const row = entry && typeof entry === 'object' ? entry : {};
+            const head = escapeHtml(`${_('smartroute_plugin_changelog_version')} ${version(row.version)} / ${_('smartroute_card_version_aggregator')} ${version(row.aggregator_version)}${row.date ? ' — ' + row.date : ''}`);
+            const changes = (Array.isArray(row.changes) ? row.changes : []).map(key => `<li>${escapeHtml(_(key))}</li>`).join('');
+            return `<div><strong>${head}</strong><ul style="margin:2px 0 6px; padding-left:18px;">${changes}</ul></div>`;
+        }).join('');
+    }
+
     function renderSmartRouteModal(status) {
+        renderSmartRoutePluginParams(status && status.plugin);
         const installed = !!(status && status.installed);
         const state = document.getElementById('smartRouteState');
         document.getElementById('smartRouteInstallBtn').classList.toggle('hidden', installed);

@@ -25,14 +25,17 @@ from managers.smartroute_manager import (
     SMARTR_AGG_SERVICE_UNIT, SMARTR_AGG_TIMER_UNIT,
     SMARTR_INSTANCES, SMARTR_MERGED, SMARTR_MIN_PREFIXES, SMARTR_OWN,
     SMARTR_SCRIPT_VERSION, SMARTR_STATUS, SMARTR_TABLE, SMARTR_V4,
+    SMARTR_AGG_VERSION, SMARTR_PLUGIN_SOURCES, SMARTR_PLUGIN_CHANGELOG,
     SmartRouteManager, SmartRouteError, SOURCES_V4, SOURCES_V6,
     _ASN_PARSE_PY, _COVERAGE_PY, _ROUTE_BUILD_PY,
     build_aggregate_py, build_aggregate_script, build_aggregate_units,
     build_aggregator_sync_script,
     build_install_script, build_remove_script, build_timer_migration_script,
     build_update_script, build_route_sets, load_asn_registry, normalize_cidrs,
-    parse_acct_counters, parse_cidr_text, parse_country_resource_list,
+    parse_acct_counters, parse_cidr_text, parse_mixed_cidr_text,
+    parse_country_resource_list,
     parse_geoip_country, parse_ripe_autnum, parse_ripe_delegated,
+    plugin_params, REGISTRY_SOURCES,
     render_container_script, source_parse, subtract_forced, union_cidrs,
     validate_custom_routes, validate_ru_prefixes, coverage_ratio,
 )
@@ -1674,7 +1677,7 @@ class AggregatorSyncBehaviorTests(unittest.TestCase):
             wrapper = (root / 'bin' / 'agg.sh').read_text()
             timer = (root / 'systemd' / 'agg.timer').read_text()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        self.assertIn('SMARTR_AGG_VERSION=4', wrapper)
+        self.assertIn(f'SMARTR_AGG_VERSION={SMARTR_AGG_VERSION}', wrapper)
         self.assertIn('OnCalendar=*-*-* 23:00:00 UTC', timer)
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertIn('smartroute-aggregator: unchanged', second.stdout)
@@ -2584,6 +2587,96 @@ class UpdaterTransactionTests(unittest.TestCase):
         self.assertEqual(installed, '#!/bin/bash\necho old\n')
         self.assertEqual(backups, [])
         self.assertEqual(stages, [])
+
+
+class MixedCidrAndPluginParamsTests(unittest.TestCase):
+    def test_mixed_parser_keeps_ipv4_and_skips_ipv6(self):
+        nets = parse_mixed_cidr_text(
+            '192.0.2.0/24\n2001:db8::/32\n# comment\n'
+            '198.51.100.0/24\n203.0.113.0/24, 198.18.0.0/15\n')
+        self.assertEqual([str(n) for n in nets],
+                         ['192.0.2.0/24', '198.51.100.0/24',
+                          '203.0.113.0/24'])
+
+    def test_mixed_parser_rejects_garbage_and_bad_prefix(self):
+        for text in ('<html>error</html>', '192.0.2.0/33', 'not-a-cidr'):
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError):
+                    parse_mixed_cidr_text(text)
+
+    def test_registry_has_optional_mixed_sources(self):
+        by_name = {entry['name']: entry for entry in REGISTRY_SOURCES}
+        expected = {
+            'mihomo-ru-direct': (
+                'Davoyan/mihomo-rule-sets/main/ip-for-ru/lists/ips-for-ru.lst'),
+            'roscomvpn-geoip-direct': (
+                'hydraponique/roscomvpn-geoip/release/text/direct.txt'),
+        }
+        for name, url_part in expected.items():
+            with self.subTest(name=name):
+                entry = by_name[name]
+                self.assertFalse(entry['required'])
+                self.assertEqual(entry['kind'], 'cidr-lines-mixed')
+                self.assertIn(url_part, entry['urls'][0])
+
+    def test_source_parse_dispatch_for_mixed_kind(self):
+        nets = source_parse('cidr-lines-mixed',
+                            '2001:db8::/32\n192.0.2.0/24\n')
+        self.assertEqual([str(n) for n in nets], ['192.0.2.0/24'])
+
+    def test_embedded_aggregator_parses_mixed_kind(self):
+        with tempfile.TemporaryDirectory() as td:
+            prog = Path(td) / 'aggregate.py'
+            prog.write_text(build_aggregate_py(), encoding='utf-8')
+            sample = Path(td) / 'mixed.lst'
+            sample.write_text('2001:db8::/32\n192.0.2.0/24\n',
+                              encoding='utf-8')
+            proc = subprocess.run(
+                [sys.executable, prog.as_posix(), '--parse',
+                 'cidr-lines-mixed', sample.as_posix()],
+                capture_output=True, text=True, check=False)
+            garbage = Path(td) / 'garbage.txt'
+            garbage.write_text('<html>not a list</html>\n', encoding='utf-8')
+            bad = subprocess.run(
+                [sys.executable, prog.as_posix(), '--parse',
+                 'cidr-lines-mixed', garbage.as_posix()],
+                capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn('192.0.2.0/24', proc.stdout)
+        self.assertNotIn('2001:db8', proc.stdout)
+        self.assertNotEqual(bad.returncode, 0)
+
+    def test_plugin_params_expose_versions_sources_and_history(self):
+        params = plugin_params()
+        self.assertEqual(params['version'], SMARTR_SCRIPT_VERSION)
+        self.assertEqual(params['version'], 11)
+        self.assertEqual(params['aggregator_version'], SMARTR_AGG_VERSION)
+        self.assertEqual(params['aggregator_version'], 5)
+        names = [row['name'] for row in params['sources']]
+        for name in ('Davoyan/mihomo-rule-sets',
+                     'hydraponique/roscomvpn-geoip',
+                     'kyoresuas/ru-direct', 'tolkonepiu/ru-ipranges',
+                     'hydraponique/countrydb', 'sapics/ip-location-db',
+                     'ipverse/country-ip-blocks',
+                     'herrbischoff/country-ip-blocks', 'RIPE NCC', 'ipdeny.com',
+                     'bgp.tools'):
+            self.assertIn(name, names)
+        self.assertEqual(len(params['sources']), len(SMARTR_PLUGIN_SOURCES))
+        history = params['changelog']
+        self.assertEqual(history[0]['version'], 11)
+        self.assertEqual(history[0]['aggregator_version'], 5)
+        self.assertEqual(len(history), len(SMARTR_PLUGIN_CHANGELOG))
+        self.assertIn('smartroute_changelog_11_1', history[0]['changes'])
+        for row in params['sources']:
+            self.assertTrue(row['note_key'].startswith('smartroute_source_'))
+            self.assertTrue(row['url'].startswith('https://'))
+
+    def test_aggregate_payload_contains_new_sources_and_version(self):
+        payload = build_aggregate_py()
+        self.assertIn('AGG_VERSION = 5', payload)
+        self.assertIn('mihomo-ru-direct', payload)
+        self.assertIn('roscomvpn-geoip-direct', payload)
+        self.assertIn('cidr-lines-mixed', payload)
 
 
 if __name__ == '__main__':

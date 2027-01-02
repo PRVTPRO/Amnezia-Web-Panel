@@ -147,7 +147,9 @@ class SmartRouteDnsTranslationTests(unittest.TestCase):
 class SmartRouteVersionTranslationTests(unittest.TestCase):
     def test_version_keys_exist_in_every_locale(self):
         keys = ('smartroute_card_version', 'smartroute_card_version_updater',
-                'smartroute_card_version_aggregator', 'smartroute_version_unknown')
+                'smartroute_card_version_aggregator', 'smartroute_version_unknown',
+                'smartroute_plugin_params_title', 'smartroute_plugin_sources_title',
+                'smartroute_plugin_changelog_title', 'smartroute_plugin_changelog_version')
         english = None
         for locale in ('en', 'ru', 'fa', 'fr', 'zh'):
             with self.subTest(locale=locale):
@@ -162,6 +164,71 @@ class SmartRouteVersionTranslationTests(unittest.TestCase):
                     self.assertNotEqual(
                         data['smartroute_card_version'], english,
                         f'{locale} must localize the version label')
+
+    def test_plugin_source_and_changelog_keys_exist_in_every_locale(self):
+        from managers.smartroute_manager import (
+            SMARTR_PLUGIN_CHANGELOG, SMARTR_PLUGIN_SOURCES)
+        keys = {row['note_key'] for row in SMARTR_PLUGIN_SOURCES}
+        for row in SMARTR_PLUGIN_CHANGELOG:
+            keys.update(row['changes'])
+        for locale in ('en', 'ru', 'fa', 'fr', 'zh'):
+            path = ROOT / 'translations' / f'{locale}.json'
+            data = json.loads(path.read_text(encoding='utf-8'))
+            with self.subTest(locale=locale):
+                for key in sorted(keys):
+                    self.assertIsInstance(data.get(key), str, key)
+                    self.assertTrue(data[key].strip(), key)
+
+
+class SmartRoutePluginParamsTemplateTests(unittest.TestCase):
+    def test_modal_contains_plugin_params_elements(self):
+        modal = SOURCE[SOURCE.index('id="smartRouteModal"'):]
+        modal = modal[:modal.index('<!-- ===== SOCKS5 Settings Modal =====')]
+        for element_id in ('smartRoutePluginParams', 'smartRoutePluginVersions',
+                           'smartRoutePluginSources', 'smartRoutePluginChangelog'):
+            self.assertIn(f'id="{element_id}"', modal)
+        self.assertIn("_('smartroute_plugin_params_title')", modal)
+        self.assertIn("_('smartroute_plugin_sources_title')", modal)
+        self.assertIn("_('smartroute_plugin_changelog_title')", modal)
+        render = js_function('renderSmartRouteModal')
+        self.assertIn("renderSmartRoutePluginParams(status && status.plugin)", render)
+
+    def test_plugin_params_renderer_escapes_and_skips_unsafe_links(self):
+        script = '''
+const elements = {
+  'smartRoutePluginVersions': {textContent: ''},
+  'smartRoutePluginSources': {innerHTML: ''},
+  'smartRoutePluginChangelog': {innerHTML: ''},
+};
+const document = {getElementById: id => elements[id] || null};
+const _ = key => key;
+const escapeHtml = str => String(str == null ? '' : str)
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+''' + js_function('renderSmartRoutePluginParams') + '''
+renderSmartRoutePluginParams({
+  version: 11,
+  aggregator_version: 5,
+  sources: [
+    {name: 'Davoyan/mihomo-rule-sets', url: 'https://github.com/Davoyan/mihomo-rule-sets', note_key: 'note_d'},
+    {name: '<bad>', url: 'javascript:alert(1)', note_key: 'note_x'},
+  ],
+  changelog: [{version: 11, aggregator_version: 5, date: '2027-01-02', changes: ['chg_1']}],
+});
+console.log(JSON.stringify({
+  versions: elements.smartRoutePluginVersions.textContent,
+  sources: elements.smartRoutePluginSources.innerHTML,
+  changelog: elements.smartRoutePluginChangelog.innerHTML,
+}));
+'''
+        result = run_node(script)
+        self.assertIn('smartroute_card_version_updater 11', result['versions'])
+        self.assertIn('smartroute_card_version_aggregator 5', result['versions'])
+        self.assertIn('https://github.com/Davoyan/mihomo-rule-sets', result['sources'])
+        self.assertIn('note_d', result['sources'])
+        self.assertNotIn('javascript:', result['sources'])
+        self.assertIn('&lt;bad&gt;', result['sources'])
+        self.assertIn('chg_1', result['changelog'])
 
 
 @unittest.skipUnless(shutil.which('node'), 'Node.js required')
@@ -561,6 +628,7 @@ const _ = key => key;
 const escapeHtml = String;
 const formatSmartRouteTime = String;
 const getProtoTitle = String;
+const renderSmartRoutePluginParams = () => {};
 ''' + js_function('renderSmartRouteModal') + '''
 const snapshot = () => ({
   disabled: elements.smartRouteDnsViaExit.disabled,
@@ -599,6 +667,7 @@ const _ = key => key;
 const escapeHtml = String;
 const formatSmartRouteTime = String;
 const getProtoTitle = String;
+const renderSmartRoutePluginParams = () => {};
 ''' + js_function('renderSmartRouteModal') + '''
 renderSmartRouteModal({installed: true, host: {
   prefixes_v4: 100, prefixes_v6: 0, merged_v4: 0, asn_prefixes_v4: 12,
